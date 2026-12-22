@@ -8,4 +8,4 @@ RUN npm run build
 FROM nginx:1.27-alpine
 COPY develop/nginx.conf /etc/nginx/conf.d/default.conf
 COPY --from=build /src/dist /usr/share/nginx/html
-EXPOSE 80
+EXPOSE 15173

@@ -8,7 +8,7 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 $env:AUTO_AMV_ROOT = (Resolve-Path ..).Path
-uvicorn auto_amv.api.app:app --app-dir src --reload --host 127.0.0.1 --port 8000
+uvicorn auto_amv.api.app:app --app-dir src --reload --host 127.0.0.1 --port 18080
 ```
 
 CLI：
@@ -27,7 +27,7 @@ npm install
 npm run dev
 ```
 
-開發伺服器預設 `http://127.0.0.1:5173`，並把 `/api` 轉到後端。
+開發伺服器預設 `http://127.0.0.1:15173`，並把 `/api` 轉到後端。
 
 ## Docker
 
@@ -36,9 +36,9 @@ copy .env.example .env
 docker compose -f develop/docker-compose.yml up --build
 ```
 
-- 前端：`http://127.0.0.1:5173`
-- 後端：`http://127.0.0.1:8000`
-- API 文件：`http://127.0.0.1:8000/docs`
+- 前端：`http://127.0.0.1:15173`
+- 後端：`http://127.0.0.1:18080`
+- API 文件：`http://127.0.0.1:18080/docs`
 
 ## 測試
 

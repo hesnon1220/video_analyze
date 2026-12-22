@@ -19,5 +19,5 @@ RUN mkdir -p /app/output /app/logs /app/data /app/models \
     && chown -R appuser:appuser /app
 
 USER appuser
-EXPOSE 8000
-CMD ["uvicorn", "auto_amv.api.app:app", "--host", "0.0.0.0", "--port", "8000"]
+EXPOSE 18080
+CMD ["uvicorn", "auto_amv.api.app:app", "--host", "0.0.0.0", "--port", "18080"]

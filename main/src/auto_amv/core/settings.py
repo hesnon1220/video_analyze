@@ -25,9 +25,9 @@ class Settings(BaseSettings):
 
     root: Path = Field(default_factory=_detect_project_root)
     host: str = "127.0.0.1"
-    port: int = 8000
+    port: int = 18080
     max_upload_mb: int = 2048
-    cors_origins: str = "http://127.0.0.1:5173,http://localhost:5173"
+    cors_origins: str = "http://127.0.0.1:15173,http://localhost:15173"
     log_level: str = "INFO"
     enable_yolo: bool = False
     enable_demucs: bool = False

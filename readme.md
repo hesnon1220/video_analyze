@@ -22,7 +22,7 @@ copy .env.example .env
 docker compose -f develop/docker-compose.yml up --build
 ```
 
-開啟 `http://127.0.0.1:5173`。
+開啟 `http://127.0.0.1:15173`。
 
 ### 本機開發
 
@@ -35,7 +35,7 @@ python -m venv .venv
 pip install -r requirements.txt
 $env:PYTHONPATH = "src"
 $env:AUTO_AMV_ROOT = (Resolve-Path ..).Path
-uvicorn auto_amv.api.app:app --reload --host 127.0.0.1 --port 8000
+uvicorn auto_amv.api.app:app --reload --host 127.0.0.1 --port 18080
 ```
 
 若要沿用專案根目錄既有的 `.venv`，把上面的啟動指令改成該環境的 Python 即可。
