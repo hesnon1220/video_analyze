@@ -1,0 +1,161 @@
+:root {
+  color-scheme: dark;
+  --bg: #090b10;
+  --panel: rgba(18, 22, 32, 0.88);
+  --line: rgba(232, 184, 109, 0.18);
+  --gold: #e8b86d;
+  --teal: #7dd3c7;
+  --text: #f4efe6;
+  --muted: #b7b1a6;
+  --danger: #ff8d8d;
+  font-family: "Noto Sans TC", "Outfit", sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  color: var(--text);
+  background:
+    radial-gradient(circle at top left, rgba(232, 184, 109, 0.16), transparent 28%),
+    radial-gradient(circle at 80% 10%, rgba(125, 211, 199, 0.12), transparent 24%),
+    linear-gradient(180deg, #10141d 0%, var(--bg) 48%);
+}
+
+.page {
+  width: min(1120px, calc(100% - 32px));
+  margin: 0 auto;
+  padding: 48px 0 72px;
+}
+
+.hero h1 {
+  margin: 8px 0 12px;
+  font-size: clamp(40px, 6vw, 68px);
+  letter-spacing: 0.04em;
+}
+
+.eyebrow {
+  margin: 0;
+  color: var(--gold);
+  letter-spacing: 0.28em;
+  font-size: 12px;
+}
+
+.lead,
+.placeholder,
+.meta,
+.message {
+  color: var(--muted);
+}
+
+.status-pill {
+  display: inline-flex;
+  margin-top: 12px;
+  padding: 8px 14px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--teal);
+  background: rgba(125, 211, 199, 0.08);
+}
+
+.layout {
+  display: grid;
+  grid-template-columns: 1.05fr 0.95fr;
+  gap: 20px;
+  margin-top: 32px;
+}
+
+.panel {
+  padding: 24px;
+  border: 1px solid var(--line);
+  border-radius: 24px;
+  background: var(--panel);
+  backdrop-filter: blur(16px);
+  box-shadow: 0 24px 80px rgba(0, 0, 0, 0.28);
+}
+
+.drop,
+.slider {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.drop {
+  position: relative;
+  padding: 16px;
+  border: 1px dashed rgba(232, 184, 109, 0.35);
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.02);
+  cursor: pointer;
+}
+
+.drop span,
+.slider span {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.drop input[type="file"] {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.slider input {
+  width: 100%;
+}
+
+button,
+.download {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  width: 100%;
+  min-height: 48px;
+  border: 0;
+  border-radius: 14px;
+  background: linear-gradient(135deg, var(--gold), #f0d7a6);
+  color: #1b140b;
+  font-weight: 700;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.meter {
+  height: 10px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.meter div {
+  height: 100%;
+  background: linear-gradient(90deg, var(--teal), var(--gold));
+}
+
+.preview video {
+  width: 100%;
+  margin: 16px 0;
+  border-radius: 16px;
+  background: #000;
+}
+
+.error {
+  color: var(--danger);
+}
+
+@media (max-width: 860px) {
+  .layout {
+    grid-template-columns: 1fr;
+  }
+}

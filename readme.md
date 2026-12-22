@@ -1,16 +1,66 @@
-自動剪歌姬 版本0.0.1  
-  
-自動剪歌步驟  
-    1.對影像進行灰階直方圖運算、紀錄變化量  
-    2.依照變化量進行畫面分割  
-    3.使用影像辨識模型進行畫面挑選  
-    4.紀錄畫面色階  
-    5.需手動進行歌詞時間軸  
-    6.依照時間軸區間進行畫面填充  
-    7.使用第三方軟體新增音樂字幕  
-第三方軟體  
-    1.demucs 音源分割  
-    2.yolov5 影像辨識  
-    3.labelGo 半自動標記成式(需手動修正程式碼)  
-    4.RhythmicaLyrics 手動標註音節  
-    5.ニコカラメーカー2 卡拉OK字幕   
+# 自動剪歌姬
+
+自動剪歌姬會讀入音樂與影片素材，分析節拍與場景後產出對拍剪輯影片。
+
+## 目前能力
+
+- 多部影片 + 一首音樂的自動剪輯
+- 場景切割、節奏分析、依拍點選鏡
+- 網頁上傳、進度查看、成片下載
+- 本機 CLI 與 Docker Compose 啟動
+
+後續會加入歌詞精準對軸、LLM 決策與 MCP 工具。規劃見 [docs/](docs/README.md)。
+
+## 快速開始
+
+### Docker
+
+```powershell
+copy .env.example .env
+docker compose -f develop/docker-compose.yml up --build
+```
+
+開啟 `http://127.0.0.1:5173`。
+
+### 本機開發
+
+後端：
+
+```powershell
+cd main
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+$env:PYTHONPATH = "src"
+$env:AUTO_AMV_ROOT = (Resolve-Path ..).Path
+uvicorn auto_amv.api.app:app --reload --host 127.0.0.1 --port 8000
+```
+
+若要沿用專案根目錄既有的 `.venv`，把上面的啟動指令改成該環境的 Python 即可。
+
+前端：
+
+```powershell
+cd frontend
+npm install
+npm run dev
+```
+
+系統需已安裝 FFmpeg，並可在終端機執行 `ffmpeg` 與 `ffprobe`。
+
+## 目錄
+
+| 路徑 | 說明 |
+|------|------|
+| `main/` | 後端 API、剪輯管線、CLI、測試 |
+| `frontend/` | 網頁介面 |
+| `develop/` | Docker 與部署設定 |
+| `docs/` | 正式文件 |
+| `data/` | 本機素材 |
+| `models/` | 本機模型 |
+| `output/` | 工作產物 |
+| `__backup__/` | 翻新前備份，確認後再刪 |
+
+## 素材
+
+請只使用你有權使用的音樂與影片。素材放在 `data/video/` 與 `data/audio/`，不會納入 Git。

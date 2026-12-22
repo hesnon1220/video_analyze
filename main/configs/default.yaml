@@ -1,0 +1,29 @@
+project:
+  name: 自動剪歌姬
+  version: 3.0.0
+
+scene_detection:
+  sample_fps: 6
+  resize_width: 160
+  threshold: 0.35
+  min_scene_length: 1.2
+
+rhythm:
+  sample_rate: 22050
+  hop_length: 512
+  beats_per_cut: 4
+
+editing:
+  min_clip_length: 1.0
+  max_clip_length: 4.0
+  reuse_penalty: 0.35
+
+render:
+  width: 1280
+  height: 720
+  fps: 30
+  video_codec: libx264
+  audio_codec: aac
+  crf: 20
+  preset: veryfast
+  timeout_sec: 1800

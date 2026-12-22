@@ -1,0 +1,18 @@
+[project]
+name = "auto-amv"
+version = "3.0.0"
+description = "自動剪歌姬後端與剪輯管線"
+requires-python = ">=3.9"
+readme = "../README.md"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py39"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
