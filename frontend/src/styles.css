@@ -78,10 +78,29 @@ body {
 }
 
 .drop,
-.slider {
+.slider,
+.style-block {
   display: grid;
   gap: 8px;
   margin-bottom: 16px;
+}
+
+.style-block span,
+.history h3 {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.style-row {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+}
+
+.history {
+  margin-top: 24px;
+  display: grid;
+  gap: 8px;
 }
 
 .drop {
@@ -131,6 +150,33 @@ button:disabled {
   cursor: not-allowed;
 }
 
+.style-chip,
+.history-item,
+.secondary {
+  width: auto;
+  min-height: 40px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text);
+  font-weight: 500;
+}
+
+.style-chip.active {
+  border-color: var(--gold);
+  color: var(--gold);
+}
+
+.history-item {
+  display: flex;
+  justify-content: space-between;
+  padding: 0 12px;
+}
+
+.secondary {
+  margin-top: 12px;
+  width: 100%;
+}
+
 .meter {
   height: 10px;
   overflow: hidden;
@@ -157,5 +203,9 @@ button:disabled {
 @media (max-width: 860px) {
   .layout {
     grid-template-columns: 1fr;
+  }
+
+  .style-row {
+    grid-template-columns: repeat(2, 1fr);
   }
 }

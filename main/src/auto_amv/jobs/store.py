@@ -34,7 +34,13 @@ class JobStore:
             "updated_at": _now(),
             "error": None,
             "result": None,
-            "inputs": {"videos": [], "audio": None, "lyrics": None, "beats_per_cut": 4},
+            "inputs": {
+                "videos": [],
+                "audio": None,
+                "lyrics": None,
+                "beats_per_cut": 4,
+                "style": "balanced",
+            },
         }
         self._write(directory, record)
         return record
@@ -56,6 +62,16 @@ class JobStore:
 
     def directory(self, job_id: str) -> Path:
         return job_dir(self.jobs_root, job_id)
+
+    def list_jobs(self, limit: int = 20) -> list[dict[str, Any]]:
+        records = []
+        for path in self.jobs_root.glob("*/job.json"):
+            try:
+                records.append(json.loads(path.read_text(encoding="utf-8")))
+            except (OSError, json.JSONDecodeError):
+                continue
+        records.sort(key=lambda item: item.get("created_at") or "", reverse=True)
+        return records[:limit]
 
     def _write(self, directory: Path, record: dict[str, Any]) -> None:
         path = directory / "job.json"

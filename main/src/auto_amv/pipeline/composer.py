@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
+
+import logging
 
 from auto_amv.core.paths import ensure_within
-from auto_amv.pipeline.probe import run_command
+from auto_amv.pipeline.lyrics import detect_subtitle_font, write_ass
+from auto_amv.pipeline.probe import MediaProbeError, run_command
+
+logger = logging.getLogger(__name__)
 
 
 def _concat_line(path: Path) -> str:
@@ -19,6 +24,7 @@ def render_edit(
     output_path: Path,
     config: dict[str, Any],
     allowed_roots: list[Path],
+    lyrics: Optional[list[dict[str, Any]]] = None,
 ) -> Path:
     render = config.get("render", {})
     width = int(render.get("width", 1280))
@@ -89,13 +95,44 @@ def render_edit(
         timeout=timeout,
     )
 
+    video_for_mux = silent_video
+    if lyrics:
+        write_ass(lyrics, work_dir / "lyrics.ass", width, height, detect_subtitle_font())
+        subtitled = work_dir / "video_sub.mp4"
+        try:
+            run_command(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-i",
+                    "video_only.mp4",
+                    "-vf",
+                    "ass=lyrics.ass",
+                    "-c:v",
+                    video_codec,
+                    "-preset",
+                    preset,
+                    "-crf",
+                    str(crf),
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-an",
+                    "video_sub.mp4",
+                ],
+                timeout=timeout,
+                cwd=str(work_dir),
+            )
+            video_for_mux = subtitled
+        except MediaProbeError as exc:
+            logger.warning("lyrics burn-in failed, continue without subtitles: %s", exc)
+
     output_path.parent.mkdir(parents=True, exist_ok=True)
     run_command(
         [
             "ffmpeg",
             "-y",
             "-i",
-            str(silent_video),
+            str(video_for_mux),
             "-i",
             str(audio_path),
             "-c:v",

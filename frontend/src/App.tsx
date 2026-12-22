@@ -1,5 +1,15 @@
 import { FormEvent, useEffect, useMemo, useState } from "react";
-import { JobRecord, createJob, downloadUrl, fetchHealth, fetchJob } from "./api";
+import {
+  JobRecord,
+  StyleOption,
+  createJob,
+  downloadUrl,
+  fetchHealth,
+  fetchJob,
+  fetchJobs,
+  fetchStyles,
+  retryJob,
+} from "./api";
 
 function fileLabel(files: File[]): string {
   if (!files.length) return "尚未選擇";
@@ -7,15 +17,33 @@ function fileLabel(files: File[]): string {
   return `${files.length} 個檔案`;
 }
 
+const FALLBACK_STYLES: StyleOption[] = [
+  { id: "balanced", label: "均衡", beats_per_cut: 4 },
+  { id: "fast", label: "快切", beats_per_cut: 2 },
+  { id: "lyrical", label: "抒情", beats_per_cut: 8 },
+  { id: "character", label: "角色向", beats_per_cut: 4 },
+];
+
 export default function App() {
   const [videos, setVideos] = useState<File[]>([]);
   const [audio, setAudio] = useState<File | null>(null);
   const [lyrics, setLyrics] = useState<File | null>(null);
   const [beatsPerCut, setBeatsPerCut] = useState(4);
+  const [style, setStyle] = useState("balanced");
+  const [styles, setStyles] = useState<StyleOption[]>(FALLBACK_STYLES);
   const [job, setJob] = useState<JobRecord | null>(null);
+  const [history, setHistory] = useState<JobRecord[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [health, setHealth] = useState("檢查後端中…");
+
+  async function refreshHistory() {
+    try {
+      setHistory(await fetchJobs());
+    } catch {
+      setHistory([]);
+    }
+  }
 
   useEffect(() => {
     fetchHealth()
@@ -23,6 +51,10 @@ export default function App() {
         setHealth(payload.ffmpeg ? "後端與 FFmpeg 已就緒" : "後端已啟動，但找不到 FFmpeg");
       })
       .catch(() => setHealth("後端未連線"));
+    fetchStyles()
+      .then(setStyles)
+      .catch(() => setStyles(FALLBACK_STYLES));
+    refreshHistory();
   }, []);
 
   useEffect(() => {
@@ -33,6 +65,7 @@ export default function App() {
         setJob(next);
         if (next.status === "succeeded" || next.status === "failed") {
           setBusy(false);
+          refreshHistory();
         }
       } catch (err) {
         setError(err instanceof Error ? err.message : "輪詢失敗");
@@ -48,6 +81,11 @@ export default function App() {
     [job],
   );
 
+  function applyStyle(next: StyleOption) {
+    setStyle(next.id);
+    setBeatsPerCut(next.beats_per_cut);
+  }
+
   async function onSubmit(event: FormEvent) {
     event.preventDefault();
     if (!canSubmit || !audio) return;
@@ -59,13 +97,34 @@ export default function App() {
     form.append("audio", audio);
     if (lyrics) form.append("lyrics", lyrics);
     form.append("beats_per_cut", String(beatsPerCut));
+    form.append("style", style);
     try {
       const created = await createJob(form);
       setJob(created);
+      refreshHistory();
     } catch (err) {
       setBusy(false);
       setError(err instanceof Error ? err.message : "建立工作失敗");
     }
+  }
+
+  async function onRetry() {
+    if (!job) return;
+    setBusy(true);
+    setError("");
+    try {
+      const next = await retryJob(job.id);
+      setJob(next);
+    } catch (err) {
+      setBusy(false);
+      setError(err instanceof Error ? err.message : "重試失敗");
+    }
+  }
+
+  async function openHistory(item: JobRecord) {
+    setError("");
+    setJob(item);
+    setBusy(item.status === "queued" || item.status === "running");
   }
 
   return (
@@ -73,7 +132,7 @@ export default function App() {
       <header className="hero">
         <p className="eyebrow">AUTO AMV STUDIO</p>
         <h1>自動剪歌姬</h1>
-        <p className="lead">放入音樂與影片，系統會依拍點挑選畫面並輸出對拍剪輯。</p>
+        <p className="lead">放入音樂與影片，系統會依拍點挑選畫面，並可燒錄歌詞字幕。</p>
         <div className="status-pill">{health}</div>
       </header>
 
@@ -101,7 +160,7 @@ export default function App() {
           </label>
 
           <label className="drop">
-            <span>歌詞（可選，後續版本會用於字幕）</span>
+            <span>歌詞（JSON / LRC / TXT）</span>
             <strong>{lyrics ? lyrics.name : "可先略過"}</strong>
             <input
               type="file"
@@ -109,6 +168,22 @@ export default function App() {
               onChange={(event) => setLyrics(event.target.files?.[0] || null)}
             />
           </label>
+
+          <div className="style-block">
+            <span>剪輯風格</span>
+            <div className="style-row">
+              {styles.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={item.id === style ? "style-chip active" : "style-chip"}
+                  onClick={() => applyStyle(item)}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          </div>
 
           <label className="slider">
             <span>每 {beatsPerCut} 拍切一次</span>
@@ -137,9 +212,10 @@ export default function App() {
               <p className="message">
                 {job.message} · {job.progress}%
               </p>
-              {job.result?.bpm ? (
+              {job.result ? (
                 <p className="meta">
-                  BPM {job.result.bpm} · {job.result.clip_count} 個片段
+                  BPM {job.result.bpm ?? "-"} · {job.result.clip_count ?? 0} 個片段
+                  {job.result.lyric_count ? ` · ${job.result.lyric_count} 句歌詞` : ""}
                 </p>
               ) : null}
               {job.status === "failed" ? <p className="error">{job.error}</p> : null}
@@ -151,10 +227,29 @@ export default function App() {
                   </a>
                 </>
               ) : null}
+              {job.status === "failed" || job.status === "succeeded" ? (
+                <button type="button" className="secondary" onClick={onRetry} disabled={busy}>
+                  用同一批素材重跑
+                </button>
+              ) : null}
             </>
           ) : (
-            <p className="placeholder">成片會顯示在這裡。基礎流程會先完成對拍與畫面拼接。</p>
+            <p className="placeholder">成片會顯示在這裡。可選擇風格、上傳歌詞，完成後直接預覽。</p>
           )}
+
+          <div className="history">
+            <h3>最近工作</h3>
+            {history.length ? (
+              history.slice(0, 6).map((item) => (
+                <button key={item.id} type="button" className="history-item" onClick={() => openHistory(item)}>
+                  <span>{item.id.slice(0, 8)}</span>
+                  <span>{item.status}</span>
+                </button>
+              ))
+            ) : (
+              <p className="placeholder">還沒有工作紀錄。</p>
+            )}
+          </div>
         </section>
       </main>
     </div>

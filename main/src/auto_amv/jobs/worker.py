@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-import copy
 import logging
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 from auto_amv.core.settings import Settings
 from auto_amv.jobs.store import JobStore
 from auto_amv.pipeline.runner import PipelineRunner
+from auto_amv.pipeline.styles import apply_style
 
 logger = logging.getLogger(__name__)
 
@@ -26,16 +27,18 @@ class JobWorker:
         record = self.store.get(job_id)
         videos = [directory / "input" / name for name in record["inputs"]["videos"]]
         audio = directory / "input" / record["inputs"]["audio"]
+        lyrics_name = record["inputs"].get("lyrics")
+        lyrics_path = directory / "input" / lyrics_name if lyrics_name else None
         output_path = directory / "result.mp4"
 
         def progress(percent: int, message: str) -> None:
             self.store.update(job_id, status="running", progress=percent, message=message)
 
         try:
-            self.store.update(job_id, status="running", progress=1, message="開始處理")
-            config = copy.deepcopy(self.base_config)
+            self.store.update(job_id, status="running", progress=1, message="開始處理", error=None)
             beats_per_cut = int(record["inputs"].get("beats_per_cut") or 4)
-            config.setdefault("rhythm", {})["beats_per_cut"] = beats_per_cut
+            style = record["inputs"].get("style") or "balanced"
+            config = apply_style(self.base_config, style, beats_per_cut)
             runner = PipelineRunner(config)
             result = runner.run(
                 video_paths=videos,
@@ -44,6 +47,7 @@ class JobWorker:
                 output_path=output_path,
                 allowed_roots=[directory],
                 progress=progress,
+                lyrics_path=Path(lyrics_path) if lyrics_path else None,
             )
             self.store.update(
                 job_id,
@@ -55,6 +59,8 @@ class JobWorker:
                     "bpm": result["rhythm"].get("bpm"),
                     "clip_count": result["plan"].get("clip_count"),
                     "duration": result["rhythm"].get("duration"),
+                    "lyric_count": len(result.get("lyrics") or []),
+                    "style": style,
                 },
             )
         except Exception as exc:

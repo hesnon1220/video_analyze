@@ -3,14 +3,18 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 
 class MediaProbeError(RuntimeError):
     pass
 
 
-def run_command(args: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+def run_command(
+    args: list[str],
+    timeout: int,
+    cwd: Optional[str] = None,
+) -> subprocess.CompletedProcess[str]:
     try:
         completed = subprocess.run(
             args,
@@ -19,6 +23,7 @@ def run_command(args: list[str], timeout: int) -> subprocess.CompletedProcess[st
             text=True,
             timeout=timeout,
             shell=False,
+            cwd=cwd,
         )
     except FileNotFoundError as exc:
         raise MediaProbeError(f"command not found: {args[0]}") from exc

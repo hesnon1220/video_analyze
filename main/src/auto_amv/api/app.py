@@ -16,6 +16,7 @@ from auto_amv.core.settings import get_settings
 from auto_amv.jobs.store import JobStore
 from auto_amv.jobs.worker import JobWorker
 from auto_amv.pipeline.probe import MediaProbeError, run_command
+from auto_amv.pipeline.styles import STYLE_PRESETS, normalize_style
 
 logger = logging.getLogger(__name__)
 
@@ -46,17 +47,35 @@ def create_app() -> FastAPI:
             ffmpeg_ok = False
         return {"status": "ok", "version": __version__, "ffmpeg": ffmpeg_ok}
 
+    @app.get("/api/styles")
+    def styles() -> dict[str, object]:
+        return {
+            "styles": [
+                {"id": key, "label": value["label"], "beats_per_cut": value["beats_per_cut"]}
+                for key, value in STYLE_PRESETS.items()
+            ]
+        }
+
+    @app.get("/api/jobs")
+    def list_jobs() -> dict[str, object]:
+        return {"jobs": store.list_jobs()}
+
     @app.post("/api/jobs")
     async def create_job(
         videos: list[UploadFile] = File(...),
         audio: UploadFile = File(...),
         lyrics: Optional[UploadFile] = File(None),
         beats_per_cut: int = Form(4),
+        style: str = Form("balanced"),
     ) -> dict[str, object]:
         if not videos:
             raise HTTPException(status_code=400, detail="至少需要一部影片")
         if beats_per_cut < 1 or beats_per_cut > 16:
             raise HTTPException(status_code=400, detail="beats_per_cut 超出允許範圍")
+        try:
+            style_id = normalize_style(style)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         record = store.create()
         job_id = record["id"]
@@ -104,6 +123,7 @@ def create_app() -> FastAPI:
                 "audio": audio_path.name,
                 "lyrics": lyrics_name,
                 "beats_per_cut": beats_per_cut,
+                "style": style_id,
             },
             message="已排隊",
         )
@@ -116,6 +136,18 @@ def create_app() -> FastAPI:
             return store.get(job_id)
         except (FileNotFoundError, PathSandboxError) as exc:
             raise HTTPException(status_code=404, detail="找不到工作") from exc
+
+    @app.post("/api/jobs/{job_id}/retry")
+    def retry_job(job_id: str) -> dict[str, object]:
+        try:
+            record = store.get(job_id)
+        except (FileNotFoundError, PathSandboxError) as exc:
+            raise HTTPException(status_code=404, detail="找不到工作") from exc
+        if record.get("status") not in {"failed", "succeeded"}:
+            raise HTTPException(status_code=409, detail="工作仍在處理中")
+        store.update(job_id, status="queued", progress=0, message="重新排隊", error=None, result=None)
+        worker.submit(job_id)
+        return store.get(job_id)
 
     @app.get("/api/jobs/{job_id}/download")
     def download_job(job_id: str) -> FileResponse:

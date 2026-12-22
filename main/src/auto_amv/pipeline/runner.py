@@ -6,6 +6,8 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from auto_amv.pipeline.composer import render_edit
+from auto_amv.pipeline.features import score_scenes
+from auto_amv.pipeline.lyrics import parse_lyrics
 from auto_amv.pipeline.planner import plan_edit
 from auto_amv.pipeline.probe import probe_media
 from auto_amv.pipeline.rhythm import analyze_rhythm
@@ -27,6 +29,7 @@ class PipelineRunner:
         output_path: Path,
         allowed_roots: list[Path],
         progress: Optional[ProgressFn] = None,
+        lyrics_path: Optional[Path] = None,
     ) -> dict[str, Any]:
         def report(percent: int, message: str) -> None:
             logger.info("%s (%s%%)", message, percent)
@@ -48,6 +51,8 @@ class PipelineRunner:
             if not info["has_video"]:
                 raise ValueError(f"not a video file: {video_path.name}")
             scenes = detect_scenes(video_path, self.config)
+            report(18 + int(40 * index / total), f"評估畫面品質：{video_path.name}")
+            scenes = score_scenes(video_path, scenes)
             videos.append(
                 {
                     "id": f"video_{index:02d}",
@@ -59,6 +64,14 @@ class PipelineRunner:
         (work_dir / "scenes.json").write_text(
             json.dumps(videos, ensure_ascii=False, indent=2), encoding="utf-8"
         )
+
+        lyrics = []
+        if lyrics_path and lyrics_path.exists():
+            report(58, "解析歌詞時間軸")
+            lyrics = parse_lyrics(lyrics_path, float(rhythm["duration"]))
+            (work_dir / "lyrics.json").write_text(
+                json.dumps(lyrics, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
 
         report(60, "產生對拍剪輯表")
         plan = plan_edit(videos, rhythm, self.config)
@@ -74,11 +87,13 @@ class PipelineRunner:
             output_path=output_path,
             config=self.config,
             allowed_roots=allowed_roots,
+            lyrics=lyrics,
         )
         report(100, "完成")
         return {
             "rhythm": rhythm,
             "videos": videos,
             "plan": plan,
+            "lyrics": lyrics,
             "output_path": str(output_path),
         }

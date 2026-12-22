@@ -14,7 +14,7 @@ uvicorn auto_amv.api.app:app --app-dir src --reload --host 127.0.0.1 --port 8000
 CLI：
 
 ```powershell
-python -m auto_amv.cli --videos ..\data\video\example.mp4 --audio ..\data\audio\example.mp3 --output ..\output\cli_result.mp4
+python -m auto_amv.cli --videos ..\data\video\example.mp4 --audio ..\data\audio\example.mp3 --lyrics ..\docs\samples\sample_lyrics.json --style lyrical --output ..\output\cli_result.mp4
 ```
 
 需先讓 `PYTHONPATH` 指向 `main/src`，或在 `main` 以套件方式安裝。

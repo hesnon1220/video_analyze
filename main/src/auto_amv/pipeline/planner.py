@@ -67,12 +67,14 @@ def plan_edit(
                     "scene_start": float(scene["start_time"]),
                     "scene_end": float(scene["end_time"]),
                     "scene_duration": float(scene["duration"]),
+                    "visual_score": float(scene.get("visual_score") or 0.5),
                 }
             )
     if not pool:
         raise ValueError("no scenes available for editing")
 
     reuse_penalty = float(config.get("editing", {}).get("reuse_penalty", 0.35))
+    visual_weight = float(config.get("editing", {}).get("visual_weight", 0.45))
     usage: dict[tuple[str, int], int] = {}
     clips: list[dict[str, Any]] = []
 
@@ -84,9 +86,15 @@ def plan_edit(
             key = (candidate["video_id"], int(candidate["scene_id"]))
             used = usage.get(key, 0)
             length_score = min(candidate["scene_duration"] / need, 1.5)
-            score = length_score - used * reuse_penalty
+            score = (
+                length_score * (1.0 - visual_weight)
+                + candidate["visual_score"] * visual_weight
+                - used * reuse_penalty
+            )
             # Rotate through the pool so consecutive clips are less repetitive.
             score -= 0.01 * ((index + int(candidate["scene_id"])) % max(len(pool), 1))
+            if clips and candidate["video_id"] == clips[-1]["video_id"] and len({item["video_id"] for item in pool}) > 1:
+                score -= 0.08
             if score > best_score:
                 best_score = score
                 best = candidate

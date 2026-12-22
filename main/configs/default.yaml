@@ -14,9 +14,11 @@ rhythm:
   beats_per_cut: 4
 
 editing:
+  style: balanced
   min_clip_length: 1.0
   max_clip_length: 4.0
   reuse_penalty: 0.35
+  visual_weight: 0.45
 
 render:
   width: 1280
