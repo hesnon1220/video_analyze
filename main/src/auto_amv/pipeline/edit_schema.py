@@ -88,9 +88,8 @@ def validate_edit(
 
         scene_start = float(scene["start_time"])
         scene_end = float(scene["end_time"])
-        if source_start < scene_start - 0.05 or source_start + source_duration > scene_end + 0.35:
-            if source_start < 0 or source_start + source_duration > float(scene.get("video_duration") or scene_end) + 0.05:
-                raise EditSchemaError("clip source is outside the selected scene")
+        if source_start < scene_start - 0.05 or source_start + source_duration > scene_end + 0.05:
+            raise EditSchemaError("clip source is outside the selected scene")
 
         transition = str(clip.get("transition") or "cut").strip().lower()
         if transition not in ALLOWED_TRANSITIONS:

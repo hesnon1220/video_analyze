@@ -18,36 +18,63 @@ def build_beat_segments(rhythm: dict[str, Any], config: dict[str, Any]) -> list[
 
     editing = config.get("editing", {})
     rhythm_cfg = config.get("rhythm", {})
-    min_clip = float(editing.get("min_clip_length", 1.0))
-    max_clip = float(editing.get("max_clip_length", 4.0))
-    beats_per_cut = max(1, int(rhythm_cfg.get("beats_per_cut", 4)))
+    min_clip = float(editing.get("min_clip_length", 0.8))
+    max_clip = float(editing.get("max_clip_length", 8.0))
+    hold_min = float(editing.get("hold_min_sec", 3.0))
+    hold_target = float(editing.get("hold_target_sec", 4.0))
+    hold_max = float(editing.get("hold_max_sec", 5.0))
+    insert_beats = max(1, int(editing.get("insert_beats", 2)))
+    insert_group = max(1, int(editing.get("insert_group", 3)))
+    insert_mode = str(editing.get("insert_mode") or "chorus")
+    manual_beats = int(rhythm_cfg.get("beats_per_cut") or 0)
     beat_times = [float(item) for item in rhythm.get("beat_times") or [] if 0 <= float(item) <= duration]
     onset_times = [float(item) for item in rhythm.get("onset_times") or [] if 0 <= float(item) <= duration]
     energy_curve = rhythm.get("energy_curve") or []
     mean_energy = _mean_curve(energy_curve)
     sections = rhythm.get("sections") or []
+    interval = _beat_interval(rhythm, beat_times)
 
+    if duration + 1e-6 < hold_min:
+        return [{"start": 0.0, "end": round(duration, 3)}]
+
+    hold_beats = manual_beats if manual_beats > 0 else _beats_for_span(hold_target, interval, hold_min, min(hold_max, max_clip))
     cuts = [0.0]
     if beat_times:
-        last_cut_index = -beats_per_cut
-        for index, beat in enumerate(beat_times):
-            stride = _cut_stride(beats_per_cut, beat, energy_curve, mean_energy, sections)
-            if energy_curve and mean_energy:
-                if index - last_cut_index < stride:
-                    continue
-            elif index % beats_per_cut != 0:
-                continue
-            snapped = _snap_to_onset(beat, onset_times)
-            if snapped - cuts[-1] >= min_clip:
-                cuts.append(snapped)
-                last_cut_index = index
+        index = 0
+        inserts_left = 0
+        hold_after_group = False
+        while index < len(beat_times):
+            beat = beat_times[index]
+            label = str((section_at(sections, beat) or {}).get("label") or "")
+            if (
+                inserts_left <= 0
+                and not hold_after_group
+                and _allow_insert(insert_mode, label, beat, energy_curve, mean_energy)
+            ):
+                inserts_left = insert_group
+            inserting = inserts_left > 0
+            stride = insert_beats if inserting else hold_beats
+            if inserting:
+                inserts_left -= 1
+                hold_after_group = inserts_left <= 0
+            else:
+                hold_after_group = False
+            next_index = index + stride
+            if next_index >= len(beat_times):
+                break
+            snapped = _snap_to_onset(beat_times[next_index], onset_times)
+            span = snapped - cuts[-1]
+            floor = min_clip if inserting else min(hold_min, hold_max, max_clip)
+            if span + 1e-6 >= floor and (inserting or duration - snapped >= min(hold_min, 1.6)):
+                cuts.append(round(snapped, 3))
+            index = next_index
     else:
-        cursor = min_clip
-        while cursor < duration - min_clip:
-            cuts.append(cursor)
-            cursor += min(max_clip, 2.0)
+        cursor = min(hold_target, max_clip)
+        while cursor < duration - min(hold_min, duration - cursor):
+            cuts.append(round(cursor, 3))
+            cursor += min(hold_target, max_clip)
 
-    if duration - cuts[-1] < min_clip and len(cuts) > 1:
+    if duration - cuts[-1] < min(hold_min, 1.2) and len(cuts) > 1:
         cuts.pop()
     cuts.append(duration)
 
@@ -128,13 +155,24 @@ def plan_edit(
     visual_weight = float(config.get("editing", {}).get("visual_weight", 0.45))
     character_weight = float(config.get("editing", {}).get("character_weight", 0.0))
     remain = max(0.0, 1.0 - visual_weight - character_weight)
+    min_clip = float(config.get("editing", {}).get("min_clip_length", 0.8))
+    max_clip = float(config.get("editing", {}).get("max_clip_length", 8.0))
+    anchors = sorted(
+        {
+            round(float(item), 3)
+            for item in list(rhythm.get("beat_times") or []) + list(rhythm.get("onset_times") or [])
+            if 0 <= float(item) <= float(rhythm["duration"])
+        }
+    )
     usage: dict[tuple[str, int], int] = {}
     used_scenes: list[dict[str, Any]] = []
     used_groups: set[tuple[str, int]] = set()
     used_starts: dict[str, list[float]] = {}
     clips: list[dict[str, Any]] = []
 
-    for index, segment in enumerate(segments):
+    index = 0
+    while index < len(segments):
+        segment = segments[index]
         need = max(0.2, float(segment["end"]) - float(segment["start"]))
         section = section_at(sections, float(segment["start"])) or {}
         section_label = str(section.get("label") or "")
@@ -156,13 +194,30 @@ def plan_edit(
                 ]
                 if not unused:
                     raise ValueError("可用的不重複鏡頭不足，請增加影片或縮短音樂")
-                long_enough = [candidate for candidate in unused if candidate["scene_duration"] + 0.05 >= need]
-                candidates = long_enough or unused
+                long_enough = [candidate for candidate in unused if candidate["scene_duration"] + 0.02 >= need]
+                if long_enough:
+                    candidates = long_enough
+                elif index < len(segments) - 1:
+                    candidates = [candidate for candidate in unused if candidate["scene_duration"] + 0.02 >= min_clip]
+                    if not candidates:
+                        raise ValueError("可用的不重複鏡頭不足，請增加影片或縮短音樂")
+                else:
+                    longest = max((float(item["scene_duration"]) for item in unused), default=0.0)
+                    if _split_tail_to_fit(segments, index, longest, anchors, min_clip, float(rhythm["duration"])):
+                        need = max(0.2, float(segments[index]["end"]) - float(segments[index]["start"]))
+                        segment = segments[index]
+                        blocked.clear()
+                        continue
+                    raise ValueError("可用的不重複鏡頭不足，請增加影片或縮短音樂")
             elif blocked:
                 candidates = [
                     candidate
                     for candidate in pool
                     if (candidate["video_id"], int(candidate["scene_id"])) not in blocked
+                    and (
+                        candidate["scene_duration"] + 0.02 >= need
+                        or (index < len(segments) - 1 and candidate["scene_duration"] + 0.02 >= min_clip)
+                    )
                 ]
                 if not candidates:
                     raise ValueError("可用的不重複鏡頭不足，請增加影片或縮短音樂")
@@ -171,7 +226,7 @@ def plan_edit(
             for candidate in candidates:
                 key = (candidate["video_id"], int(candidate["scene_id"]))
                 used = usage.get(key, 0)
-                length_score = min(candidate["scene_duration"] / need, 1.5)
+                length_score = _length_fit(float(candidate["scene_duration"]), need)
                 score = (
                     length_score * remain
                     + candidate["visual_score"] * visual_weight
@@ -193,13 +248,38 @@ def plan_edit(
             if best["scene_duration"] > need:
                 offset = (best["scene_duration"] - need) / 2
                 source_start = best["scene_start"] + offset
-            if source_start + need > video_duration:
-                source_start = max(0.0, video_duration - need)
-            source_duration = min(need, max(0.2, video_duration - source_start))
-            threshold = float(config.get("editing", {}).get("text_threshold", 0.72))
-            if _window_has_text(best, source_start, source_duration, threshold):
+            elif best["scene_duration"] + 0.05 < need:
+                source_start = best["scene_start"]
+            scene_start = float(best["scene_start"])
+            scene_end = float(best["scene_end"])
+            window_end = min(float(best.get("window_end") or video_duration or scene_end), scene_end)
+            if source_start < scene_start:
+                source_start = scene_start
+            if source_start + need > window_end:
+                source_start = max(scene_start, window_end - need)
+            if source_start + need > scene_end + 0.02 or source_start + need > video_duration + 0.02:
+                fitted = _fit_segment_to_scene(
+                    segments,
+                    index,
+                    float(best["scene_duration"]),
+                    anchors,
+                    min_clip,
+                    max_clip,
+                    float(rhythm["duration"]),
+                )
+                if fitted:
+                    need = max(0.2, float(segments[index]["end"]) - float(segments[index]["start"]))
+                    blocked.clear()
+                    continue
                 blocked.add((best["video_id"], int(best["scene_id"])))
                 continue
+            source_duration = need
+            threshold = float(config.get("editing", {}).get("text_threshold", 0.72))
+            safe_start = _text_free_start(best, source_start, source_duration, threshold)
+            if safe_start is None:
+                blocked.add((best["video_id"], int(best["scene_id"])))
+                continue
+            source_start = safe_start
             break
         key = (best["video_id"], int(best["scene_id"]))
         usage[key] = usage.get(key, 0) + 1
@@ -207,6 +287,15 @@ def plan_edit(
         group_key = _group_key(best)
         if group_key is not None:
             used_groups.add(group_key)
+        _consume_overlapping_scenes(
+            best,
+            source_start,
+            source_duration,
+            pool,
+            usage,
+            used_scenes,
+            used_groups,
+        )
         used_starts.setdefault(str(best["video_id"]), []).append(float(best["scene_start"]))
         previous_section = str(clips[-1].get("section") or "") if clips else ""
         clips.append(
@@ -234,6 +323,7 @@ def plan_edit(
                 ),
             }
         )
+        index += 1
 
     return {
         "audio_duration": float(rhythm["duration"]),
@@ -258,6 +348,31 @@ def _spread_bonus(
         return 0.0
     nearest = min(abs(float(candidate["scene_start"]) - item) for item in starts)
     return weight * min(nearest / span, 1.0)
+
+
+def _text_free_start(
+    candidate: dict[str, Any],
+    preferred_start: float,
+    source_duration: float,
+    threshold: float,
+) -> Optional[float]:
+    scene_start = float(candidate["scene_start"])
+    scene_end = float(candidate["scene_end"])
+    latest = max(scene_start, scene_end - source_duration)
+    options = [preferred_start, scene_start, latest, (scene_start + latest) / 2]
+    seen: set[float] = set()
+    for start in options:
+        stamp = round(min(max(start, scene_start), latest), 3)
+        if stamp in seen:
+            continue
+        seen.add(stamp)
+        if stamp + source_duration > scene_end + 0.02:
+            continue
+        if not _window_has_text(candidate, stamp, source_duration, threshold):
+            return stamp
+    if not Path(str(candidate.get("video_path") or "")).is_file():
+        return round(preferred_start, 3)
+    return None
 
 
 def _window_has_text(
@@ -291,6 +406,30 @@ def _window_has_text(
     return checked > 0 and hits >= 1
 
 
+def _consume_overlapping_scenes(
+    chosen: dict[str, Any],
+    source_start: float,
+    source_duration: float,
+    pool: list[dict[str, Any]],
+    usage: dict[tuple[str, int], int],
+    used_scenes: list[dict[str, Any]],
+    used_groups: set[tuple[str, int]],
+) -> None:
+    used_end = source_start + source_duration
+    for candidate in pool:
+        if candidate["video_id"] != chosen["video_id"]:
+            continue
+        if candidate["scene_end"] <= source_start + 0.05 or candidate["scene_start"] >= used_end - 0.05:
+            continue
+        key = (str(candidate["video_id"]), int(candidate["scene_id"]))
+        usage[key] = max(usage.get(key, 0), 1)
+        if candidate not in used_scenes:
+            used_scenes.append(candidate)
+        group_key = _group_key(candidate)
+        if group_key is not None:
+            used_groups.add(group_key)
+
+
 def _group_key(candidate: dict[str, Any]) -> tuple[str, int] | None:
     if candidate.get("scene_group") is None:
         return None
@@ -317,6 +456,46 @@ def _repeats_used_scene(
         ):
             return True
     return False
+
+
+def _beat_interval(rhythm: dict[str, Any], beat_times: list[float]) -> float:
+    gaps = [beat_times[index] - beat_times[index - 1] for index in range(1, len(beat_times))]
+    gaps = [gap for gap in gaps if gap > 0.05]
+    if gaps:
+        gaps.sort()
+        return gaps[len(gaps) // 2]
+    bpm = float(rhythm.get("bpm") or 0.0)
+    if bpm > 1:
+        return 60.0 / bpm
+    return 0.5
+
+
+def _beats_for_span(target: float, interval: float, minimum: float, maximum: float) -> int:
+    interval = max(interval, 0.05)
+    beats = max(1, int(round(target / interval)))
+    while beats > 1 and beats * interval > maximum + 1e-6:
+        beats -= 1
+    while (beats + 1) * interval <= maximum + 1e-6 and beats * interval + 1e-6 < minimum:
+        beats += 1
+    return max(1, beats)
+
+
+def _allow_insert(
+    mode: str,
+    label: str,
+    timestamp: float,
+    energy_curve: list[dict[str, Any]],
+    mean_energy: Optional[float],
+) -> bool:
+    if label in {"intro", "outro", "inst"}:
+        return False
+    local = _curve_value(energy_curve, timestamp) if energy_curve else None
+    loud = bool(mean_energy and local is not None and local >= mean_energy * 1.2)
+    if mode == "rare":
+        return label == "chorus" and loud
+    if mode == "energy":
+        return label == "chorus" or loud
+    return label == "chorus"
 
 
 def _cut_stride(
@@ -378,6 +557,105 @@ def _contains_any(text: str, words: tuple[str, ...]) -> bool:
     return any(word in text for word in words)
 
 
+def _length_fit(scene_duration: float, need: float) -> float:
+    if need <= 0:
+        return 0.0
+    if scene_duration + 0.02 < need:
+        return max(0.0, scene_duration / need) * 0.4
+    leftover = max(0.0, scene_duration - need)
+    return max(0.35, 1.0 - leftover / max(scene_duration, need))
+
+
+def _split_tail_to_fit(
+    segments: list[dict[str, float]],
+    index: int,
+    longest_scene: float,
+    anchors: list[float],
+    min_clip: float,
+    duration: float,
+) -> bool:
+    if index != len(segments) - 1 or longest_scene + 0.02 < min_clip:
+        return False
+    start = float(segments[index]["start"])
+    end = float(segments[index]["end"])
+    if end - start <= longest_scene + 0.02:
+        return False
+    limit = start + longest_scene
+    candidates = [
+        item
+        for item in anchors
+        if start + min_clip - 1e-6 <= item <= limit + 1e-6 and item <= end - min_clip + 1e-6
+    ]
+    if candidates:
+        cut = max(candidates)
+    else:
+        cut = min(limit, end - min_clip)
+        if cut < start + min_clip:
+            return False
+    segments[index]["end"] = round(cut, 3)
+    segments.append({"start": round(cut, 3), "end": round(duration, 3)})
+    return True
+
+
+def _fit_segment_to_scene(
+    segments: list[dict[str, float]],
+    index: int,
+    scene_duration: float,
+    anchors: list[float],
+    min_clip: float,
+    max_clip: float,
+    duration: float,
+) -> bool:
+    if index >= len(segments) - 1:
+        return False
+    start = float(segments[index]["start"])
+    end = float(segments[index]["end"])
+    limit = min(end, start + max(scene_duration, 0.0))
+    candidates = [
+        item
+        for item in anchors
+        if start + min_clip - 1e-6 <= item <= limit + 1e-6 and item < end - 0.05
+    ]
+    if not candidates:
+        return False
+    fitted = max(candidates)
+    if fitted <= start + 0.05:
+        return False
+    segments[index]["end"] = round(fitted, 3)
+    segments[index + 1]["start"] = round(fitted, 3)
+    _split_long_segment(segments, index + 1, anchors, max_clip, min_clip, duration)
+    return True
+
+
+def _split_long_segment(
+    segments: list[dict[str, float]],
+    index: int,
+    anchors: list[float],
+    max_clip: float,
+    min_clip: float,
+    duration: float,
+) -> None:
+    if index >= len(segments):
+        return
+    segment = segments[index]
+    while float(segment["end"]) - float(segment["start"]) > max_clip + 0.05:
+        limit = float(segment["start"]) + max_clip
+        candidates = [
+            item
+            for item in anchors
+            if float(segment["start"]) + min_clip - 1e-6 <= item <= limit + 1e-6
+            and item <= float(segment["end"]) - min_clip + 1e-6
+        ]
+        if not candidates:
+            break
+        cut = max(candidates)
+        segments.insert(index + 1, {"start": round(cut, 3), "end": float(segment["end"])})
+        segment["end"] = round(cut, 3)
+        segment = segments[index]
+    if index == len(segments) - 1:
+        segments[index]["end"] = round(duration, 3)
+
+
 def _snap_to_onset(beat: float, onset_times: list[float], window: float = 0.08) -> float:
     if not onset_times:
         return beat
@@ -415,12 +693,14 @@ def _choose_transition(
     previous_section: str,
     duration: float,
 ) -> str:
-    if duration < 0.45:
-        return "cut"
     if index == 0 or index == total - 1:
-        return "fade"
+        return "fade" if duration >= 2.0 else "cut"
     if previous_section and section and previous_section != section:
-        return "flash" if section == "chorus" else "dissolve"
+        if section == "chorus":
+            return "flash"
+        return "dissolve" if duration >= 2.0 else "cut"
+    if duration < 2.0:
+        return "cut"
     return "cut"
 
 

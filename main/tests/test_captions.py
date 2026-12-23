@@ -25,6 +25,7 @@ def test_histogram_scenes_include_method(tmp_path: Path) -> None:
     assert all(scene["scene_method"] == "histogram" for scene in scenes)
     assert scenes[0]["start_time"] == 0.0
     assert scenes[-1]["end_time"] > 3.0
+    assert abs(scenes[0]["end_time"] - 2.0) <= 0.15
 
 
 def test_describe_scenes_writes_caption_fields(tmp_path: Path) -> None:

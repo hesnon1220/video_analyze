@@ -38,7 +38,7 @@ class JobStore:
                 "videos": [],
                 "audio": None,
                 "lyrics": None,
-                "beats_per_cut": 4,
+                "beats_per_cut": 0,
                 "style": "balanced",
                 "use_character": True,
                 "use_vocals": False,

@@ -83,7 +83,7 @@ def test_plan_edit_skips_visual_duplicates() -> None:
         {
             "id": "video_00",
             "path": "a.mp4",
-            "info": {"duration": 12.0},
+            "info": {"duration": 16.0},
             "scenes": [
                 {
                     "id": 0,
@@ -109,10 +109,18 @@ def test_plan_edit_skips_visual_duplicates() -> None:
                     "visual_score": 0.4,
                     "signature": other,
                 },
+                {
+                    "id": 3,
+                    "start_time": 12.0,
+                    "end_time": 16.0,
+                    "duration": 4.0,
+                    "visual_score": 0.35,
+                    "signature": signature_from_frame(_pattern(7)),
+                },
             ],
         }
     ]
-    rhythm = {"duration": 3.0, "bpm": 120, "beat_times": [1.0, 2.0]}
+    rhythm = {"duration": 8.0, "bpm": 120, "beat_times": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]}
     config = {
         "rhythm": {"beats_per_cut": 4},
         "editing": {

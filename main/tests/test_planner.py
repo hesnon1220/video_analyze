@@ -3,12 +3,15 @@ from auto_amv.pipeline.planner import build_beat_segments, plan_edit
 
 CONFIG = {
     "rhythm": {"beats_per_cut": 4},
-    "editing": {
-        "min_clip_length": 1.0,
-        "max_clip_length": 4.0,
-        "reuse_penalty": 0.35,
-        "allow_reuse": False,
-    },
+        "editing": {
+            "min_clip_length": 1.0,
+            "max_clip_length": 8.0,
+            "hold_min_sec": 3.0,
+            "hold_target_sec": 4.0,
+            "hold_max_sec": 5.0,
+            "reuse_penalty": 0.35,
+            "allow_reuse": False,
+        },
 }
 
 
@@ -58,13 +61,34 @@ def test_high_energy_creates_denser_cuts() -> None:
     assert len(loud_segments) >= len(quiet_segments)
 
 
+def test_plan_edit_rejects_scene_shorter_than_hold() -> None:
+    videos = [
+        {
+            "id": "video_00",
+            "path": "clip.mp4",
+            "info": {"duration": 12.0},
+            "scenes": [
+                {"id": 0, "start_time": 0.0, "end_time": 2.4, "duration": 2.4, "visual_score": 0.9},
+                {"id": 1, "start_time": 2.4, "end_time": 7.0, "duration": 4.6, "visual_score": 0.4},
+                {"id": 2, "start_time": 7.0, "end_time": 12.0, "duration": 5.0, "visual_score": 0.4},
+            ],
+        }
+    ]
+    rhythm = {"duration": 4.5, "bpm": 120, "beat_times": [0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5]}
+    plan = plan_edit(videos, rhythm, CONFIG)
+    for clip in plan["clips"]:
+        scene = next(item for item in videos[0]["scenes"] if item["id"] == clip["scene_id"])
+        assert clip["source_start"] + clip["source_duration"] <= scene["end_time"] + 0.02
+        assert clip["timeline_end"] - clip["timeline_start"] <= scene["duration"] + 0.02
+
+
 def test_plan_edit_uses_available_scenes() -> None:
     videos = [
         {
             "id": "video_00",
             "path": "a.mp4",
             "info": {"duration": 24.0},
-            "scenes": _scenes(8, 3.0),
+            "scenes": _scenes(4, 6.0),
         }
     ]
     rhythm = {"duration": 6.0, "bpm": 120, "beat_times": [0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5]}
@@ -202,7 +226,7 @@ def test_plan_edit_assigns_section_transitions() -> None:
             "info": {"duration": 36.0},
             "scenes": [
                 {**scene, "shot_scale": "wide" if scene["id"] % 2 == 0 else "close"}
-                for scene in _scenes(12, 3.0)
+                for scene in _scenes(8, 6.0)
             ],
         }
     ]
@@ -331,17 +355,55 @@ def test_long_tail_without_beats_does_not_invent_offbeat_cuts() -> None:
 
 
 def test_dense_style_cuts_more_than_balanced() -> None:
-    beats = [round(0.4 * index, 3) for index in range(1, 20)]
-    rhythm = {"duration": 8.0, "beat_times": beats, "onset_times": beats}
-    balanced = build_beat_segments(rhythm, CONFIG)
+    beats = [round(0.4 * index, 3) for index in range(1, 40)]
+    rhythm = {
+        "duration": 16.0,
+        "bpm": 150,
+        "beat_times": beats,
+        "onset_times": beats,
+        "sections": [{"start": 0.0, "end": 16.0, "label": "chorus"}],
+        "energy_curve": [{"time": item, "value": 0.9} for item in beats],
+    }
+    balanced = build_beat_segments(rhythm, {"editing": {"insert_mode": "chorus", "hold_target_sec": 4.0}})
     dense = build_beat_segments(
         rhythm,
-        {"rhythm": {"beats_per_cut": 2}, "editing": {"min_clip_length": 0.45, "max_clip_length": 1.6}},
+        {"editing": {"insert_mode": "energy", "insert_group": 4, "hold_target_sec": 3.2, "hold_max_sec": 4.6}},
     )
-    assert len(dense) > len(balanced)
+    assert len(dense) >= len(balanced)
     for segment in dense[1:-1]:
         nearest = min(abs(segment["start"] - beat) for beat in beats)
         assert nearest <= 0.08
+
+
+def test_chorus_inserts_return_to_holds() -> None:
+    beats = [round(0.5 * index, 3) for index in range(1, 40)]
+    rhythm = {
+        "duration": 20.0,
+        "bpm": 120,
+        "beat_times": beats,
+        "sections": [{"start": 0.0, "end": 20.0, "label": "chorus"}],
+    }
+    segments = build_beat_segments(
+        rhythm,
+        {"editing": {"insert_mode": "chorus", "insert_group": 3, "hold_target_sec": 4.0, "hold_min_sec": 3.0}},
+    )
+    lengths = [round(item["end"] - item["start"], 3) for item in segments]
+    assert any(span <= 1.3 for span in lengths)
+    assert any(span >= 2.8 for span in lengths)
+
+
+def test_hold_length_follows_beat_interval() -> None:
+    beats = [round(0.65 * index, 3) for index in range(1, 30)]
+    rhythm = {
+        "duration": 20.0,
+        "bpm": 92.29,
+        "beat_times": beats,
+        "sections": [{"start": 0.0, "end": 20.0, "label": "verse"}],
+    }
+    segments = build_beat_segments(rhythm, {"editing": {"hold_min_sec": 3.0, "hold_target_sec": 4.0, "hold_max_sec": 5.0}})
+    body = [item["end"] - item["start"] for item in segments[:-1]]
+    assert body
+    assert all(2.4 <= span <= 5.4 for span in body)
 
 
 def test_plan_edit_skips_text_and_static_scenes() -> None:

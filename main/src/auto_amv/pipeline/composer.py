@@ -31,13 +31,18 @@ def render_edit(
     render = config.get("render", {})
     width = int(render.get("width", 1280))
     height = int(render.get("height", 720))
-    fps = int(render.get("fps", 30))
-    crf = int(render.get("crf", 20))
-    preset = str(render.get("preset", "veryfast"))
+    fps = _resolve_fps(plan, render)
+    crf = int(render.get("crf", 18))
+    preset = str(render.get("preset", "medium"))
+    intermediate_crf = int(render.get("intermediate_crf", crf if preset == "ultrafast" else 12))
+    intermediate_preset = str(render.get("intermediate_preset", preset if preset == "ultrafast" else "veryfast"))
     timeout = int(render.get("timeout_sec", 1800))
     video_codec = str(render.get("video_codec", "libx264"))
     audio_codec = str(render.get("audio_codec", "aac"))
     handle_limit = float(render.get("crossfade_handle_sec", 3.0))
+    dissolve_sec = float(render.get("crossfade_sec", 0.5))
+    end_card_sec = float(render.get("end_card_sec", 0.0))
+    end_card_text = str(render.get("end_card_text") or "自動剪歌姬")
     burn = bool(render.get("burn_subtitles", False))
     font_size = int(render.get("subtitle_size", 56))
     margin = int(render.get("subtitle_margin", 48))
@@ -45,7 +50,7 @@ def render_edit(
     work_dir.mkdir(parents=True, exist_ok=True)
     vf = (
         f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,fps={fps},setsar=1"
+        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,fps={_fps_text(fps)},setsar=1"
     )
     clips = list(plan["clips"])
     rendered: list[dict[str, Any]] = []
@@ -54,7 +59,7 @@ def render_edit(
         if not any(_is_within(source, root) for root in allowed_roots):
             raise ValueError("clip source is outside allowed roots")
         body_frames = _clip_frame_count(clip, fps)
-        head_frames, tail_frames = _handle_frames(clips, index, fps, handle_limit)
+        head_frames, tail_frames = _handle_frames(clips, index, fps, handle_limit, dissolve_sec)
         clip_path = work_dir / f"clip_{int(clip['index']):04d}.mp4"
         _render_clip(
             clip=clip,
@@ -66,8 +71,8 @@ def render_edit(
             head_frames=head_frames,
             tail_frames=tail_frames,
             video_codec=video_codec,
-            preset=preset,
-            crf=crf,
+            preset=intermediate_preset,
+            crf=intermediate_crf,
             timeout=timeout,
         )
         rendered.append(
@@ -88,11 +93,40 @@ def render_edit(
         work_dir,
         fps,
         video_codec,
+        intermediate_preset,
+        intermediate_crf,
+        timeout,
+        total_frames,
+    )
+    if end_card_sec > 0:
+        silent_video = _append_end_card(
+            silent_video,
+            work_dir,
+            width,
+            height,
+            fps,
+            end_card_sec,
+            end_card_text,
+            video_codec,
+            intermediate_preset,
+            intermediate_crf,
+            timeout,
+        )
+        total_frames = _video_frames(silent_video, fps)
+    silent_video = _deliver_video(
+        silent_video,
+        work_dir / "video_deliver.mp4",
+        fps,
+        video_codec,
         preset,
         crf,
         timeout,
         total_frames,
     )
+    if silent_video.name != "video_only.mp4":
+        delivered = work_dir / "video_only.mp4"
+        shutil.copyfile(silent_video, delivered)
+        silent_video = delivered
 
     if lyrics:
         ass_path = work_dir / "lyrics.ass"
@@ -124,7 +158,7 @@ def render_edit(
                     "-i",
                     "video_only.mp4",
                     "-vf",
-                    f"ass=lyrics.ass,fps={fps},setpts=N/{fps}/TB",
+                    f"ass=lyrics.ass,fps={_fps_text(fps)},setpts=N/{_fps_pts(fps)}/TB",
                     "-c:v",
                     video_codec,
                     "-preset",
@@ -136,7 +170,7 @@ def render_edit(
                     "-bf",
                     "0",
                     "-r",
-                    str(fps),
+                    _fps_text(fps),
                     "-frames:v",
                     str(total_frames),
                     "-an",
@@ -150,6 +184,8 @@ def render_edit(
             logger.warning("lyrics burn-in failed, continue without subtitles: %s", exc)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_duration = total_frames / float(fps)
+    mux_audio = _pad_audio_if_needed(audio_path, work_dir, output_duration, end_card_sec, timeout)
     run_command(
         [
             "ffmpeg",
@@ -157,16 +193,19 @@ def render_edit(
             "-i",
             str(video_for_mux),
             "-i",
-            str(audio_path),
+            str(mux_audio),
             "-c:v",
             "copy",
             "-c:a",
             audio_codec,
-            "-shortest",
             "-map",
             "0:v:0",
             "-map",
             "1:a:0",
+            "-t",
+            f"{output_duration:.3f}",
+            "-movflags",
+            "+faststart",
             str(output_path),
         ],
         timeout=timeout,
@@ -187,7 +226,6 @@ def rewrite_subtitles(
     render = config.get("render", {})
     width = int(render.get("width", 1280))
     height = int(render.get("height", 720))
-    fps = int(render.get("fps", 30))
     timeout = int(render.get("timeout_sec", 1800))
     silent_video = work_dir / "video_only.mp4"
     if not silent_video.exists():
@@ -206,10 +244,10 @@ def rewrite_subtitles(
     shutil.copyfile(ass_path, sidecar)
     if not burn:
         return sidecar
-    total_frames = _frame_count(silent_video, fps)
-    render_edit_config = dict(config)
-    render_edit_config.setdefault("render", {})
-    render_edit_config["render"] = {**render, "burn_subtitles": True, "subtitle_size": font_size, "subtitle_margin": margin}
+    from auto_amv.pipeline.probe import probe_media
+
+    fps = float(probe_media(silent_video).get("fps") or 0.0) or _resolve_fps({"clips": []}, render)
+    total_frames = _video_frames(silent_video, fps)
     subtitled = work_dir / "video_sub.mp4"
     run_command(
         [
@@ -218,21 +256,25 @@ def rewrite_subtitles(
             "-i",
             "video_only.mp4",
             "-vf",
-            f"ass=lyrics.ass,fps={fps},setpts=N/{fps}/TB",
+            f"ass=lyrics.ass,fps={_fps_text(fps)},setpts=N/{_fps_pts(fps)}/TB",
             "-c:v",
             str(render.get("video_codec", "libx264")),
             "-preset",
-            str(render.get("preset", "veryfast")),
+            str(render.get("preset", "medium")),
             "-crf",
-            str(render.get("crf", 20)),
+            str(render.get("crf", 18)),
             "-pix_fmt",
             "yuv420p",
+            "-frames:v",
+            str(total_frames),
             "-an",
             "video_sub.mp4",
         ],
         timeout=timeout,
         cwd=str(work_dir),
     )
+    output_duration = total_frames / float(fps)
+    mux_audio = _pad_audio_if_needed(audio_path, work_dir, output_duration, 0.0, timeout)
     run_command(
         [
             "ffmpeg",
@@ -240,16 +282,17 @@ def rewrite_subtitles(
             "-i",
             str(subtitled),
             "-i",
-            str(audio_path),
+            str(mux_audio),
             "-c:v",
             "copy",
             "-c:a",
             str(render.get("audio_codec", "aac")),
-            "-shortest",
             "-map",
             "0:v:0",
             "-map",
             "1:a:0",
+            "-t",
+            f"{output_duration:.3f}",
             str(output_path),
         ],
         timeout=timeout,
@@ -262,7 +305,7 @@ def _render_clip(
     source: Path,
     clip_path: Path,
     vf: str,
-    fps: int,
+    fps: float,
     body_frames: int,
     head_frames: int,
     tail_frames: int,
@@ -304,6 +347,7 @@ def _render_clip(
             "yuv420p",
             "-bf",
             "0",
+            *_intra_args(crf),
             "-frames:v",
             str(frame_count),
             "-avoid_negative_ts",
@@ -318,7 +362,7 @@ def _assemble_clips(
     rendered: list[dict[str, Any]],
     silent_video: Path,
     work_dir: Path,
-    fps: int,
+    fps: float,
     video_codec: str,
     preset: str,
     crf: int,
@@ -437,7 +481,7 @@ def _concat_clips(
     clip_paths: list[Path],
     output_path: Path,
     work_dir: Path,
-    fps: int,
+    fps: float,
     video_codec: str,
     preset: str,
     crf: int,
@@ -459,7 +503,7 @@ def _concat_clips(
             "-map",
             "0:v:0",
             "-vf",
-            f"setpts=N/{fps}/TB,fps={fps}",
+            f"setpts=N/{_fps_pts(fps)}/TB,fps={_fps_text(fps)}",
             "-an",
             "-dn",
             "-c:v",
@@ -472,8 +516,9 @@ def _concat_clips(
             "yuv420p",
             "-bf",
             "0",
+            *_intra_args(crf),
             "-r",
-            str(fps),
+            _fps_text(fps),
             "-frames:v",
             str(total_frames),
             str(output_path),
@@ -487,7 +532,7 @@ def _clip_piece(
     dest: Path,
     start_frame: int,
     frame_count: int,
-    fps: int,
+    fps: float,
     video_codec: str,
     preset: str,
     crf: int,
@@ -505,7 +550,7 @@ def _trim_frames(
     dest: Path,
     start_frame: int,
     frame_count: int,
-    fps: int,
+    fps: float,
     video_codec: str,
     preset: str,
     crf: int,
@@ -518,7 +563,7 @@ def _trim_frames(
             "-i",
             str(source),
             "-vf",
-            f"trim=start_frame={start_frame}:end_frame={start_frame + frame_count},setpts=N/{fps}/TB,fps={fps}",
+            f"trim=start_frame={start_frame}:end_frame={start_frame + frame_count},setpts=N/{_fps_pts(fps)}/TB,fps={_fps_text(fps)}",
             "-an",
             "-c:v",
             video_codec,
@@ -528,6 +573,7 @@ def _trim_frames(
             str(crf),
             "-pix_fmt",
             "yuv420p",
+            *_intra_args(crf),
             "-frames:v",
             str(frame_count),
             str(dest),
@@ -542,7 +588,7 @@ def _xfade_pair(
     dest: Path,
     left_frames: int,
     overlap: int,
-    fps: int,
+    fps: float,
     video_codec: str,
     preset: str,
     crf: int,
@@ -560,7 +606,7 @@ def _xfade_pair(
             "-i",
             str(right),
             "-filter_complex",
-            f"[0:v][1:v]xfade=transition=fade:duration={duration:.6f}:offset={offset:.6f}[v]",
+            f"[0:v][1:v]xfade=transition=fade:duration={duration:.6f}:offset={offset:.6f},setpts=N/{_fps_pts(fps)}/TB[v]",
             "-map",
             "[v]",
             "-an",
@@ -572,6 +618,9 @@ def _xfade_pair(
             str(crf),
             "-pix_fmt",
             "yuv420p",
+            *_intra_args(crf),
+            "-r",
+            _fps_text(fps),
             "-frames:v",
             str(expected_frames),
             str(dest),
@@ -580,7 +629,7 @@ def _xfade_pair(
     )
 
 
-def _available_handle_frames(clip: dict[str, Any], fps: int, side: str, handle_limit: float) -> int:
+def _available_handle_frames(clip: dict[str, Any], fps: float, side: str, handle_limit: float) -> int:
     body = max(float(clip.get("source_duration") or 0.0), 0.2)
     window_start = float(clip.get("window_start") or 0.0)
     window_end = float(clip.get("window_end") or (float(clip["source_start"]) + body + handle_limit))
@@ -596,8 +645,9 @@ def _available_handle_frames(clip: dict[str, Any], fps: int, side: str, handle_l
 def _dissolve_handles(
     clips: list[dict[str, Any]],
     index: int,
-    fps: int,
+    fps: float,
     handle_limit: float,
+    dissolve_sec: float,
 ) -> tuple[int, int]:
     if index <= 0 or str(clips[index].get("transition") or "") != "dissolve":
         return 0, 0
@@ -605,10 +655,14 @@ def _dissolve_handles(
     current = clips[index]
     previous_body = _clip_frame_count(previous, fps)
     current_body = _clip_frame_count(current, fps)
+    # Handles may reach back up to handle_limit, but the on-screen dissolve stays short.
+    fade_frames = max(2, int(round(max(dissolve_sec, 0.2) * fps)))
+    if previous_body < fade_frames * 2 or current_body < fade_frames * 2:
+        return 0, 0
     limit = max(1, int(round(handle_limit * fps)))
     tail_cap = min(limit, _available_handle_frames(previous, fps, "tail", handle_limit), max(0, previous_body - 1))
     head_cap = min(limit, _available_handle_frames(current, fps, "head", handle_limit), max(0, current_body - 1))
-    overlap = min(limit, previous_body, current_body, tail_cap + head_cap)
+    overlap = min(fade_frames, previous_body // 3, current_body // 3, tail_cap + head_cap)
     if overlap < 2 or tail_cap <= 0 or head_cap <= 0:
         return 0, 0
     tail = min(tail_cap, overlap // 2)
@@ -623,19 +677,20 @@ def _dissolve_handles(
 def _handle_frames(
     clips: list[dict[str, Any]],
     index: int,
-    fps: int,
+    fps: float,
     handle_limit: float,
+    dissolve_sec: float,
 ) -> tuple[int, int]:
     head = 0
     tail = 0
     if index > 0:
-        _, head = _dissolve_handles(clips, index, fps, handle_limit)
+        _, head = _dissolve_handles(clips, index, fps, handle_limit, dissolve_sec)
     if index + 1 < len(clips):
-        tail, _ = _dissolve_handles(clips, index + 1, fps, handle_limit)
+        tail, _ = _dissolve_handles(clips, index + 1, fps, handle_limit, dissolve_sec)
     return head, tail
 
 
-def _video_frames(path: Path, fps: int) -> int:
+def _video_frames(path: Path, fps: float) -> int:
     from auto_amv.pipeline.probe import probe_media
 
     completed = run_command(
@@ -661,7 +716,7 @@ def _video_frames(path: Path, fps: int) -> int:
     return max(1, int(round(float(info.get("duration") or 0.0) * fps)))
 
 
-def _clip_frame_count(clip: dict[str, Any], fps: int) -> int:
+def _clip_frame_count(clip: dict[str, Any], fps: float) -> int:
     if clip.get("timeline_start") is not None and clip.get("timeline_end") is not None:
         start_frame = int(round(float(clip["timeline_start"]) * fps))
         end_frame = int(round(float(clip["timeline_end"]) * fps))
@@ -683,7 +738,206 @@ def _clip_filter(base_vf: str, clip: dict[str, Any], duration: float) -> str:
     return base_vf
 
 
-def _frame_count(path: Path, fps: int) -> int:
+def _intra_args(crf: int) -> list[str]:
+    if crf <= 14:
+        return ["-g", "1"]
+    return []
+
+
+def _fps_text(fps: float) -> str:
+    if abs(fps - 24000 / 1001) < 0.02:
+        return "24000/1001"
+    if abs(fps - round(fps)) < 0.001:
+        return str(int(round(fps)))
+    return f"{fps:.5f}".rstrip("0").rstrip(".")
+
+
+def _fps_pts(fps: float) -> str:
+    text = _fps_text(fps)
+    if "/" in text:
+        return f"({text})"
+    return text
+
+
+def _resolve_fps(plan: dict[str, Any], render: dict[str, Any]) -> float:
+    configured = render.get("fps", "source")
+    if configured not in (None, "", "source", 0, "0"):
+        return float(configured)
+    from auto_amv.pipeline.probe import probe_media
+
+    rates: list[float] = []
+    seen: set[str] = set()
+    for clip in plan.get("clips") or []:
+        path = str(clip.get("video_path") or "")
+        if not path or path in seen or not Path(path).is_file():
+            continue
+        seen.add(path)
+        fps = float(probe_media(Path(path)).get("fps") or 0.0)
+        if fps > 1:
+            rates.append(fps)
+    if rates and max(rates) - min(rates) <= 0.05:
+        return rates[0]
+    if rates:
+        ordered = sorted(rates)
+        return ordered[len(ordered) // 2]
+    return 24000 / 1001.0
+
+
+def _deliver_video(
+    source: Path,
+    dest: Path,
+    fps: float,
+    video_codec: str,
+    preset: str,
+    crf: int,
+    timeout: int,
+    total_frames: int,
+) -> Path:
+    run_command(
+        [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(source),
+            "-map",
+            "0:v:0",
+            "-vf",
+            f"fps={_fps_text(fps)},setpts=N/{_fps_pts(fps)}/TB",
+            "-an",
+            "-c:v",
+            video_codec,
+            "-preset",
+            preset,
+            "-crf",
+            str(crf),
+            "-pix_fmt",
+            "yuv420p",
+            "-bf",
+            "0",
+            "-r",
+            _fps_text(fps),
+            "-frames:v",
+            str(total_frames),
+            "-video_track_timescale",
+            "90000",
+            str(dest),
+        ],
+        timeout=timeout,
+    )
+    return dest
+
+
+def _subtitle_font_file() -> Optional[str]:
+    candidates = [
+        Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+        Path("/usr/share/fonts/opentype/noto/NotoSansCJKtc-Regular.otf"),
+        Path("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc"),
+        Path(r"C:\Windows\Fonts\msjh.ttc"),
+        Path(r"C:\Windows\Fonts\msyh.ttc"),
+    ]
+    for path in candidates:
+        if path.exists():
+            return path.as_posix()
+    return None
+
+
+def _pad_audio_if_needed(
+    audio_path: Path,
+    work_dir: Path,
+    output_duration: float,
+    extra_sec: float,
+    timeout: int,
+) -> Path:
+    from auto_amv.pipeline.probe import probe_media
+
+    audio_duration = float(probe_media(audio_path).get("duration") or 0.0)
+    if extra_sec <= 0 and audio_duration + 0.05 >= output_duration:
+        return audio_path
+    padded = work_dir / "audio_padded.wav"
+    pad = max(extra_sec, output_duration - audio_duration, 0.05)
+    run_command(
+        [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(audio_path),
+            "-af",
+            f"apad=pad_dur={pad:.3f}",
+            "-t",
+            f"{output_duration:.3f}",
+            str(padded),
+        ],
+        timeout=timeout,
+    )
+    return padded
+
+
+def _append_end_card(
+    source: Path,
+    work_dir: Path,
+    width: int,
+    height: int,
+    fps: float,
+    seconds: float,
+    text: str,
+    video_codec: str,
+    preset: str,
+    crf: int,
+    timeout: int,
+) -> Path:
+    card = work_dir / "end_card.mp4"
+    frames = max(1, int(round(seconds * fps)))
+    font = _subtitle_font_file()
+    vf = f"fps={_fps_text(fps)},setsar=1"
+    if font:
+        safe_font = font.replace(":", r"\:").replace("'", r"\'")
+        safe_text = text.replace("\\", r"\\").replace(":", r"\:").replace("'", r"\'")
+        vf = (
+            f"{vf},drawtext=fontfile='{safe_font}':text='{safe_text}':"
+            f"fontsize=64:fontcolor=white:x=(w-text_w)/2:y=(h-text_h)/2"
+        )
+    run_command(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=c=black:s={width}x{height}:d={seconds:.3f}:r={_fps_text(fps)}",
+            "-vf",
+            vf,
+            "-frames:v",
+            str(frames),
+            "-c:v",
+            video_codec,
+            "-preset",
+            preset,
+            "-crf",
+            str(crf),
+            "-pix_fmt",
+            "yuv420p",
+            *_intra_args(crf),
+            "-an",
+            str(card),
+        ],
+        timeout=timeout,
+    )
+    joined = work_dir / "video_with_card.mp4"
+    _concat_clips(
+        [source, card],
+        joined,
+        work_dir,
+        fps,
+        video_codec,
+        preset,
+        crf,
+        timeout,
+        _video_frames(source, fps) + frames,
+    )
+    return joined
+
+
+def _frame_count(path: Path, fps: float) -> int:
     from auto_amv.pipeline.probe import probe_media
 
     info = probe_media(path)

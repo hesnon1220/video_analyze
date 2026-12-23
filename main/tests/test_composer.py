@@ -13,7 +13,7 @@ from auto_amv.pipeline.probe import probe_media
 pytestmark = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg is required")
 
 
-def _color_video(path: Path, color: str, seconds: float) -> None:
+def _color_video(path: Path, color: str, seconds: float, rate: str = "24") -> None:
     subprocess.run(
         [
             "ffmpeg",
@@ -21,7 +21,7 @@ def _color_video(path: Path, color: str, seconds: float) -> None:
             "-f",
             "lavfi",
             "-i",
-            f"color=c={color}:s=320x180:d={seconds}:r=24",
+            f"color=c={color}:s=320x180:d={seconds}:r={rate}",
             "-c:v",
             "libx264",
             "-pix_fmt",
@@ -272,3 +272,175 @@ def test_cross_dissolve_sequence_keeps_exact_frames(tmp_path: Path) -> None:
     assert abs(float(joined["duration"]) - 4.0) < 0.05
     info = probe_media(output)
     assert abs(float(info["duration"]) - 4.0) < 0.08
+
+
+def test_render_edit_dissolves_fractional_source_fps(tmp_path: Path) -> None:
+    source = tmp_path / "source.mp4"
+    audio = tmp_path / "song.wav"
+    _color_video(source, "blue", 8.0, rate="24000/1001")
+    _tone(audio, 4.0)
+    plan = {
+        "clips": [
+            {
+                "index": 0,
+                "video_path": str(source),
+                "timeline_start": 0.0,
+                "timeline_end": 2.0,
+                "source_start": 1.0,
+                "source_duration": 2.0,
+                "window_start": 0.0,
+                "window_end": 8.0,
+                "transition": "cut",
+            },
+            {
+                "index": 1,
+                "video_path": str(source),
+                "timeline_start": 2.0,
+                "timeline_end": 4.0,
+                "source_start": 4.0,
+                "source_duration": 2.0,
+                "window_start": 0.0,
+                "window_end": 8.0,
+                "transition": "dissolve",
+            },
+        ]
+    }
+    output = tmp_path / "ntsc-dissolve.mp4"
+    render_edit(
+        plan=plan,
+        audio_path=audio,
+        work_dir=tmp_path / "render",
+        output_path=output,
+        config={
+            "render": {
+                "width": 320,
+                "height": 180,
+                "fps": "source",
+                "preset": "ultrafast",
+                "crf": 28,
+                "crossfade_handle_sec": 3.0,
+                "crossfade_sec": 0.5,
+            }
+        },
+        allowed_roots=[tmp_path],
+    )
+    joined = probe_media(tmp_path / "render" / "video_only.mp4")
+    assert abs(float(joined["duration"]) - 4.0) < 0.08
+    info = probe_media(output)
+    assert abs(float(info["fps"]) - (24000 / 1001)) < 0.02
+    assert abs(float(info["duration"]) - 4.0) < 0.12
+
+
+def test_render_edit_concats_fractional_source_fps(tmp_path: Path) -> None:
+    source = tmp_path / "source.mp4"
+    audio = tmp_path / "song.wav"
+    _color_video(source, "red", 4.0, rate="24000/1001")
+    _tone(audio, 3.0)
+    plan = {
+        "clips": [
+            {
+                "index": 0,
+                "video_path": str(source),
+                "timeline_start": 0.0,
+                "timeline_end": 1.5,
+                "source_start": 0.2,
+                "source_duration": 1.5,
+                "transition": "cut",
+            },
+            {
+                "index": 1,
+                "video_path": str(source),
+                "timeline_start": 1.5,
+                "timeline_end": 3.0,
+                "source_start": 2.0,
+                "source_duration": 1.5,
+                "transition": "cut",
+            },
+        ]
+    }
+    output = tmp_path / "ntsc.mp4"
+    render_edit(
+        plan=plan,
+        audio_path=audio,
+        work_dir=tmp_path / "render",
+        output_path=output,
+        config={"render": {"width": 320, "height": 180, "fps": "source", "preset": "ultrafast", "crf": 28}},
+        allowed_roots=[tmp_path],
+    )
+    info = probe_media(output)
+    assert abs(float(info["fps"]) - (24000 / 1001)) < 0.02
+    joined = probe_media(tmp_path / "render" / "video_only.mp4")
+    assert abs(float(joined["duration"]) - 3.0) < 0.08
+
+
+def test_render_edit_keeps_source_frame_rate(tmp_path: Path) -> None:
+    source = tmp_path / "source.mp4"
+    audio = tmp_path / "song.wav"
+    _color_video(source, "red", 3.0)
+    _tone(audio, 2.0)
+    plan = {
+        "clips": [
+            {
+                "index": 0,
+                "video_path": str(source),
+                "source_start": 0.2,
+                "source_duration": 2.0,
+                "transition": "cut",
+            }
+        ]
+    }
+    output = tmp_path / "source-fps.mp4"
+    render_edit(
+        plan=plan,
+        audio_path=audio,
+        work_dir=tmp_path / "render",
+        output_path=output,
+        config={"render": {"width": 320, "height": 180, "fps": "source", "preset": "ultrafast", "crf": 28}},
+        allowed_roots=[tmp_path],
+    )
+    info = probe_media(output)
+    assert abs(float(info["fps"]) - 24.0) < 0.05
+    assert abs(float(info["duration"]) - 2.0) < 0.12
+
+
+def test_render_edit_appends_end_card(tmp_path: Path) -> None:
+    source = tmp_path / "source.mp4"
+    audio = tmp_path / "song.wav"
+    _color_video(source, "blue", 3.0)
+    _tone(audio, 2.0)
+    plan = {
+        "clips": [
+            {
+                "index": 0,
+                "video_path": str(source),
+                "timeline_start": 0.0,
+                "timeline_end": 2.0,
+                "source_start": 0.2,
+                "source_duration": 2.0,
+                "transition": "cut",
+            }
+        ]
+    }
+    output = tmp_path / "card.mp4"
+    render_edit(
+        plan=plan,
+        audio_path=audio,
+        work_dir=tmp_path / "render",
+        output_path=output,
+        config={
+            "render": {
+                "width": 320,
+                "height": 180,
+                "fps": 30,
+                "preset": "ultrafast",
+                "crf": 28,
+                "end_card_sec": 5.0,
+                "end_card_text": "自動剪歌姬",
+            }
+        },
+        allowed_roots=[tmp_path],
+    )
+    info = probe_media(output)
+    assert abs(float(info["duration"]) - 7.0) < 0.15
+    joined = probe_media(tmp_path / "render" / "video_only.mp4")
+    assert abs(float(joined["duration"]) - 7.0) < 0.08

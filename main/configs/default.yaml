@@ -29,12 +29,18 @@ oped:
 rhythm:
   sample_rate: 22050
   hop_length: 512
-  beats_per_cut: 4
+  beats_per_cut: 0
 
 editing:
   style: balanced
-  min_clip_length: 1.0
-  max_clip_length: 4.0
+  min_clip_length: 0.8
+  max_clip_length: 8.0
+  hold_min_sec: 3.0
+  hold_target_sec: 4.0
+  hold_max_sec: 5.0
+  insert_beats: 2
+  insert_group: 3
+  insert_mode: chorus
   reuse_penalty: 0.35
   allow_reuse: false
   duplicate_color: 0.88
@@ -67,13 +73,34 @@ features:
 render:
   width: 1280
   height: 720
-  fps: 30
+  fps: source
   video_codec: libx264
   audio_codec: aac
-  crf: 20
-  preset: veryfast
+  crf: 18
+  preset: medium
+  intermediate_crf: 12
+  intermediate_preset: veryfast
   timeout_sec: 1800
   burn_subtitles: false
   subtitle_size: 56
   subtitle_margin: 48
   crossfade_handle_sec: 3.0
+  crossfade_sec: 0.5
+  end_card_sec: 5.0
+  end_card_text: 自動剪歌姬
+
+timeline_qa:
+  enabled: true
+  flash_max_frames: 4
+  beat_tolerance_sec: 0.08
+  sample_width: 160
+
+refine:
+  enabled: true
+  max_rounds: 5
+  min_delta: 0.004
+  weights:
+    rhythm: 0.35
+    continuity: 0.25
+    color: 0.25
+    spectrum: 0.15

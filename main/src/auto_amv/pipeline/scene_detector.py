@@ -114,6 +114,15 @@ def _histogram_scenes(
             cut_times.append(timestamp)
         previous_hist = hist
         previous_gray = gray
+    cut_times = refine_cut_times(
+        video_path,
+        cut_times,
+        fps=fps,
+        sample_fps=sample_fps,
+        threshold=threshold,
+        resize_width=resize_width,
+        min_scene_length=min_scene_length,
+    )
     if window_end - cut_times[-1] < min_scene_length and len(cut_times) > 1:
         cut_times.pop()
     cut_times.append(window_end)
@@ -122,6 +131,108 @@ def _histogram_scenes(
     for index in range(len(cut_times) - 1):
         scenes.append(_scene(index, cut_times[index], cut_times[index + 1], "histogram"))
     return scenes
+
+
+def refine_cut_times(
+    video_path: Path,
+    cut_times: list[float],
+    fps: float,
+    sample_fps: float,
+    threshold: float,
+    resize_width: int,
+    min_scene_length: float,
+) -> list[float]:
+    if len(cut_times) < 2 or fps <= 1:
+        return cut_times
+    capture = cv2.VideoCapture(str(video_path))
+    if not capture.isOpened():
+        return cut_times
+    span = max(1.0 / max(sample_fps, 1.0), 1.0 / fps) + (2.0 / fps)
+    refined = [float(cut_times[0])]
+    try:
+        for cut in cut_times[1:]:
+            search_start = max(refined[-1] + min_scene_length * 0.5, float(cut) - span)
+            found = _first_change_time(
+                capture,
+                fps,
+                search_start,
+                float(cut),
+                threshold,
+                resize_width,
+            )
+            refined.append(found if found is not None else float(cut))
+    finally:
+        capture.release()
+    return refined
+
+
+def refine_scene_bounds(
+    video_path: Path,
+    scenes: list[dict[str, Any]],
+    config: dict[str, Any],
+) -> list[dict[str, Any]]:
+    if not scenes:
+        return scenes
+    settings = config.get("scene_detection", {})
+    info = probe_media(video_path)
+    fps = float(info.get("fps") or 24.0)
+    cuts = [float(scenes[0]["start_time"])]
+    cuts.extend(float(scene["end_time"]) for scene in scenes)
+    refined = refine_cut_times(
+        video_path,
+        cuts,
+        fps=fps,
+        sample_fps=float(settings.get("sample_fps", 6)),
+        threshold=float(settings.get("threshold", 0.35)),
+        resize_width=int(settings.get("resize_width", 160)),
+        min_scene_length=float(settings.get("min_scene_length", 1.2)),
+    )
+    updated = []
+    for index, scene in enumerate(scenes):
+        item = dict(scene)
+        start = refined[index]
+        end = refined[index + 1]
+        item["start_time"] = round(start, 3)
+        item["end_time"] = round(end, 3)
+        item["duration"] = round(max(0.0, end - start), 3)
+        updated.append(item)
+    return updated
+
+
+def _first_change_time(
+    capture: cv2.VideoCapture,
+    fps: float,
+    start_time: float,
+    end_time: float,
+    threshold: float,
+    resize_width: int,
+) -> Optional[float]:
+    start_frame = max(0, int(round(start_time * fps)))
+    end_frame = max(start_frame + 1, int(round(end_time * fps)))
+    capture.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
+    anchor_hist = None
+    anchor_gray = None
+    frame_index = start_frame
+    while frame_index <= end_frame:
+        ok, frame = capture.read()
+        if not ok or frame is None:
+            break
+        height, width = frame.shape[:2]
+        scale = resize_width / max(width, 1)
+        resized = cv2.resize(frame, (resize_width, max(1, int(height * scale))))
+        hist = _histogram(resized)
+        gray = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY)
+        if anchor_hist is None or anchor_gray is None:
+            anchor_hist = hist
+            anchor_gray = gray
+            frame_index += 1
+            continue
+        hist_distance = float(cv2.compareHist(anchor_hist, hist, cv2.HISTCMP_BHATTACHARYYA))
+        frame_delta = float(np.mean(cv2.absdiff(anchor_gray, gray))) / 255.0
+        if hist_distance >= threshold or frame_delta >= 0.18:
+            return frame_index / fps
+        frame_index += 1
+    return None
 
 
 def _scene(index: int, start: float, end: float, method: str) -> dict[str, Any]:
