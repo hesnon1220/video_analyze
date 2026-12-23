@@ -16,9 +16,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--audio", required=True, help="輸入音樂路徑")
     parser.add_argument("--output", required=True, help="輸出影片路徑")
     parser.add_argument("--lyrics", default="", help="歌詞檔路徑")
-    parser.add_argument("--style", default="balanced", help="balanced/fast/lyrical/character")
+    parser.add_argument("--style", default="balanced", help="balanced/fast/dense/lyrical/character")
     parser.add_argument("--beats-per-cut", type=int, default=0, help="覆寫每幾拍切一次")
     parser.add_argument("--work-dir", default="", help="工作目錄")
+    parser.add_argument("--character", dest="character", action="store_true", default=True)
+    parser.add_argument("--no-character", dest="character", action="store_false")
+    parser.add_argument("--vocals", action="store_true", help="嘗試分離人聲後再分析節奏")
     return parser
 
 
@@ -44,6 +47,21 @@ def main() -> None:
 
     beats = args.beats_per_cut if args.beats_per_cut > 0 else None
     config = apply_style(settings.pipeline_config(), style, beats)
+    features = config.get("features") or {}
+    config["runtime"] = {
+        "models_dir": str(settings.models_dir),
+        "enable_yolo": bool(settings.enable_yolo and args.character),
+        "enable_demucs": bool(args.vocals),
+        "enable_character": bool(args.character),
+        "enable_transnet": bool(features.get("transnet")),
+        "enable_beat_this": bool(features.get("beat_this")),
+        "enable_songformer": bool(features.get("songformer")),
+        "llm_api_key": settings.llm_api_key,
+        "llm_base_url": settings.llm_base_url,
+        "llm_model": settings.llm_model,
+    }
+    if not args.character:
+        config["editing"]["character_weight"] = 0.0
     runner = PipelineRunner(config)
     allowed_roots = [path.parent for path in video_paths] + [work_dir, output_path.parent]
     if lyrics_path:
@@ -62,6 +80,23 @@ def main() -> None:
                 "output": result["output_path"],
                 "bpm": result["rhythm"]["bpm"],
                 "lyric_count": len(result.get("lyrics") or []),
+                "analysis_source": result["rhythm"].get("analysis_source"),
+                "lyric_alignment": result["rhythm"].get("lyric_alignment") or "timed",
+                "beat_source": result["rhythm"].get("beat_source"),
+                "structure_source": result["rhythm"].get("structure_source"),
+                "section_count": len(result["rhythm"].get("sections") or []),
+                "video_count": len(video_paths),
+                "clip_count": result["plan"].get("clip_count"),
+                "unique_scenes": len(
+                    {
+                        (clip.get("video_id"), clip.get("scene_id"))
+                        for clip in result["plan"].get("clips") or []
+                    }
+                ),
+                "director_source": result["plan"].get("director_source") or "rules",
+                "transitions": sorted(
+                    {str(clip.get("transition") or "cut") for clip in result["plan"].get("clips") or []}
+                ),
             },
             ensure_ascii=False,
         )

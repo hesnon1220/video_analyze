@@ -5,16 +5,33 @@ import logging
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from auto_amv.pipeline.captions import describe_scenes
 from auto_amv.pipeline.composer import render_edit
+from auto_amv.pipeline.detection import score_characters
+from auto_amv.pipeline.director import direct_edit
 from auto_amv.pipeline.features import score_scenes
-from auto_amv.pipeline.lyrics import parse_lyrics
-from auto_amv.pipeline.planner import plan_edit
+from auto_amv.pipeline.lyrics import parse_lyrics, plain_lyric_alignment_mode
+from auto_amv.pipeline.oped import clip_scenes_to_window, detect_content_windows
 from auto_amv.pipeline.probe import probe_media
 from auto_amv.pipeline.rhythm import analyze_rhythm
 from auto_amv.pipeline.scene_detector import detect_scenes
+from auto_amv.pipeline.similarity import assign_scene_groups, drop_interstitial_scenes
+from auto_amv.pipeline.vectors import attach_scene_vectors
+from auto_amv.pipeline.stems import isolate_vocals
 
 logger = logging.getLogger(__name__)
 ProgressFn = Callable[[int, str], None]
+
+
+def _mark_static_scenes(scenes: list[dict[str, Any]], config: dict[str, Any]) -> list[dict[str, Any]]:
+    threshold = float((config.get("editing") or {}).get("static_motion", 0.025))
+    marked = []
+    for scene in scenes:
+        item = dict(scene)
+        if "motion" in item:
+            item["static"] = float(item.get("motion") or 0.0) < threshold
+        marked.append(item)
+    return marked
 
 
 class PipelineRunner:
@@ -37,27 +54,68 @@ class PipelineRunner:
                 progress(percent, message)
 
         work_dir.mkdir(parents=True, exist_ok=True)
-        report(5, "分析音樂節奏")
-        rhythm = analyze_rhythm(audio_path, self.config)
+        runtime = self.config.get("runtime") or {}
+        features = self.config.get("features") or {}
+
+        vocals_path = None
+        if runtime.get("enable_demucs") or features.get("demucs"):
+            report(4, "分離人聲")
+            vocals_path = isolate_vocals(audio_path, work_dir, enabled=True)
+
+        report(8, "分析音樂節奏")
+        rhythm = analyze_rhythm(audio_path, self.config, analysis_audio=vocals_path)
+        lyric_alignment = "timed"
         (work_dir / "rhythm.json").write_text(
             json.dumps(rhythm, ensure_ascii=False, indent=2), encoding="utf-8"
         )
 
         videos: list[dict[str, Any]] = []
         total = max(len(video_paths), 1)
+        use_character = bool(
+            runtime.get("enable_character", True)
+            or runtime.get("enable_yolo")
+            or (self.config.get("editing") or {}).get("style") == "character"
+        )
+        report(10, "偵測片頭片尾")
+        windows = detect_content_windows(video_paths, self.config)
+        (work_dir / "oped.json").write_text(
+            json.dumps(windows, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
         for index, video_path in enumerate(video_paths):
-            report(10 + int(40 * index / total), f"分析影片場景：{video_path.name}")
+            report(12 + int(38 * index / total), f"分析影片場景：{video_path.name}")
             info = probe_media(video_path)
             if not info["has_video"]:
                 raise ValueError(f"not a video file: {video_path.name}")
-            scenes = detect_scenes(video_path, self.config)
-            report(18 + int(40 * index / total), f"評估畫面品質：{video_path.name}")
-            scenes = score_scenes(video_path, scenes)
+            window = windows[index]
+            scenes = detect_scenes(
+                video_path,
+                self.config,
+                start_time=float(window["start"]),
+                end_time=float(window["end"]),
+            )
+            scenes = clip_scenes_to_window(scenes, float(window["start"]), float(window["end"]))
+            if not scenes:
+                raise ValueError(f"no story scenes after trimming OP/ED: {video_path.name}")
+            report(20 + int(38 * index / total), f"評估畫面品質：{video_path.name}")
+            scenes = score_scenes(video_path, scenes, self.config)
+            scenes = drop_interstitial_scenes(scenes)
+            if not scenes:
+                raise ValueError(f"no story scenes after trimming OP/ED: {video_path.name}")
+            if features.get("shot_captions", True):
+                report(22 + int(38 * index / total), f"描述鏡頭內容：{video_path.name}")
+                scenes = describe_scenes(video_path, scenes)
+                scenes = _mark_static_scenes(scenes, self.config)
+            if use_character:
+                report(24 + int(38 * index / total), f"評估角色畫面：{video_path.name}")
+                scenes = score_characters(video_path, scenes, self.config)
+            scenes = assign_scene_groups(scenes, self.config)
+            scenes = attach_scene_vectors(scenes, index, len(video_paths), window)
             videos.append(
                 {
                     "id": f"video_{index:02d}",
                     "path": str(video_path),
                     "info": info,
+                    "content_window": window,
                     "scenes": scenes,
                 }
             )
@@ -68,18 +126,31 @@ class PipelineRunner:
         lyrics = []
         if lyrics_path and lyrics_path.exists():
             report(58, "解析歌詞時間軸")
-            lyrics = parse_lyrics(lyrics_path, float(rhythm["duration"]))
+            suffix = lyrics_path.suffix.lower()
+            alignment = None
+            if suffix not in {".json", ".lrc"}:
+                alignment = {
+                    "vocal_activity": rhythm.get("vocal_activity") or [],
+                    "energy_curve": rhythm.get("energy_curve") or [],
+                    "sections": rhythm.get("sections") or [],
+                }
+                lyric_alignment = plain_lyric_alignment_mode(float(rhythm["duration"]), alignment)
+            lyrics = parse_lyrics(lyrics_path, float(rhythm["duration"]), alignment=alignment)
+            rhythm["lyric_alignment"] = lyric_alignment
             (work_dir / "lyrics.json").write_text(
                 json.dumps(lyrics, ensure_ascii=False, indent=2), encoding="utf-8"
             )
+            (work_dir / "rhythm.json").write_text(
+                json.dumps(rhythm, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
 
-        report(60, "產生對拍剪輯表")
-        plan = plan_edit(videos, rhythm, self.config)
+        report(62, "產生對拍剪輯表")
+        plan = direct_edit(videos, rhythm, self.config, lyrics=lyrics)
         (work_dir / "edit_decision.json").write_text(
             json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8"
         )
 
-        report(70, "合成成片")
+        report(72, "合成成片")
         render_edit(
             plan=plan,
             audio_path=audio_path,
@@ -89,6 +160,10 @@ class PipelineRunner:
             allowed_roots=allowed_roots,
             lyrics=lyrics,
         )
+        sidecar = output_path.with_suffix(".ass")
+        rendered_ass = work_dir / "render" / "lyrics.ass"
+        if rendered_ass.exists():
+            sidecar.write_text(rendered_ass.read_text(encoding="utf-8"), encoding="utf-8")
         report(100, "完成")
         return {
             "rhythm": rhythm,
@@ -96,4 +171,5 @@ class PipelineRunner:
             "plan": plan,
             "lyrics": lyrics,
             "output_path": str(output_path),
+            "subtitle_path": str(sidecar) if sidecar.exists() else "",
         }

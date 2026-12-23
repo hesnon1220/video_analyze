@@ -39,6 +39,23 @@ class JobWorker:
             beats_per_cut = int(record["inputs"].get("beats_per_cut") or 4)
             style = record["inputs"].get("style") or "balanced"
             config = apply_style(self.base_config, style, beats_per_cut)
+            use_character = bool(record["inputs"].get("use_character", True))
+            use_vocals = bool(record["inputs"].get("use_vocals", False))
+            features = config.get("features") or {}
+            config["runtime"] = {
+                "models_dir": str(self.settings.models_dir),
+                "enable_yolo": bool(self.settings.enable_yolo and use_character),
+                "enable_demucs": bool((self.settings.enable_demucs or use_vocals) and use_vocals),
+                "enable_character": use_character,
+                "enable_transnet": bool(features.get("transnet")),
+                "enable_beat_this": bool(features.get("beat_this")),
+                "enable_songformer": bool(features.get("songformer")),
+                "llm_api_key": self.settings.llm_api_key,
+                "llm_base_url": self.settings.llm_base_url,
+                "llm_model": self.settings.llm_model,
+            }
+            if not use_character:
+                config["editing"]["character_weight"] = 0.0
             runner = PipelineRunner(config)
             result = runner.run(
                 video_paths=videos,
@@ -61,6 +78,15 @@ class JobWorker:
                     "duration": result["rhythm"].get("duration"),
                     "lyric_count": len(result.get("lyrics") or []),
                     "style": style,
+                    "analysis_source": result["rhythm"].get("analysis_source"),
+                    "vocals_isolated": result["rhythm"].get("vocals_isolated"),
+                    "lyric_alignment": result["rhythm"].get("lyric_alignment") or "timed",
+                    "beat_source": result["rhythm"].get("beat_source"),
+                    "structure_source": result["rhythm"].get("structure_source"),
+                    "section_count": len(result["rhythm"].get("sections") or []),
+                    "director_source": result["plan"].get("director_source") or "rules",
+                    "has_subtitles": bool(result.get("subtitle_path")),
+                    "subtitle_size": int((config.get("render") or {}).get("subtitle_size", 56)),
                 },
             )
         except Exception as exc:

@@ -40,6 +40,8 @@ class JobStore:
                 "lyrics": None,
                 "beats_per_cut": 4,
                 "style": "balanced",
+                "use_character": True,
+                "use_vocals": False,
             },
         }
         self._write(directory, record)
@@ -62,6 +64,13 @@ class JobStore:
 
     def directory(self, job_id: str) -> Path:
         return job_dir(self.jobs_root, job_id)
+
+    def count_active(self) -> int:
+        active = 0
+        for record in self.list_jobs(limit=200):
+            if record.get("status") in {"queued", "running"}:
+                active += 1
+        return active
 
     def list_jobs(self, limit: int = 20) -> list[dict[str, Any]]:
         records = []

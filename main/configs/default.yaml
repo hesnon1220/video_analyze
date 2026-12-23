@@ -8,6 +8,24 @@ scene_detection:
   threshold: 0.35
   min_scene_length: 1.2
 
+oped:
+  enabled: true
+  min_duration: 180
+  min_content_sec: 20
+  sample_interval: 1.0
+  head_scan_sec: 180
+  tail_scan_sec: 260
+  similarity: 0.92
+  min_shared_sec: 20
+  head_pad_sec: 36
+  recap_pad_sec: 12
+  title_scan_sec: 70
+  tail_pad_sec: 0.8
+  pre_ed_pad_sec: 0.5
+  ending_lookback_sec: 16
+  fallback_head_sec: 140
+  fallback_tail_sec: 180
+
 rhythm:
   sample_rate: 22050
   hop_length: 512
@@ -18,7 +36,33 @@ editing:
   min_clip_length: 1.0
   max_clip_length: 4.0
   reuse_penalty: 0.35
+  allow_reuse: false
+  duplicate_color: 0.88
+  duplicate_same_color: 0.72
+  duplicate_same_hist: 0.985
+  duplicate_near_color: 0.60
+  duplicate_near_hist: 0.96
   visual_weight: 0.45
+  character_weight: 0.12
+  spread_weight: 0.10
+  spread_span_sec: 45
+  static_motion: 0.025
+  text_threshold: 0.72
+  scene_group_hist: 0.96
+  scene_group_color: 0.70
+  scene_group_gap_sec: 0.45
+  vector_continuity: 0.16
+  vector_contrast: 0.18
+
+features:
+  character_detection: true
+  yolo: false
+  demucs: false
+  transnet: false
+  beat_this: false
+  songformer: false
+  shot_captions: true
+  structure: true
 
 render:
   width: 1280
@@ -29,3 +73,7 @@ render:
   crf: 20
   preset: veryfast
   timeout_sec: 1800
+  burn_subtitles: false
+  subtitle_size: 56
+  subtitle_margin: 48
+  crossfade_handle_sec: 3.0
