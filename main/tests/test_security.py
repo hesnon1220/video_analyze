@@ -54,9 +54,9 @@ def test_reject_mismatched_upload_signature(tmp_path, monkeypatch) -> None:
     get_settings.cache_clear()
     client = TestClient(create_app())
     fake_video = tmp_path / "clip.mp4"
-    fake_video.write_bytes(b"not-a-real-video-file-content")
+    fake_video.write_bytes(b"not-a-real-video-file-content-padding")
     fake_audio = tmp_path / "song.wav"
-    fake_audio.write_bytes(b"RIFF" + b"\x00" * 40)
+    fake_audio.write_bytes(b"RIFF" + b"\x00" * 64)
     response = client.post(
         "/api/jobs",
         files={
@@ -66,3 +66,4 @@ def test_reject_mismatched_upload_signature(tmp_path, monkeypatch) -> None:
         data={"style": "balanced", "beats_per_cut": "4"},
     )
     assert response.status_code == 400
+    assert "不一致" in response.json()["detail"]

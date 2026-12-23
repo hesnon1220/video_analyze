@@ -68,7 +68,7 @@ class JobStore:
     def count_active(self) -> int:
         active = 0
         for record in self.list_jobs(limit=200):
-            if record.get("status") in {"queued", "running"}:
+            if record.get("status") in {"uploading", "queued", "running"}:
                 active += 1
         return active
 

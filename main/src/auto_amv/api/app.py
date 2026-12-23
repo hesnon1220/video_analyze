@@ -21,15 +21,26 @@ from auto_amv.api.security import (
     token_matches,
 )
 from auto_amv.api.uploads import save_upload
+from auto_amv.core.public_errors import public_upload_error
 from auto_amv.core.logging import setup_logging
 from auto_amv.core.media_types import AUDIO_EXTENSIONS, LYRICS_EXTENSIONS, VIDEO_EXTENSIONS
 from auto_amv.core.paths import PathSandboxError
-from auto_amv.core.settings import get_settings
+from auto_amv.core.runtime_config import (
+    SettingsError,
+    apply_settings_update,
+    effective_llm,
+    public_settings,
+    reset_settings,
+    validate_job_params,
+)
+from auto_amv.core.settings import Settings, get_settings
+from auto_amv.pipeline.llm_agent import AGENT_TOOLS
+from auto_amv.pipeline.llm_client import test_llm_connection
 from auto_amv.jobs.store import JobStore
 from auto_amv.jobs.worker import JobWorker
 from auto_amv.pipeline.capabilities import detect_capabilities
 from auto_amv.pipeline.composer import rewrite_subtitles
-from auto_amv.pipeline.probe import MediaProbeError, run_command
+from auto_amv.pipeline.probe import MediaProbeError, probe_media, run_command
 from auto_amv.pipeline.styles import STYLE_PRESETS, normalize_style
 
 logger = logging.getLogger(__name__)
@@ -43,6 +54,51 @@ class SubtitleRequest(BaseModel):
     size: int = Field(default=56, ge=18, le=96)
     margin: int = Field(default=48, ge=12, le=160)
     burn: bool = False
+
+
+class LlmTestRequest(BaseModel):
+    base_url: Optional[str] = Field(default=None, max_length=300)
+    model: Optional[str] = Field(default=None, max_length=80)
+    api_key: Optional[str] = Field(default=None, max_length=512)
+
+
+def _video_meta(path) -> dict[str, object]:
+    info = probe_media(path)
+    return {
+        "name": path.name,
+        "bytes": int(path.stat().st_size),
+        "duration": float(info.get("duration") or 0.0),
+    }
+
+
+async def _save_video_batch(
+    videos: list[UploadFile],
+    input_dir,
+    max_bytes: int,
+    start_index: int,
+) -> tuple[list[str], list[dict[str, object]]]:
+    saved: list[str] = []
+    meta: list[dict[str, object]] = []
+    for offset, upload in enumerate(videos):
+        path = await save_upload(
+            upload,
+            input_dir,
+            VIDEO_EXTENSIONS,
+            "video",
+            max_bytes,
+            f"video_{start_index + offset:02d}",
+        )
+        saved.append(path.name)
+        meta.append(_video_meta(path))
+    return saved, meta
+
+
+def _assert_job_capacity(settings: Settings, videos: list[str], video_meta: list[dict[str, object]]) -> None:
+    if len(videos) > settings.max_videos_per_job:
+        raise ValueError(f"一次最多 {settings.max_videos_per_job} 部影片，這次選了 {len(videos)} 部")
+    total_bytes = sum(int(item.get("bytes") or 0) for item in video_meta)
+    if total_bytes > settings.max_job_upload_bytes:
+        raise ValueError("這批素材超過整份工作的大小上限")
 
 
 def create_app() -> FastAPI:
@@ -81,7 +137,7 @@ def create_app() -> FastAPI:
         except MediaProbeError:
             ffmpeg_ok = False
         capabilities = detect_capabilities(settings.models_dir)
-        capabilities["llm"] = bool(settings.llm_api_key)
+        capabilities["llm"] = bool(effective_llm(settings)["api_key"])
         capabilities["mcp_tools"] = True
         return {
             "status": "ok",
@@ -89,6 +145,14 @@ def create_app() -> FastAPI:
             "ffmpeg": ffmpeg_ok,
             "auth_required": settings.auth_required,
             "capabilities": capabilities,
+            "limits": {
+                "max_videos": settings.max_videos_per_job,
+                "max_upload_mb": settings.max_upload_mb,
+                "max_videos_per_batch": settings.max_videos_per_batch,
+                "max_batch_upload_mb": settings.max_batch_upload_mb,
+                "max_batch_duration_sec": settings.max_batch_duration_sec,
+                "max_job_upload_mb": settings.max_job_upload_mb,
+            },
         }
 
     @app.get("/api/session")
@@ -112,6 +176,39 @@ def create_app() -> FastAPI:
         clear_session_cookie(response)
         return {"ok": True}
 
+    @app.get("/api/settings")
+    def get_runtime_settings() -> dict[str, object]:
+        payload = public_settings(settings)
+        payload["tools"] = list(AGENT_TOOLS)
+        return payload
+
+    @app.post("/api/settings")
+    def save_runtime_settings(payload: dict[str, object]) -> dict[str, object]:
+        try:
+            saved = apply_settings_update(settings, payload)
+        except SettingsError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        saved["tools"] = list(AGENT_TOOLS)
+        return saved
+
+    @app.post("/api/settings/reset")
+    def reset_runtime_settings() -> dict[str, object]:
+        payload = reset_settings(settings)
+        payload["tools"] = list(AGENT_TOOLS)
+        return payload
+
+    @app.post("/api/settings/llm/test")
+    def test_runtime_llm(payload: LlmTestRequest) -> dict[str, object]:
+        current = effective_llm(settings)
+        api_key = (payload.api_key or "").strip() or current["api_key"]
+        result = test_llm_connection(
+            base_url=(payload.base_url or current["base_url"]),
+            api_key=api_key,
+            model=(payload.model or current["model"]),
+            development=not settings.is_production,
+        )
+        return result
+
     @app.get("/api/styles")
     def styles() -> dict[str, object]:
         return {
@@ -134,11 +231,16 @@ def create_app() -> FastAPI:
         style: str = Form("balanced"),
         use_character: bool = Form(True),
         use_vocals: bool = Form(False),
+        params: str = Form("{}"),
+        defer_start: bool = Form(False),
     ) -> dict[str, object]:
         if not videos:
             raise HTTPException(status_code=400, detail="至少需要一部影片")
         if len(videos) > settings.max_videos_per_job:
-            raise HTTPException(status_code=400, detail="影片數量超過上限")
+            raise HTTPException(
+                status_code=400,
+                detail=f"一次最多 {settings.max_videos_per_job} 部影片，這次選了 {len(videos)} 部",
+            )
         if store.count_active() >= settings.max_queued_jobs:
             raise HTTPException(status_code=429, detail="目前工作過多，請稍後再試")
         if beats_per_cut < 0 or beats_per_cut > 16:
@@ -147,23 +249,25 @@ def create_app() -> FastAPI:
             style_id = normalize_style(style)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        try:
+            import json
+
+            job_params = validate_job_params(json.loads(params or "{}"))
+        except (SettingsError, ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail="工作參數未通過檢查") from exc
 
         record = store.create()
         job_id = record["id"]
         input_dir = store.directory(job_id) / "input"
-        saved_videos: list[str] = []
         total_limit = settings.max_upload_bytes
         try:
-            for index, upload in enumerate(videos):
-                path = await save_upload(
-                    upload,
-                    input_dir,
-                    VIDEO_EXTENSIONS,
-                    "video",
-                    total_limit,
-                    f"video_{index:02d}",
-                )
-                saved_videos.append(path.name)
+            saved_videos, video_meta = await _save_video_batch(
+                videos,
+                input_dir,
+                total_limit,
+                start_index=0,
+            )
+            _assert_job_capacity(settings, saved_videos, video_meta)
             audio_path = await save_upload(
                 audio,
                 input_dir,
@@ -184,22 +288,90 @@ def create_app() -> FastAPI:
                 )
                 lyrics_name = lyrics_path.name
         except ValueError as exc:
-            store.update(job_id, status="failed", message="上傳失敗", error=str(exc))
-            raise HTTPException(status_code=400, detail="上傳檔案未通過檢查") from exc
+            public_error = public_upload_error(str(exc))
+            store.update(job_id, status="failed", message="上傳失敗", error=public_error)
+            raise HTTPException(status_code=400, detail=public_error) from exc
 
         store.update(
             job_id,
             inputs={
                 "videos": saved_videos,
+                "video_meta": video_meta,
                 "audio": audio_path.name,
                 "lyrics": lyrics_name,
                 "beats_per_cut": beats_per_cut,
                 "style": style_id,
                 "use_character": use_character,
                 "use_vocals": use_vocals,
+                "params": job_params,
             },
-            message="已排隊",
+            status="uploading" if defer_start else "queued",
+            message="已接收第 1 批素材" if defer_start else "已排隊",
         )
+        if not defer_start:
+            worker.submit(job_id)
+        return store.get(job_id)
+
+    @app.post("/api/jobs/{job_id}/videos")
+    async def append_job_videos(
+        job_id: str,
+        videos: list[UploadFile] = File(...),
+    ) -> dict[str, object]:
+        try:
+            record = store.get(job_id)
+        except (FileNotFoundError, PathSandboxError) as exc:
+            raise HTTPException(status_code=404, detail="找不到工作") from exc
+        if record.get("status") != "uploading":
+            raise HTTPException(status_code=409, detail="這個工作已不在接收素材")
+        if not videos:
+            raise HTTPException(status_code=400, detail="至少需要一部影片")
+        inputs = dict(record.get("inputs") or {})
+        saved_videos = list(inputs.get("videos") or [])
+        video_meta = list(inputs.get("video_meta") or [])
+        if len(saved_videos) + len(videos) > settings.max_videos_per_job:
+            raise HTTPException(
+                status_code=400,
+                detail=f"一次最多 {settings.max_videos_per_job} 部影片，這次會變成 {len(saved_videos) + len(videos)} 部",
+            )
+        try:
+            new_names, new_meta = await _save_video_batch(
+                videos,
+                store.directory(job_id) / "input",
+                settings.max_upload_bytes,
+                start_index=len(saved_videos),
+            )
+        except ValueError as exc:
+            public_error = public_upload_error(str(exc))
+            store.update(job_id, status="failed", message="上傳失敗", error=public_error)
+            raise HTTPException(status_code=400, detail=public_error) from exc
+        saved_videos.extend(new_names)
+        video_meta.extend(new_meta)
+        try:
+            _assert_job_capacity(settings, saved_videos, video_meta)
+        except ValueError as exc:
+            store.update(job_id, status="failed", message="上傳失敗", error=str(exc))
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        inputs["videos"] = saved_videos
+        inputs["video_meta"] = video_meta
+        store.update(
+            job_id,
+            inputs=inputs,
+            message=f"已接收 {len(saved_videos)} 部影片",
+        )
+        return store.get(job_id)
+
+    @app.post("/api/jobs/{job_id}/start")
+    def start_job(job_id: str) -> dict[str, object]:
+        try:
+            record = store.get(job_id)
+        except (FileNotFoundError, PathSandboxError) as exc:
+            raise HTTPException(status_code=404, detail="找不到工作") from exc
+        if record.get("status") != "uploading":
+            raise HTTPException(status_code=409, detail="這個工作已不在等待開始")
+        inputs = record.get("inputs") or {}
+        if not inputs.get("videos") or not inputs.get("audio"):
+            raise HTTPException(status_code=400, detail="素材尚未收齊，無法開始剪輯")
+        store.update(job_id, status="queued", progress=0, message="已排隊", error=None)
         worker.submit(job_id)
         return store.get(job_id)
 

@@ -28,7 +28,11 @@ class Settings(BaseSettings):
     host: str = "127.0.0.1"
     port: int = 18080
     max_upload_mb: int = 2048
-    max_videos_per_job: int = 12
+    max_videos_per_job: int = 48
+    max_videos_per_batch: int = 4
+    max_batch_upload_mb: int = 800
+    max_batch_duration_sec: int = 3000
+    max_job_upload_mb: int = 12288
     max_queued_jobs: int = 20
     cors_origins: str = "http://127.0.0.1:15173,http://localhost:15173"
     allowed_hosts: str = "127.0.0.1,localhost,testserver,backend"
@@ -88,6 +92,14 @@ class Settings(BaseSettings):
     @property
     def max_upload_bytes(self) -> int:
         return self.max_upload_mb * 1024 * 1024
+
+    @property
+    def max_batch_upload_bytes(self) -> int:
+        return self.max_batch_upload_mb * 1024 * 1024
+
+    @property
+    def max_job_upload_bytes(self) -> int:
+        return self.max_job_upload_mb * 1024 * 1024
 
     @property
     def data_dir(self) -> Path:

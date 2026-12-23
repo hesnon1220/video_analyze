@@ -4,6 +4,8 @@ import logging
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from auto_amv.core.public_errors import public_job_error
+from auto_amv.core.runtime_config import apply_job_params, apply_pipeline_overlay, effective_llm, load_overlay
 from auto_amv.core.settings import Settings
 from auto_amv.jobs.store import JobStore
 from auto_amv.pipeline.runner import PipelineRunner
@@ -39,21 +41,29 @@ class JobWorker:
             raw_beats = record["inputs"].get("beats_per_cut")
             beats_per_cut = 0 if raw_beats is None else int(raw_beats)
             style = record["inputs"].get("style") or "balanced"
-            config = apply_style(self.base_config, style, beats_per_cut)
+            overlay = load_overlay(self.settings)
+            config = apply_style(apply_pipeline_overlay(self.settings.pipeline_config(), overlay), style, beats_per_cut)
+            config = apply_job_params(config, record["inputs"].get("params") or {})
+            llm = effective_llm(self.settings, overlay)
             use_character = bool(record["inputs"].get("use_character", True))
             use_vocals = bool(record["inputs"].get("use_vocals", False))
             features = config.get("features") or {}
             config["runtime"] = {
                 "models_dir": str(self.settings.models_dir),
                 "enable_yolo": bool(self.settings.enable_yolo and use_character),
-                "enable_demucs": bool((self.settings.enable_demucs or use_vocals) and use_vocals),
+                "enable_demucs": bool(self.settings.enable_demucs or use_vocals),
                 "enable_character": use_character,
                 "enable_transnet": bool(features.get("transnet")),
                 "enable_beat_this": bool(features.get("beat_this")),
                 "enable_songformer": bool(features.get("songformer")),
-                "llm_api_key": self.settings.llm_api_key,
-                "llm_base_url": self.settings.llm_base_url,
-                "llm_model": self.settings.llm_model,
+                "llm_api_key": llm["api_key"],
+                "llm_base_url": llm["base_url"],
+                "llm_model": llm["model"],
+                "llm_director": llm["director_mode"],
+                "llm_max_tool_steps": llm["max_tool_steps"],
+                "max_videos_per_batch": self.settings.max_videos_per_batch,
+                "max_batch_upload_bytes": self.settings.max_batch_upload_bytes,
+                "max_batch_duration_sec": self.settings.max_batch_duration_sec,
             }
             if not use_character:
                 config["editing"]["character_weight"] = 0.0
@@ -102,6 +112,6 @@ class JobWorker:
                 job_id,
                 status="failed",
                 message="處理失敗",
-                error="剪輯失敗，請檢查素材格式與長度後重試。",
+                error=public_job_error(exc),
             )
             (directory / "error.log").write_text(str(exc), encoding="utf-8")

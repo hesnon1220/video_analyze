@@ -1,0 +1,62 @@
+import shutil
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from auto_amv.api.app import create_app
+from auto_amv.core.settings import get_settings
+
+
+def _client(tmp_path, monkeypatch) -> TestClient:
+    config_dir = tmp_path / "main" / "configs"
+    config_dir.mkdir(parents=True)
+    source = Path(__file__).resolve().parents[1] / "configs" / "default.yaml"
+    shutil.copy(source, config_dir / "default.yaml")
+    monkeypatch.setenv("AUTO_AMV_ROOT", str(tmp_path))
+    get_settings.cache_clear()
+    return TestClient(create_app())
+
+
+def test_settings_hide_api_key(tmp_path, monkeypatch) -> None:
+    client = _client(tmp_path, monkeypatch)
+    saved = client.post(
+        "/api/settings",
+        json={
+            "llm": {
+                "base_url": "https://api.openai.com/v1",
+                "model": "gpt-4o-mini",
+                "api_key": "secret-test-key",
+                "director_mode": "llm_mcp",
+            }
+        },
+    )
+    assert saved.status_code == 200
+    payload = client.get("/api/settings").json()
+    assert payload["llm"]["api_key_set"] is True
+    assert "secret-test-key" not in saved.text
+    assert "secret-test-key" not in client.get("/api/settings").text
+    assert "api_key" not in payload["llm"]
+
+
+def test_settings_reject_private_llm_url(tmp_path, monkeypatch) -> None:
+    client = _client(tmp_path, monkeypatch)
+    response = client.post("/api/settings", json={"llm": {"base_url": "http://10.0.0.8/v1"}})
+    assert response.status_code == 400
+
+
+def test_llm_connection_requires_key(tmp_path, monkeypatch) -> None:
+    client = _client(tmp_path, monkeypatch)
+    response = client.post("/api/settings/llm/test", json={})
+    assert response.status_code == 200
+    assert response.json()["ok"] is False
+
+
+def test_settings_roundtrip_editing(tmp_path, monkeypatch) -> None:
+    client = _client(tmp_path, monkeypatch)
+    response = client.post(
+        "/api/settings",
+        json={"editing": {"hold_min_sec": 3.0, "hold_target_sec": 4.2, "hold_max_sec": 5.0}},
+    )
+    assert response.status_code == 200
+    assert response.json()["editing"]["hold_target_sec"] == 4.2
+    assert response.json()["editing"]["holds_locked"] is True
