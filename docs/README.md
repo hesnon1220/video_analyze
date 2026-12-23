@@ -10,3 +10,7 @@
 | [04 安全性](04-security.md) | 上傳、路徑、密鑰、容器與執行權限規範 |
 | [05 備份清單](05-backup-inventory.md) | 翻新備份的處理結果 |
 | [06 開發指南](06-development-guide.md) | 本機與 Docker 開發流程 |
+| [07 部署與網域](07-deployment.md) | 正式環境、TLS 與上線檢查 |
+| [08 下一代剪輯管線](08-next-gen-pipeline.md) | 新分析層、對詞選鏡、LLM / MCP 的開發順序 |
+| [09 作品習慣對照](09-sample-style-gap.md) | 參考成片、剪輯底線、鏡頭向量，以及柯南重剪驗收 |
+| [10 剪輯文本說明](10-edit-habit-spec.md) | 已寫入審核意見的剪輯規則：跟拍點決定 3 到 5 秒停留與高速穿插、新樣片、成片編碼 |
