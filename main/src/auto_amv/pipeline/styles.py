@@ -11,6 +11,7 @@ STYLE_PRESETS: dict[str, dict[str, Any]] = {
         "max_clip_length": 4.0,
         "reuse_penalty": 0.35,
         "visual_weight": 0.45,
+        "character_weight": 0.12,
     },
     "fast": {
         "label": "快切",
@@ -19,6 +20,16 @@ STYLE_PRESETS: dict[str, dict[str, Any]] = {
         "max_clip_length": 2.0,
         "reuse_penalty": 0.5,
         "visual_weight": 0.35,
+        "character_weight": 0.08,
+    },
+    "dense": {
+        "label": "密剪",
+        "beats_per_cut": 2,
+        "min_clip_length": 0.45,
+        "max_clip_length": 1.6,
+        "reuse_penalty": 0.45,
+        "visual_weight": 0.38,
+        "character_weight": 0.08,
     },
     "lyrical": {
         "label": "抒情",
@@ -27,6 +38,7 @@ STYLE_PRESETS: dict[str, dict[str, Any]] = {
         "max_clip_length": 6.0,
         "reuse_penalty": 0.25,
         "visual_weight": 0.55,
+        "character_weight": 0.1,
     },
     "character": {
         "label": "角色向",
@@ -34,7 +46,8 @@ STYLE_PRESETS: dict[str, dict[str, Any]] = {
         "min_clip_length": 1.2,
         "max_clip_length": 4.5,
         "reuse_penalty": 0.4,
-        "visual_weight": 0.75,
+        "visual_weight": 0.35,
+        "character_weight": 0.55,
     },
 }
 
@@ -60,5 +73,6 @@ def apply_style(
     merged["editing"]["max_clip_length"] = preset["max_clip_length"]
     merged["editing"]["reuse_penalty"] = preset["reuse_penalty"]
     merged["editing"]["visual_weight"] = preset["visual_weight"]
+    merged["editing"]["character_weight"] = preset["character_weight"]
     merged["rhythm"]["beats_per_cut"] = int(beats_per_cut or preset["beats_per_cut"])
     return merged

@@ -1,0 +1,305 @@
+import cv2
+import numpy as np
+
+from auto_amv.pipeline.captions import describe_scenes
+from auto_amv.pipeline.textcheck import frame_has_text, frame_text_score
+
+
+def _blank(color: tuple[int, int, int] = (40, 80, 120)) -> np.ndarray:
+    frame = np.zeros((360, 640, 3), dtype=np.uint8)
+    frame[:, :] = color
+    return frame
+
+
+def test_plain_frame_is_not_marked_as_text() -> None:
+    frame = _blank()
+    cv2.circle(frame, (320, 180), 70, (30, 30, 30), -1)
+    assert frame_text_score(frame) < 0.72
+    assert not frame_has_text(frame)
+
+
+def test_dense_price_card_is_marked() -> None:
+    frame = _blank((40, 180, 210))
+    cv2.rectangle(frame, (210, 140), (560, 280), (245, 245, 245), -1)
+    cv2.putText(frame, "300000", (250, 230), cv2.FONT_HERSHEY_SIMPLEX, 1.8, (20, 20, 200), 4)
+    assert frame_has_text(frame)
+
+
+def test_light_shirt_slogan_is_marked() -> None:
+    frame = _blank((190, 150, 90))
+    cv2.rectangle(frame, (140, 70), (520, 300), (200, 160, 90), -1)
+    cv2.putText(frame, "HAPPY", (175, 150), cv2.FONT_HERSHEY_SIMPLEX, 1.6, (70, 70, 230), 4)
+    cv2.putText(frame, "FACTORY", (155, 240), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (70, 70, 230), 4)
+    assert frame_has_text(frame)
+
+
+def test_dark_shirt_letter_row_is_marked() -> None:
+    frame = _blank((24, 24, 24))
+    cv2.rectangle(frame, (160, 140), (470, 280), (16, 16, 16), -1)
+    for index, label in enumerate("HAPPY"):
+        cv2.putText(
+            frame,
+            label,
+            (190 + index * 42, 210),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.9,
+            (40, 40, 220),
+            2,
+        )
+    assert frame_has_text(frame)
+
+
+def test_shirt_slogan_is_marked() -> None:
+    frame = _blank((30, 30, 30))
+    cv2.rectangle(frame, (180, 120), (470, 280), (18, 18, 18), -1)
+    cv2.putText(frame, "HAPPY", (200, 180), cv2.FONT_HERSHEY_SIMPLEX, 1.3, (40, 40, 220), 3)
+    cv2.putText(frame, "FACTORY", (190, 240), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (40, 40, 220), 3)
+    assert frame_has_text(frame)
+
+
+def test_outlined_subtitle_band_is_marked() -> None:
+    frame = _blank((80, 120, 90))
+    text = "SUBTITLE LINE"
+    cv2.putText(frame, text, (90, 320), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (255, 255, 255), 2)
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    outline = cv2.dilate((gray >= 210).astype("uint8"), np.ones((3, 3), np.uint8))
+    frame[outline.astype(bool) & (gray < 210)] = (0, 0, 0)
+    assert frame_has_text(frame)
+
+
+def test_signboard_with_letter_rows_is_marked() -> None:
+    frame = _blank((210, 210, 210))
+    cv2.rectangle(frame, (180, 80), (460, 250), (40, 90, 210), -1)
+    for index, label in enumerate(("A", "B", "C", "D", "E")):
+        cv2.putText(frame, label, (200 + index * 48, 180), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (255, 255, 255), 3)
+    assert frame_has_text(frame)
+
+
+def test_vertical_caption_is_marked() -> None:
+    frame = _blank((30, 30, 40))
+    for top in (16, 116, 216):
+        cv2.rectangle(frame, (548, top), (612, top + 78), (245, 245, 245), -1)
+        cv2.rectangle(frame, (556, top + 8), (604, top + 70), (30, 30, 220), 10)
+    assert frame_has_text(frame)
+
+
+def test_form_page_is_marked() -> None:
+    frame = _blank((230, 230, 230))
+    for row in range(8, 340, 14):
+        cv2.line(frame, (30, row), (610, row), (40, 40, 40), 1)
+        for col in range(40, 560, 18):
+            cv2.rectangle(frame, (col, row - 8), (col + 8, row - 3), (20, 20, 20), -1)
+    assert frame_has_text(frame)
+
+
+def test_black_brush_glyph_is_marked() -> None:
+    frame = _blank((245, 245, 245))
+    cv2.rectangle(frame, (250, 70), (430, 290), (245, 245, 245), -1)
+    cv2.line(frame, (280, 100), (400, 100), (10, 10, 10), 18)
+    cv2.line(frame, (340, 100), (340, 250), (10, 10, 10), 18)
+    cv2.line(frame, (290, 180), (400, 180), (10, 10, 10), 16)
+    cv2.line(frame, (300, 250), (390, 210), (10, 10, 10), 16)
+    assert frame_has_text(frame)
+
+
+def test_outlined_brush_title_is_marked() -> None:
+    frame = _blank((200, 60, 40))
+    for left in (40, 160, 280, 400):
+        cv2.rectangle(frame, (left, 120), (left + 70, 210), (20, 20, 20), -1)
+        cv2.rectangle(frame, (left + 10, 132), (left + 58, 198), (250, 250, 250), -1)
+    assert frame_has_text(frame)
+
+
+def test_handwritten_card_is_marked() -> None:
+    frame = _blank((245, 245, 245))
+    for top in (40, 110, 180, 250):
+        cv2.line(frame, (290, top), (330, top + 36), (15, 15, 15), 6)
+        cv2.line(frame, (330, top), (300, top + 28), (15, 15, 15), 6)
+    assert frame_has_text(frame)
+
+
+def test_poster_columns_are_marked() -> None:
+    frame = _blank((40, 40, 40))
+    for left in (80, 220, 360):
+        cv2.rectangle(frame, (left, 40), (left + 70, 280), (150, 40, 140), -1)
+    assert frame_has_text(frame)
+
+
+def test_edge_shop_sign_is_marked() -> None:
+    frame = _blank((168, 156, 148))
+    cv2.rectangle(frame, (0, 20), (110, 170), (40, 210, 230), -1)
+    for index, label in enumerate(("S", "A", "L")):
+        cv2.putText(frame, label, (8 + index * 32, 110), cv2.FONT_HERSHEY_SIMPLEX, 1.3, (250, 250, 250), 3)
+    assert frame_has_text(frame)
+
+
+def test_clipboard_card_is_marked() -> None:
+    frame = _blank((40, 70, 50))
+    cv2.rectangle(frame, (286, 90), (354, 200), (20, 20, 20), -1)
+    cv2.rectangle(frame, (294, 98), (346, 192), (230, 230, 230), -1)
+    for row in range(112, 170, 10):
+        cv2.line(frame, (302, row), (338, row), (30, 30, 30), 2)
+    cv2.putText(frame, "18", (300, 186), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (20, 20, 200), 2)
+    assert frame_has_text(frame)
+
+
+def test_flyer_sheet_is_marked() -> None:
+    frame = _blank((40, 170, 70))
+    cv2.rectangle(frame, (40, 30), (300, 330), (245, 245, 245), -1)
+    cv2.putText(frame, "8", (70, 180), cv2.FONT_HERSHEY_SIMPLEX, 3.2, (40, 40, 210), 8)
+    cv2.putText(frame, "8", (170, 180), cv2.FONT_HERSHEY_SIMPLEX, 3.2, (40, 40, 210), 8)
+    assert frame_has_text(frame)
+
+
+def test_box_labels_are_marked() -> None:
+    frame = _blank((150, 140, 120))
+    cv2.rectangle(frame, (80, 120), (150, 280), (120, 130, 145), -1)
+    for top in (140, 180, 220):
+        cv2.rectangle(frame, (98, top), (122, top + 22), (30, 30, 30), 3)
+    assert frame_has_text(frame)
+
+
+def test_yellow_caption_is_marked() -> None:
+    frame = _blank((180, 150, 90))
+    cv2.rectangle(frame, (220, 16), (420, 52), (40, 220, 230), -1)
+    for index, label in enumerate(("A", "B", "C", "D")):
+        cv2.putText(frame, label, (236 + index * 42, 44), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (20, 20, 20), 2)
+    assert frame_has_text(frame)
+
+
+def test_white_brush_caption_is_marked() -> None:
+    frame = _blank((18, 28, 22))
+    for index in range(6):
+        cv2.rectangle(frame, (180 + index * 36, 290), (204 + index * 36, 330), (230, 230, 230), 3)
+    assert frame_has_text(frame)
+
+
+def test_red_label_case_is_marked() -> None:
+    frame = _blank((30, 30, 40))
+    cv2.rectangle(frame, (220, 90), (430, 280), (235, 235, 235), -1)
+    cv2.rectangle(frame, (300, 120), (340, 230), (40, 40, 210), -1)
+    for top in (136, 164, 192):
+        cv2.rectangle(frame, (310, top), (330, top + 16), (20, 20, 20), -1)
+    assert frame_has_text(frame)
+
+
+def test_note_card_is_marked() -> None:
+    frame = _blank((40, 70, 90))
+    cv2.rectangle(frame, (180, 80), (360, 210), (245, 245, 245), -1)
+    for row in range(4):
+        for col in range(6):
+            cv2.rectangle(
+                frame,
+                (196 + col * 24, 98 + row * 24),
+                (210 + col * 24, 112 + row * 24),
+                (40, 40, 40),
+                -1,
+            )
+    assert frame_has_text(frame)
+
+
+def test_phone_message_is_marked() -> None:
+    frame = _blank((236, 236, 236))
+    cv2.rectangle(frame, (0, 0), (639, 48), (210, 150, 70), -1)
+    for row in range(4):
+        for col in range(6):
+            cv2.rectangle(
+                frame,
+                (80 + col * 70, 90 + row * 40),
+                (104 + col * 70, 108 + row * 40),
+                (150, 150, 150),
+                -1,
+            )
+    assert frame_has_text(frame)
+
+
+def test_open_poster_is_marked() -> None:
+    frame = _blank((200, 190, 160))
+    cv2.rectangle(frame, (80, 140), (150, 250), (40, 210, 230), -1)
+    for index in range(4):
+        cv2.rectangle(frame, (92, 156 + index * 20), (112, 170 + index * 20), (245, 245, 245), -1)
+    assert frame_has_text(frame)
+
+
+def test_yellow_ink_sign_is_marked() -> None:
+    frame = _blank((180, 170, 150))
+    cv2.rectangle(frame, (80, 70), (150, 180), (40, 210, 230), -1)
+    for index in range(4):
+        cv2.rectangle(frame, (96, 86 + index * 20), (128, 100 + index * 20), (30, 90, 40), -1)
+    assert frame_has_text(frame)
+
+
+def test_license_plate_is_marked() -> None:
+    frame = _blank((28, 36, 32))
+    cv2.rectangle(frame, (250, 250), (340, 286), (210, 210, 210), -1)
+    for left in (262, 280, 298, 316):
+        cv2.rectangle(frame, (left, 258), (left + 10, 278), (20, 20, 20), -1)
+    assert frame_has_text(frame)
+
+
+def test_cropped_license_plate_is_marked() -> None:
+    frame = _blank((28, 36, 32))
+    cv2.rectangle(frame, (590, 250), (639, 286), (150, 170, 140), -1)
+    for left in (596, 612, 626):
+        cv2.rectangle(frame, (left, 258), (min(639, left + 10), 278), (20, 30, 20), -1)
+    assert frame_has_text(frame)
+
+
+def test_edge_banner_is_marked() -> None:
+    frame = _blank((210, 200, 180))
+    cv2.rectangle(frame, (36, 0), (62, 110), (206, 209, 254), -1)
+    for top in (12, 36, 60, 84):
+        cv2.rectangle(frame, (42, top), (56, top + 16), (255, 255, 255), -1)
+    assert frame_has_text(frame)
+
+
+def test_can_label_is_marked() -> None:
+    frame = _blank((40, 180, 230))
+    cv2.rectangle(frame, (180, 140), (360, 250), (70, 190, 220), -1)
+    cv2.ellipse(frame, (330, 150), (18, 12), 0, 0, 360, (40, 40, 200), -1)
+    cv2.putText(frame, "X", (210, 230), cv2.FONT_HERSHEY_SIMPLEX, 3.0, (245, 245, 245), 8)
+    assert frame_has_text(frame)
+
+
+def test_apron_slogan_is_marked() -> None:
+    frame = _blank((210, 200, 180))
+    cv2.rectangle(frame, (80, 160), (140, 270), (180, 120, 40), -1)
+    for row, top in enumerate((180, 220)):
+        for col in range(4):
+            cv2.rectangle(frame, (90 + col * 12, top), (98 + col * 12, top + 12), (30, 30, 200), -1)
+    assert frame_has_text(frame)
+
+
+def test_wall_letters_are_marked() -> None:
+    frame = _blank((236, 236, 236))
+    cv2.rectangle(frame, (300, 120), (360, 250), (70, 80, 90), 10)
+    cv2.rectangle(frame, (430, 130), (500, 250), (70, 80, 90), 10)
+    cv2.rectangle(frame, (470, 175), (500, 205), (236, 236, 236), -1)
+    assert frame_has_text(frame)
+
+
+def test_bright_street_band_is_not_a_caption() -> None:
+    frame = _blank((210, 200, 190))
+    frame[250:, :] = (20, 20, 20)
+    for index in range(6):
+        cv2.rectangle(frame, (20 + index * 28, 224), (40 + index * 28, 250), (230, 230, 230), -1)
+    assert not frame_has_text(frame)
+
+
+def test_letterbox_subtitle_is_marked() -> None:
+    frame = _blank((0, 0, 0))
+    frame[50:310, 40:600] = (70, 70, 70)
+    for left in (250, 278, 306, 334):
+        cv2.rectangle(frame, (left, 288), (left + 6, 294), (245, 245, 245), -1)
+    assert frame_has_text(frame)
+
+
+def test_describe_scenes_marks_still_frames_static(tmp_path) -> None:
+    frame = _blank((20, 40, 80))
+    path = tmp_path / "still.mp4"
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 8, (640, 360))
+    for _ in range(12):
+        writer.write(frame)
+    writer.release()
+    described = describe_scenes(path, [{"id": 0, "start_time": 0.0, "end_time": 1.2, "duration": 1.2}])
+    assert described[0]["static"] is True

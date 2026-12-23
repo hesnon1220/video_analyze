@@ -6,22 +6,57 @@ from typing import Any
 import cv2
 import numpy as np
 
+from auto_amv.pipeline.similarity import (
+    representative_frame,
+    scene_is_interstitial,
+    signature_from_frame,
+)
+from auto_amv.pipeline.textcheck import scene_text_flags
 
-def score_scenes(video_path: Path, scenes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+
+def score_scenes(
+    video_path: Path,
+    scenes: list[dict[str, Any]],
+    config: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     capture = cv2.VideoCapture(str(video_path))
     if not capture.isOpened():
         raise ValueError(f"unable to open video: {video_path.name}")
     scored = []
     try:
         for scene in scenes:
-            mid = (float(scene["start_time"]) + float(scene["end_time"])) / 2
-            capture.set(cv2.CAP_PROP_POS_MSEC, mid * 1000)
-            ok, frame = capture.read()
-            features = _frame_features(frame) if ok and frame is not None else _empty_features()
-            scored.append({**scene, "features": features, "visual_score": features["visual_score"]})
+            frames = _sample_scene_frames(capture, scene)
+            frame = representative_frame(frames)
+            features = _frame_features(frame) if frame is not None else _empty_features()
+            threshold = float(((config or {}).get("editing") or {}).get("text_threshold", 0.72))
+            text_flags = scene_text_flags(frames, threshold=threshold)
+            item = {
+                **scene,
+                "features": features,
+                "visual_score": features["visual_score"],
+                "interstitial": scene_is_interstitial(frames),
+                "text_score": text_flags["text_score"],
+                "has_text": text_flags["has_text"],
+            }
+            if frame is not None:
+                item["signature"] = signature_from_frame(frame)
+            scored.append(item)
     finally:
         capture.release()
     return scored
+
+
+def _sample_scene_frames(capture: cv2.VideoCapture, scene: dict[str, Any]) -> list[np.ndarray]:
+    start = float(scene["start_time"])
+    end = float(scene["end_time"])
+    frames = []
+    for ratio in (0.08, 0.22, 0.36, 0.5, 0.64, 0.78, 0.92):
+        stamp = start + max(end - start, 0.0) * ratio
+        capture.set(cv2.CAP_PROP_POS_MSEC, max(stamp, 0.0) * 1000)
+        ok, frame = capture.read()
+        if ok and frame is not None:
+            frames.append(frame)
+    return frames
 
 
 def _frame_features(frame: np.ndarray) -> dict[str, float]:
