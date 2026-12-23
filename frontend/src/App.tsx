@@ -1,9 +1,15 @@
 import { FormEvent, useEffect, useMemo, useState } from "react";
+import SettingsPage from "./SettingsPage";
+import { formatDuration, planBatches, readVideoDuration } from "./batches";
 import {
   AnalysisPayload,
   JobRecord,
+  PlatformSettings,
   StyleOption,
+  appendJobVideos,
   createJob,
+  fetchSettings,
+  startJob,
   downloadUrl,
   subtitleUrl,
   timelineChartUrl,
@@ -23,6 +29,43 @@ function fileLabel(files: File[]): string {
   if (files.length === 1) return files[0].name;
   return `${files.length} 個檔案`;
 }
+
+function formatSize(bytes: number): string {
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+  return `${Math.max(1, Math.round(bytes / (1024 * 1024)))} MB`;
+}
+
+function statusLabel(status: JobRecord["status"]): string {
+  if (status === "uploading") return "接收素材";
+  if (status === "queued") return "排隊中";
+  if (status === "running") return "處理中";
+  if (status === "succeeded") return "完成";
+  return "失敗";
+}
+
+function explainError(raw?: string | null): string {
+  const text = (raw || "").trim();
+  if (!text) return "處理失敗，後端沒有留下說明。";
+  const lowered = text.toLowerCase();
+  if (lowered.includes("too small")) return "有檔案太小，可能沒選到完整影片，或上傳中斷。";
+  if (text.includes("影片數量超過上限")) return "選取的影片數量超過上限。請減少檔案後再送出。";
+  if (lowered.includes("exceeds upload")) return "有檔案超過單檔上傳上限。";
+  if (lowered.includes("no story scenes")) return "去掉片頭片尾或過場後，沒有可用的劇情鏡頭。";
+  if (lowered.includes("does not match")) return "檔案內容和副檔名不一致。";
+  return text;
+}
+
+const PROCESS_STEPS = [
+  { at: 0, label: "上傳與排隊" },
+  { at: 4, label: "分離人聲" },
+  { at: 8, label: "分析節奏與畫面" },
+  { at: 58, label: "解析歌詞" },
+  { at: 62, label: "產生剪輯表" },
+  { at: 66, label: "調整成片" },
+  { at: 74, label: "合成成片" },
+  { at: 90, label: "檢查成片" },
+  { at: 100, label: "完成" },
+];
 
 const SECTION_LABELS: Record<string, string> = {
   intro: "前奏",
@@ -67,13 +110,36 @@ export default function App() {
   const [subtitleSize, setSubtitleSize] = useState(56);
   const [subtitleMargin, setSubtitleMargin] = useState(48);
   const [burnSubtitles, setBurnSubtitles] = useState(false);
+  const [page, setPage] = useState<"studio" | "settings">("studio");
+  const [platform, setPlatform] = useState<PlatformSettings | null>(null);
+  const [maxVideos, setMaxVideos] = useState(48);
+  const [maxUploadMb, setMaxUploadMb] = useState(2048);
+  const [maxBatchVideos, setMaxBatchVideos] = useState(4);
+  const [maxBatchMb, setMaxBatchMb] = useState(800);
+  const [maxBatchDuration, setMaxBatchDuration] = useState(3000);
+  const [videoDurations, setVideoDurations] = useState<number[]>([]);
+  const [probing, setProbing] = useState(false);
+  const [uploadPercent, setUploadPercent] = useState<number | null>(null);
+  const [uploadNote, setUploadNote] = useState("正在上傳素材");
 
-  async function refreshHistory() {
+  async function refreshHistory(): Promise<JobRecord[]> {
     try {
-      setHistory(await fetchJobs());
+      const jobs = await fetchJobs();
+      setHistory(jobs);
+      return jobs;
     } catch {
       setHistory([]);
+      return [];
     }
+  }
+
+  function attachActiveJob(jobs: JobRecord[]) {
+    const active = jobs.find(
+      (item) => item.status === "uploading" || item.status === "queued" || item.status === "running",
+    );
+    if (!active) return;
+    setJob(active);
+    setBusy(true);
   }
 
   async function loadAnalysis(jobId: string) {
@@ -89,13 +155,20 @@ export default function App() {
       .then((payload) => {
         setHealth(payload.ffmpeg ? "後端與 FFmpeg 已就緒" : "後端已啟動，但找不到 FFmpeg");
         setAuthRequired(Boolean(payload.auth_required));
+        setMaxVideos(payload.limits?.max_videos || 48);
+        setMaxUploadMb(payload.limits?.max_upload_mb || 2048);
+        setMaxBatchVideos(payload.limits?.max_videos_per_batch || 4);
+        setMaxBatchMb(payload.limits?.max_batch_upload_mb || 800);
+        setMaxBatchDuration(payload.limits?.max_batch_duration_sec || 3000);
         const caps = payload.capabilities || {};
         const yolo = caps.yolo ? "YOLO 可用" : "YOLO 未安裝，改用畫面中心特徵";
         const demucs = caps.demucs ? "Demucs 可用" : "Demucs 未安裝，改用語音頻帶";
+        const device = caps.cuda ? "GPU 可用" : "目前使用 CPU";
+        if (caps.demucs) setUseVocals(true);
         const shots = caps.transnet ? "TransNetV2 可用" : "鏡頭切割改用直方圖加幀差";
         const beats = caps.beat_this ? "Beat This! 可用" : "拍點改用 librosa";
         const structure = caps.songformer ? "SongFormer 可用" : "段落改用能量與人聲曲線";
-        setCapabilityNote(`${yolo} · ${demucs} · ${shots} · ${beats} · ${structure}`);
+        setCapabilityNote(`${yolo} · ${demucs} · ${device} · ${shots} · ${beats} · ${structure}`);
       })
       .catch(() => setHealth("後端未連線"));
     fetchSession()
@@ -106,7 +179,13 @@ export default function App() {
           fetchStyles()
             .then(setStyles)
             .catch(() => setStyles(FALLBACK_STYLES));
-          refreshHistory();
+          refreshHistory().then(attachActiveJob);
+          fetchSettings()
+            .then((payload) => {
+              setPlatform(payload);
+              setBeatsPerCut(payload.rhythm.beats_per_cut);
+            })
+            .catch(() => setPlatform(null));
         }
       })
       .catch(() => setAuthenticated(false));
@@ -126,14 +205,46 @@ export default function App() {
           }
         }
       } catch (err) {
-        setError(err instanceof Error ? err.message : "輪詢失敗");
+        setError(explainError(err instanceof Error ? err.message : "輪詢失敗"));
         setBusy(false);
       }
     }, 1200);
     return () => window.clearInterval(timer);
   }, [job]);
 
-  const canSubmit = videos.length > 0 && !!audio && !busy;
+  useEffect(() => {
+    let cancelled = false;
+    if (!videos.length) {
+      setVideoDurations([]);
+      setProbing(false);
+      return;
+    }
+    setProbing(true);
+    const controller = new AbortController();
+    Promise.all(videos.map((file) => readVideoDuration(file, controller.signal)))
+      .then((durations) => {
+        if (!cancelled) setVideoDurations(durations);
+      })
+      .finally(() => {
+        if (!cancelled) setProbing(false);
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [videos]);
+
+  const selectedBytes = videos.reduce((sum, file) => sum + file.size, 0) + (audio?.size || 0) + (lyrics?.size || 0);
+  const overVideoLimit = videos.length > maxVideos;
+  const plannedBatches = planBatches(
+    videos.map((file, index) => ({ file, duration: videoDurations[index] || 0 })),
+    {
+      maxCount: maxBatchVideos,
+      maxBytes: maxBatchMb * 1024 * 1024,
+      maxDurationSec: maxBatchDuration,
+    },
+  );
+  const canSubmit = videos.length > 0 && !!audio && !busy && !overVideoLimit && !probing;
   const previewUrl = useMemo(
     () => (job?.status === "succeeded" ? downloadUrl(job.id) : ""),
     [job],
@@ -158,7 +269,13 @@ export default function App() {
       fetchStyles()
         .then(setStyles)
         .catch(() => setStyles(FALLBACK_STYLES));
-      refreshHistory();
+      refreshHistory().then(attachActiveJob);
+      fetchSettings()
+        .then((payload) => {
+          setPlatform(payload);
+          setBeatsPerCut(payload.rhythm.beats_per_cut);
+        })
+        .catch(() => setPlatform(null));
     } catch (err) {
       setAuthenticated(false);
       setError(err instanceof Error ? err.message : "登入失敗");
@@ -172,21 +289,90 @@ export default function App() {
     setError("");
     setJob(null);
     setAnalysis(null);
-    const form = new FormData();
-    videos.forEach((file) => form.append("videos", file));
-    form.append("audio", audio);
-    if (lyrics) form.append("lyrics", lyrics);
-    form.append("beats_per_cut", String(beatsPerCut));
-    form.append("style", style);
-    form.append("use_character", useCharacter ? "true" : "false");
-    form.append("use_vocals", useVocals ? "true" : "false");
+    setUploadPercent(0);
+    const batches = plannedBatches.length ? plannedBatches : [videos.map((file) => ({ file, duration: 0 }))];
+    const totalBytes = Math.max(
+      1,
+      batches.reduce((sum, batch) => sum + batch.reduce((inner, item) => inner + item.file.size, 0), 0) +
+        audio.size +
+        (lyrics?.size || 0),
+    );
+    let uploadedBytes = 0;
+    const trackUpload = (batchBytes: number, batchIndex: number, batchCount: number) => (percent: number) => {
+      const loaded = uploadedBytes + Math.round((batchBytes * percent) / 100);
+      setUploadPercent(Math.max(1, Math.min(99, Math.round((loaded / totalBytes) * 100))));
+      setUploadNote(`正在上傳第 ${batchIndex}/${batchCount} 批`);
+    };
+    const fillCommon = (form: FormData) => {
+      form.append("audio", audio);
+      if (lyrics) form.append("lyrics", lyrics);
+      form.append("beats_per_cut", String(beatsPerCut));
+      form.append("style", style);
+      form.append("use_character", useCharacter ? "true" : "false");
+      form.append("use_vocals", useVocals ? "true" : "false");
+      if (platform) {
+        form.append(
+          "params",
+          JSON.stringify({
+            rhythm: { beats_per_cut: beatsPerCut },
+            editing: {
+              hold_min_sec: platform.editing.hold_min_sec,
+              hold_target_sec: platform.editing.hold_target_sec,
+              hold_max_sec: platform.editing.hold_max_sec,
+              max_clip_length: platform.editing.max_clip_length,
+              insert_beats: platform.editing.insert_beats,
+              insert_group: platform.editing.insert_group,
+              insert_mode: platform.editing.insert_mode,
+              allow_reuse: platform.editing.allow_reuse,
+            },
+            oped: platform.oped,
+            render: {
+              crossfade_sec: platform.render.crossfade_sec,
+              end_card_sec: platform.render.end_card_sec,
+              end_card_text: platform.render.end_card_text,
+            },
+            refine: { enabled: platform.refine.enabled, max_rounds: platform.refine.max_rounds },
+            timeline_qa: { enabled: platform.timeline_qa.enabled },
+          }),
+        );
+      }
+    };
     try {
-      const created = await createJob(form);
+      const staged = batches.length > 1;
+      const first = new FormData();
+      batches[0].forEach((item) => first.append("videos", item.file));
+      fillCommon(first);
+      if (staged) first.append("defer_start", "true");
+      setUploadNote(staged ? `正在上傳第 1/${batches.length} 批` : "正在上傳素材");
+      let created = await createJob(
+        first,
+        trackUpload(
+          batches[0].reduce((sum, item) => sum + item.file.size, 0) + audio.size + (lyrics?.size || 0),
+          1,
+          batches.length,
+        ),
+      );
+      uploadedBytes += batches[0].reduce((sum, item) => sum + item.file.size, 0) + audio.size + (lyrics?.size || 0);
+      if (staged) {
+        setJob(created);
+        for (let index = 1; index < batches.length; index += 1) {
+          const next = new FormData();
+          batches[index].forEach((item) => next.append("videos", item.file));
+          const batchBytes = batches[index].reduce((sum, item) => sum + item.file.size, 0);
+          created = await appendJobVideos(created.id, next, trackUpload(batchBytes, index + 1, batches.length));
+          uploadedBytes += batchBytes;
+          setJob(created);
+        }
+        setUploadNote("素材已收齊，開始排隊");
+        created = await startJob(created.id);
+      }
+      setUploadPercent(null);
       setJob(created);
       refreshHistory();
     } catch (err) {
       setBusy(false);
-      setError(err instanceof Error ? err.message : "建立工作失敗");
+      setUploadPercent(null);
+      setError(explainError(err instanceof Error ? err.message : "建立工作失敗"));
     }
   }
 
@@ -200,14 +386,14 @@ export default function App() {
       setJob(next);
     } catch (err) {
       setBusy(false);
-      setError(err instanceof Error ? err.message : "重試失敗");
+      setError(explainError(err instanceof Error ? err.message : "重試失敗"));
     }
   }
 
   async function openHistory(item: JobRecord) {
     setError("");
     setJob(item);
-    setBusy(item.status === "queued" || item.status === "running");
+    setBusy(item.status === "uploading" || item.status === "queued" || item.status === "running");
     if (item.status === "succeeded") {
       loadAnalysis(item.id);
     } else {
@@ -223,6 +409,26 @@ export default function App() {
         <p className="lead">放入音樂與影片，系統會依拍點挑選畫面，並輸出可改字級的字幕檔。</p>
         <div className="status-pill">{health}</div>
         <p className="capability">{capabilityNote}</p>
+        {authenticated ? (
+          <div className="nav-row">
+            <button
+              type="button"
+              data-testid="nav-studio"
+              className={page === "studio" ? "style-chip active" : "style-chip"}
+              onClick={() => setPage("studio")}
+            >
+              工作室
+            </button>
+            <button
+              type="button"
+              data-testid="nav-settings"
+              className={page === "settings" ? "style-chip active" : "style-chip"}
+              onClick={() => setPage("settings")}
+            >
+              設定
+            </button>
+          </div>
+        ) : null}
       </header>
 
       {authRequired && !authenticated ? (
@@ -243,6 +449,13 @@ export default function App() {
           </button>
           {error ? <p className="error">{error}</p> : null}
         </form>
+      ) : page === "settings" ? (
+        <SettingsPage
+          onSaved={(payload) => {
+            setPlatform(payload);
+            setBeatsPerCut(payload.rhythm.beats_per_cut);
+          }}
+        />
       ) : (
       <main className="layout">
         <form className="panel" onSubmit={onSubmit}>
@@ -253,9 +466,42 @@ export default function App() {
               type="file"
               accept="video/mp4,video/quicktime,video/x-matroska,video/webm,video/x-msvideo"
               multiple
-              onChange={(event) => setVideos(Array.from(event.target.files || []))}
+              onChange={(event) => {
+                const next = Array.from(event.target.files || []);
+                setVideos(next);
+                if (next.length > maxVideos) {
+                  setError(`一次最多 ${maxVideos} 部影片，這次選了 ${next.length} 部`);
+                } else if (error.includes("一次最多")) {
+                  setError("");
+                }
+              }}
             />
           </label>
+          <p className="limit-note" data-testid="batch-plan">
+            已選 {videos.length} 部，上限 {maxVideos} 部
+            {videos.length ? ` · ${formatSize(selectedBytes)}` : ""}
+            {` · 單檔上限 ${maxUploadMb} MB`}
+            {videos.length
+              ? probing
+                ? " · 正在讀取影片長度"
+                : plannedBatches.length > 1
+                  ? ` · 將拆成 ${plannedBatches.length} 批`
+                  : " · 這批可一次處理"
+              : ""}
+          </p>
+          {plannedBatches.length > 1 ? (
+            <ol className="batch-list">
+              {plannedBatches.map((batch, index) => {
+                const bytes = batch.reduce((sum, item) => sum + item.file.size, 0);
+                const duration = batch.reduce((sum, item) => sum + (item.duration || 0), 0);
+                return (
+                  <li key={`batch-${index}`}>
+                    第 {index + 1} 批 · {batch.length} 部 · {formatSize(bytes)} · {formatDuration(duration)}
+                  </li>
+                );
+              })}
+            </ol>
+          ) : null}
 
           <label className="drop">
             <span>音樂</span>
@@ -304,6 +550,15 @@ export default function App() {
             />
           </label>
 
+          {platform ? (
+            <div className="param-summary" data-testid="studio-params">
+              <span>本次停留 {platform.editing.hold_min_sec.toFixed(1)}–{platform.editing.hold_max_sec.toFixed(1)} 秒</span>
+              <span>疊化 {platform.render.crossfade_sec.toFixed(1)} 秒</span>
+              <span>{platform.llm.director_mode === "llm_mcp" ? "LLM MCP 導演" : "規則導演"}</span>
+              <span>{platform.llm.api_key_set ? "LLM 已設定" : "LLM 未設定，使用規則"}</span>
+            </div>
+          ) : null}
+
           <div className="toggle-block">
             <label className="toggle">
               <input
@@ -331,14 +586,46 @@ export default function App() {
 
         <section className="panel preview">
           <h2>工作進度</h2>
-          {job ? (
+          <div className="process-panel" data-testid="job-progress">
+          {uploadPercent !== null ? (
+            <>
+              <div className="meter">
+                <div style={{ width: `${uploadPercent}%` }} />
+              </div>
+              <p className="message">
+                {uploadNote} · {uploadPercent}%
+              </p>
+              <ol className="process-steps">
+                {PROCESS_STEPS.map((step, index) => (
+                  <li key={step.label} className={index === 0 ? "active" : ""}>
+                    {step.label}
+                  </li>
+                ))}
+              </ol>
+            </>
+          ) : job ? (
             <>
               <div className="meter">
                 <div style={{ width: `${job.progress}%` }} />
               </div>
               <p className="message">
-                {job.message} · {job.progress}%
+                {statusLabel(job.status)} · {job.message} · {job.progress}%
               </p>
+              <ol className="process-steps">
+                {PROCESS_STEPS.map((step) => {
+                  const current = job.progress >= step.at;
+                  const active =
+                    job.status !== "succeeded" &&
+                    job.status !== "failed" &&
+                    job.progress >= step.at &&
+                    (PROCESS_STEPS.find((item) => item.at > step.at)?.at ?? 101) > job.progress;
+                  return (
+                    <li key={step.label} className={active ? "active" : current ? "done" : ""}>
+                      {step.label}
+                    </li>
+                  );
+                })}
+              </ol>
               {job.result ? (
                 <p className="meta">
                   BPM {job.result.bpm ?? "-"} · {job.result.clip_count ?? 0} 個片段
@@ -347,7 +634,11 @@ export default function App() {
                   {job.result.lyric_alignment === "vocal" ? " · 歌詞已依人聲對齊" : ""}
                   {job.result.section_count ? ` · ${job.result.section_count} 個段落` : ""}
                   {job.result.beat_source ? ` · 拍點 ${job.result.beat_source}` : ""}
-                  {job.result.director_source === "llm" ? " · LLM 導演" : job.result.director_source ? " · 規則導演" : ""}
+                  {job.result.director_source === "llm_mcp" || job.result.director_source === "llm"
+                    ? " · LLM MCP 導演"
+                    : job.result.director_source
+                      ? " · 規則導演"
+                      : ""}
                 </p>
               ) : null}
               {analysis?.sections?.length ? (
@@ -416,7 +707,11 @@ export default function App() {
                   {analysis.scenes[0]?.caption ? ` · ${analysis.scenes[0].caption}` : ""}
                 </p>
               ) : null}
-              {job.status === "failed" ? <p className="error">{job.error}</p> : null}
+              {job.status === "failed" ? (
+                <p className="error" data-testid="job-error">
+                  {explainError(job.error)}
+                </p>
+              ) : null}
               {previewUrl ? (
                 <>
                   <video src={previewUrl} controls />
@@ -485,8 +780,14 @@ export default function App() {
               ) : null}
             </>
           ) : (
-            <p className="placeholder">成片會顯示在這裡。可選擇風格、上傳歌詞，完成後直接預覽。</p>
+            <p className="placeholder">目前沒有處理中的工作。送出後這裡會顯示上傳與剪輯進度；失敗時也會寫明原因。</p>
           )}
+          {error && !job && uploadPercent === null ? (
+            <p className="error" data-testid="job-error">
+              {explainError(error)}
+            </p>
+          ) : null}
+          </div>
 
           <div className="history">
             <h3>最近工作</h3>
@@ -494,7 +795,8 @@ export default function App() {
               history.slice(0, 6).map((item) => (
                 <button key={item.id} type="button" className="history-item" onClick={() => openHistory(item)}>
                   <span>{item.id.slice(0, 8)}</span>
-                  <span>{item.status}</span>
+                  <span>{statusLabel(item.status)}</span>
+                  {item.status === "failed" ? <small>{explainError(item.error || item.message)}</small> : null}
                 </button>
               ))
             ) : (

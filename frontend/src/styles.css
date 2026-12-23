@@ -186,6 +186,10 @@ body {
   gap: 8px;
 }
 
+.llm-template-row {
+  grid-template-columns: repeat(5, 1fr);
+}
+
 .history {
   margin-top: 24px;
   display: grid;
@@ -256,9 +260,63 @@ button:disabled {
 }
 
 .history-item {
-  display: flex;
-  justify-content: space-between;
-  padding: 0 12px;
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  text-align: left;
+}
+
+.history-item small {
+  grid-column: 1 / -1;
+  color: var(--danger);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.limit-note {
+  margin: -8px 0 16px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.batch-list {
+  margin: -8px 0 16px;
+  padding-left: 18px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.process-panel {
+  display: grid;
+  gap: 12px;
+}
+
+.process-steps {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.process-steps li {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.process-steps li.done {
+  color: var(--teal);
+}
+
+.process-steps li.active {
+  border-color: var(--gold);
+  color: var(--gold);
 }
 
 .secondary {
@@ -312,12 +370,73 @@ button:disabled {
   color: var(--danger);
 }
 
+.nav-row,
+.settings-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.settings-panel {
+  margin-top: 32px;
+}
+
+.settings-panel h2,
+.settings-panel h3 {
+  margin-top: 0;
+}
+
+.settings-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin: 16px 0;
+}
+
+.field {
+  display: grid;
+  gap: 8px;
+}
+
+.field span,
+.param-summary {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.field input,
+.field select {
+  width: 100%;
+  min-height: 44px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text);
+}
+
+.param-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.param-summary span {
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+}
+
 @media (max-width: 860px) {
   .layout {
     grid-template-columns: 1fr;
   }
 
-  .style-row {
-    grid-template-columns: repeat(2, 1fr);
+  .style-row,
+  .settings-grid,
+  .llm-template-row,
+  .process-steps {
+    grid-template-columns: 1fr;
   }
 }

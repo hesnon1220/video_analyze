@@ -1,6 +1,6 @@
 export type JobRecord = {
   id: string;
-  status: "queued" | "running" | "succeeded" | "failed";
+  status: "uploading" | "queued" | "running" | "succeeded" | "failed";
   progress: number;
   message: string;
   error: string | null;
@@ -36,6 +36,60 @@ export type StyleOption = {
   beats_per_cut: number;
 };
 
+export type PlatformSettings = {
+  llm: {
+    base_url: string;
+    model: string;
+    api_key_set: boolean;
+    director_mode: "rules" | "llm_mcp";
+    max_tool_steps: number;
+  };
+  rhythm: { beats_per_cut: number };
+  editing: {
+    style: string;
+    min_clip_length: number;
+    max_clip_length: number;
+    hold_min_sec: number;
+    hold_target_sec: number;
+    hold_max_sec: number;
+    insert_beats: number;
+    insert_group: number;
+    insert_mode: string;
+    allow_reuse: boolean;
+    holds_locked: boolean;
+  };
+  oped: { enabled: boolean };
+  render: {
+    crossfade_sec: number;
+    crossfade_handle_sec: number;
+    end_card_sec: number;
+    end_card_text: string;
+    burn_subtitles: boolean;
+    subtitle_size: number;
+    subtitle_margin: number;
+  };
+  refine: {
+    enabled: boolean;
+    max_rounds: number;
+    min_delta: number;
+    weights: { rhythm: number; continuity: number; color: number; spectrum: number };
+  };
+  timeline_qa: {
+    enabled: boolean;
+    flash_max_frames: number;
+    beat_tolerance_sec: number;
+  };
+  tools?: string[];
+};
+
+export type LlmTestResult = {
+  ok: boolean;
+  detail: string;
+  latency_ms?: number;
+  method?: string;
+  model?: string;
+};
+
 export type HealthPayload = {
   status: string;
   ffmpeg: boolean;
@@ -43,6 +97,7 @@ export type HealthPayload = {
   capabilities?: {
     yolo?: boolean;
     demucs?: boolean;
+    cuda?: boolean;
     character_fallback?: boolean;
     vocal_band?: boolean;
     transnet?: boolean;
@@ -50,6 +105,14 @@ export type HealthPayload = {
     songformer?: boolean;
     shot_caption_fallback?: boolean;
     structure_fallback?: boolean;
+  };
+  limits?: {
+    max_videos?: number;
+    max_upload_mb?: number;
+    max_videos_per_batch?: number;
+    max_batch_upload_mb?: number;
+    max_batch_duration_sec?: number;
+    max_job_upload_mb?: number;
   };
 };
 
@@ -118,9 +181,20 @@ export type AnalysisPayload = {
   } | null;
 };
 
+function detailMessage(detail: unknown, fallback: string): string {
+  if (typeof detail === "string" && detail.trim()) return detail;
+  if (Array.isArray(detail)) {
+    const parts = detail
+      .map((item) => (item && typeof item === "object" && "msg" in item ? String(item.msg) : ""))
+      .filter(Boolean);
+    if (parts.length) return parts.join("；");
+  }
+  return fallback;
+}
+
 async function readError(response: Response, fallback: string): Promise<string> {
   const payload = await response.json().catch(() => ({}));
-  return payload.detail || fallback;
+  return detailMessage(payload.detail, fallback);
 }
 
 async function apiFetch(input: string, init: RequestInit = {}): Promise<Response> {
@@ -157,6 +231,50 @@ export async function login(token: string): Promise<void> {
   }
 }
 
+export async function fetchSettings(): Promise<PlatformSettings> {
+  const response = await apiFetch("/api/settings");
+  if (!response.ok) {
+    throw new Error("讀取設定失敗");
+  }
+  return response.json();
+}
+
+export async function saveSettings(payload: Record<string, unknown>): Promise<PlatformSettings> {
+  const response = await apiFetch("/api/settings", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    throw new Error(await readError(response, "儲存設定失敗"));
+  }
+  return response.json();
+}
+
+export async function resetSettings(): Promise<PlatformSettings> {
+  const response = await apiFetch("/api/settings/reset", { method: "POST" });
+  if (!response.ok) {
+    throw new Error(await readError(response, "重設設定失敗"));
+  }
+  return response.json();
+}
+
+export async function testLlmConnection(payload: {
+  base_url?: string;
+  model?: string;
+  api_key?: string;
+}): Promise<LlmTestResult> {
+  const response = await apiFetch("/api/settings/llm/test", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    throw new Error(await readError(response, "測試連線失敗"));
+  }
+  return response.json();
+}
+
 export async function fetchStyles(): Promise<StyleOption[]> {
   const response = await apiFetch("/api/styles");
   if (!response.ok) {
@@ -175,10 +293,50 @@ export async function fetchJobs(): Promise<JobRecord[]> {
   return payload.jobs || [];
 }
 
-export async function createJob(form: FormData): Promise<JobRecord> {
-  const response = await apiFetch("/api/jobs", { method: "POST", body: form });
+function postForm(url: string, form: FormData, fallback: string, onUpload?: (percent: number) => void): Promise<JobRecord> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", url);
+    xhr.withCredentials = true;
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable && onUpload) {
+        onUpload(Math.max(1, Math.round((event.loaded / event.total) * 100)));
+      }
+    };
+    xhr.onload = () => {
+      let payload: { detail?: unknown } & Partial<JobRecord> = {};
+      try {
+        payload = JSON.parse(xhr.responseText || "{}");
+      } catch {
+        payload = {};
+      }
+      if (xhr.status >= 200 && xhr.status < 300 && payload.id) {
+        resolve(payload as JobRecord);
+        return;
+      }
+      reject(new Error(detailMessage(payload.detail, fallback)));
+    };
+    xhr.onerror = () => reject(new Error("上傳中斷，請確認後端仍在執行後再試一次。"));
+    xhr.send(form);
+  });
+}
+
+export function createJob(form: FormData, onUpload?: (percent: number) => void): Promise<JobRecord> {
+  return postForm("/api/jobs", form, "建立工作失敗", onUpload);
+}
+
+export function appendJobVideos(
+  jobId: string,
+  form: FormData,
+  onUpload?: (percent: number) => void,
+): Promise<JobRecord> {
+  return postForm(`/api/jobs/${jobId}/videos`, form, "續傳素材失敗", onUpload);
+}
+
+export async function startJob(jobId: string): Promise<JobRecord> {
+  const response = await apiFetch(`/api/jobs/${jobId}/start`, { method: "POST" });
   if (!response.ok) {
-    throw new Error(await readError(response, "建立工作失敗"));
+    throw new Error(await readError(response, "開始剪輯失敗"));
   }
   return response.json();
 }

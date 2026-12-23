@@ -14,6 +14,8 @@ export default defineConfig({
       "/api": {
         target: proxyTarget,
         changeOrigin: true,
+        timeout: 3_600_000,
+        proxyTimeout: 3_600_000,
       },
       "/docs": {
         target: proxyTarget,
