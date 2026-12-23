@@ -1,12 +1,40 @@
 from __future__ import annotations
 
+import logging
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import cv2
 import numpy as np
 
 from auto_amv.pipeline.probe import probe_media
+
+logger = logging.getLogger(__name__)
+
+
+def detect_scenes(
+    video_path: Path,
+    config: dict[str, Any],
+    start_time: float = 0.0,
+    end_time: Optional[float] = None,
+) -> list[dict[str, Any]]:
+    runtime = config.get("runtime") or {}
+    if runtime.get("enable_transnet"):
+        modeled = _transnet_scenes(video_path, config)
+        if modeled:
+            return modeled
+        logger.warning("TransNetV2 unavailable, fallback to histogram shot detection")
+    return _histogram_scenes(video_path, config, start_time=start_time, end_time=end_time)
+
+
+def _transnet_scenes(video_path: Path, config: dict[str, Any]) -> list[dict[str, Any]]:
+    try:
+        import transnetv2  # type: ignore  # pragma: no cover - optional dependency
+    except Exception as exc:  # pragma: no cover
+        logger.warning("TransNetV2 import failed: %s", exc)
+        return []
+    logger.warning("TransNetV2 adapter is reserved, fallback to histogram shot detection")
+    return []
 
 
 def _histogram(frame: np.ndarray) -> np.ndarray:
@@ -16,7 +44,12 @@ def _histogram(frame: np.ndarray) -> np.ndarray:
     return hist
 
 
-def detect_scenes(video_path: Path, config: dict[str, Any]) -> list[dict[str, Any]]:
+def _histogram_scenes(
+    video_path: Path,
+    config: dict[str, Any],
+    start_time: float = 0.0,
+    end_time: Optional[float] = None,
+) -> list[dict[str, Any]]:
     settings = config.get("scene_detection", {})
     sample_fps = float(settings.get("sample_fps", 6))
     resize_width = int(settings.get("resize_width", 160))
@@ -29,59 +62,73 @@ def detect_scenes(video_path: Path, config: dict[str, Any]) -> list[dict[str, An
     if duration <= 0:
         raise ValueError(f"unable to read duration: {video_path.name}")
 
+    window_start = max(0.0, float(start_time or 0.0))
+    window_end = duration if end_time is None else min(duration, float(end_time))
+    if window_end <= window_start:
+        window_start = 0.0
+        window_end = duration
+
     capture = cv2.VideoCapture(str(video_path))
     if not capture.isOpened():
         raise ValueError(f"unable to open video: {video_path.name}")
 
+    if window_start > 0:
+        capture.set(cv2.CAP_PROP_POS_MSEC, window_start * 1000.0)
+
     step = max(1, int(round(fps / max(sample_fps, 1.0))))
-    samples: list[tuple[float, np.ndarray]] = []
-    frame_index = 0
+    samples: list[tuple[float, np.ndarray, np.ndarray]] = []
+    frame_index = int(round(window_start * fps))
     try:
         while True:
+            timestamp = frame_index / fps
+            if timestamp > window_end + 0.05:
+                break
+            if timestamp + 1e-3 < window_start or frame_index % step != 0:
+                if not capture.grab():
+                    break
+                frame_index += 1
+                continue
             ok, frame = capture.read()
             if not ok:
                 break
-            if frame_index % step == 0:
-                height, width = frame.shape[:2]
-                scale = resize_width / max(width, 1)
-                resized = cv2.resize(frame, (resize_width, max(1, int(height * scale))))
-                timestamp = frame_index / fps
-                samples.append((timestamp, _histogram(resized)))
+            height, width = frame.shape[:2]
+            scale = resize_width / max(width, 1)
+            resized = cv2.resize(frame, (resize_width, max(1, int(height * scale))))
+            gray = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY)
+            samples.append((timestamp, _histogram(resized), gray))
             frame_index += 1
     finally:
         capture.release()
 
     if not samples:
-        return [
-            {
-                "id": 0,
-                "start_time": 0.0,
-                "end_time": duration,
-                "duration": duration,
-            }
-        ]
+        return [_scene(0, window_start, window_end, "histogram")]
 
-    cut_times = [0.0]
-    previous = samples[0][1]
-    for timestamp, hist in samples[1:]:
-        distance = float(cv2.compareHist(previous, hist, cv2.HISTCMP_BHATTACHARYYA))
-        if distance >= threshold and (timestamp - cut_times[-1]) >= min_scene_length:
+    cut_times = [window_start]
+    previous_hist = samples[0][1]
+    previous_gray = samples[0][2]
+    for timestamp, hist, gray in samples[1:]:
+        hist_distance = float(cv2.compareHist(previous_hist, hist, cv2.HISTCMP_BHATTACHARYYA))
+        frame_delta = float(np.mean(cv2.absdiff(previous_gray, gray))) / 255.0
+        changed = hist_distance >= threshold or frame_delta >= 0.18
+        if changed and (timestamp - cut_times[-1]) >= min_scene_length:
             cut_times.append(timestamp)
-        previous = hist
-    if duration - cut_times[-1] < min_scene_length and len(cut_times) > 1:
+        previous_hist = hist
+        previous_gray = gray
+    if window_end - cut_times[-1] < min_scene_length and len(cut_times) > 1:
         cut_times.pop()
-    cut_times.append(duration)
+    cut_times.append(window_end)
 
     scenes: list[dict[str, Any]] = []
     for index in range(len(cut_times) - 1):
-        start = cut_times[index]
-        end = cut_times[index + 1]
-        scenes.append(
-            {
-                "id": index,
-                "start_time": round(start, 3),
-                "end_time": round(end, 3),
-                "duration": round(end - start, 3),
-            }
-        )
+        scenes.append(_scene(index, cut_times[index], cut_times[index + 1], "histogram"))
     return scenes
+
+
+def _scene(index: int, start: float, end: float, method: str) -> dict[str, Any]:
+    return {
+        "id": index,
+        "start_time": round(start, 3),
+        "end_time": round(end, 3),
+        "duration": round(end - start, 3),
+        "scene_method": method,
+    }

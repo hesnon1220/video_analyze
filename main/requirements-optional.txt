@@ -1,0 +1,5 @@
+# 可選強化：角色偵測、人聲分離、深度鏡頭切割與拍點。缺少時管線會自動降級。
+ultralytics>=8.2.0
+demucs>=4.0.1
+beat-this>=1.0.0
+# TransNetV2 / SongFormer 之後以本機權重接入，不放入預設映像。
