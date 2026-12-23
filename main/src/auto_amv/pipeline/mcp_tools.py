@@ -99,6 +99,7 @@ def _propose_edit(payload: dict[str, Any]) -> dict[str, Any]:
         rhythm=payload.get("rhythm") or {},
         config=payload.get("config") or {},
         lyrics=payload.get("lyrics") or [],
+        allow_llm=False,
     )
 
 

@@ -18,20 +18,27 @@ def direct_edit(
     config: dict[str, Any],
     lyrics: Optional[list[dict[str, Any]]] = None,
     rule_plan: Optional[dict[str, Any]] = None,
+    allow_llm: bool = True,
 ) -> dict[str, Any]:
     plan = rule_plan or plan_edit(videos, rhythm, config, lyrics=lyrics)
     plan = _with_default_transitions(plan)
     runtime = config.get("runtime") or {}
     api_key = str(runtime.get("llm_api_key") or "")
-    if not api_key:
+    mode = str(runtime.get("llm_director") or "llm_mcp")
+    if not allow_llm or not api_key or mode != "llm_mcp":
         plan["director_source"] = "rules"
         return validate_edit(plan, videos, float(rhythm.get("duration") or 0.0))
 
     try:
-        proposed = _llm_plan(videos, rhythm, lyrics or [], plan, runtime)
-        resolved = _resolve_llm_plan(proposed, videos, plan)
-        resolved["director_source"] = "llm"
-        return validate_edit(resolved, videos, float(rhythm.get("duration") or 0.0))
+        from auto_amv.pipeline.llm_agent import run_cut_agent
+
+        return run_cut_agent(
+            videos=videos,
+            rhythm=rhythm,
+            lyrics=lyrics or [],
+            config=config,
+            audio_path=str(runtime.get("audio_path") or "") or None,
+        )
     except Exception as exc:
         logger.warning("LLM director failed, fallback to rules: %s", exc)
         plan["director_source"] = "rules"

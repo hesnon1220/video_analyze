@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from auto_amv.core.logging import setup_logging
+from auto_amv.core.runtime_config import apply_pipeline_overlay, effective_llm, load_overlay
 from auto_amv.core.settings import get_settings
 from auto_amv.pipeline.runner import PipelineRunner
 from auto_amv.pipeline.styles import apply_style, normalize_style
@@ -46,19 +47,23 @@ def main() -> None:
         raise SystemExit(str(exc)) from exc
 
     beats = args.beats_per_cut if args.beats_per_cut > 0 else None
-    config = apply_style(settings.pipeline_config(), style, beats)
+    overlay = load_overlay(settings)
+    llm = effective_llm(settings, overlay)
+    config = apply_style(apply_pipeline_overlay(settings.pipeline_config(), overlay), style, beats)
     features = config.get("features") or {}
     config["runtime"] = {
         "models_dir": str(settings.models_dir),
         "enable_yolo": bool(settings.enable_yolo and args.character),
-        "enable_demucs": bool(args.vocals),
+        "enable_demucs": bool(settings.enable_demucs or args.vocals),
         "enable_character": bool(args.character),
         "enable_transnet": bool(features.get("transnet")),
         "enable_beat_this": bool(features.get("beat_this")),
         "enable_songformer": bool(features.get("songformer")),
-        "llm_api_key": settings.llm_api_key,
-        "llm_base_url": settings.llm_base_url,
-        "llm_model": settings.llm_model,
+        "llm_api_key": llm["api_key"],
+        "llm_base_url": llm["base_url"],
+        "llm_model": llm["model"],
+        "llm_director": llm["director_mode"],
+        "llm_max_tool_steps": llm["max_tool_steps"],
     }
     if not args.character:
         config["editing"]["character_weight"] = 0.0

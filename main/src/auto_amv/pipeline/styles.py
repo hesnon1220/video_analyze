@@ -135,7 +135,7 @@ def refine_style_from_song(config: dict[str, Any], rhythm: dict[str, Any]) -> di
         "eight_beats_sec": round(interval * 8, 3) if interval else None,
         "chorus_ratio": round(chorus_ratio, 3),
     }
-    if int(rhythm_cfg.get("beats_per_cut") or 0) > 0:
+    if int(rhythm_cfg.get("beats_per_cut") or 0) > 0 or bool(editing.get("holds_locked")):
         return merged
     style = str(editing.get("style") or "balanced")
     if style == "balanced":
