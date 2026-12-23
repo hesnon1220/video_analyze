@@ -1,15 +1,26 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 
+const proxyTarget = process.env.VITE_PROXY_TARGET || "http://127.0.0.1:18080";
+const host = process.env.VITE_HOST || "127.0.0.1";
+
 export default defineConfig({
   plugins: [react()],
   server: {
-    host: "127.0.0.1",
+    host,
     port: 15173,
     strictPort: true,
     proxy: {
       "/api": {
-        target: "http://127.0.0.1:18080",
+        target: proxyTarget,
+        changeOrigin: true,
+      },
+      "/docs": {
+        target: proxyTarget,
+        changeOrigin: true,
+      },
+      "/openapi.json": {
+        target: proxyTarget,
         changeOrigin: true,
       },
     },
