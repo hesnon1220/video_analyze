@@ -5,6 +5,7 @@ import logging
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from auto_amv.core.batches import BatchLimits, MediaBatchItem, plan_batches
 from auto_amv.pipeline.captions import describe_scenes
 from auto_amv.pipeline.composer import render_edit
 from auto_amv.pipeline.detection import score_characters
@@ -86,47 +87,84 @@ class PipelineRunner:
         (work_dir / "oped.json").write_text(
             json.dumps(windows, ensure_ascii=False, indent=2), encoding="utf-8"
         )
+        probed: list[dict[str, Any]] = []
+        batch_items: list[MediaBatchItem] = []
         for index, video_path in enumerate(video_paths):
-            report(12 + int(38 * index / total), f"分析影片場景：{video_path.name}")
             info = probe_media(video_path)
             if not info["has_video"]:
                 raise ValueError(f"not a video file: {video_path.name}")
-            window = windows[index]
-            scenes = detect_scenes(
-                video_path,
-                self.config,
-                start_time=float(window["start"]),
-                end_time=float(window["end"]),
+            probed.append(info)
+            batch_items.append(
+                MediaBatchItem(
+                    key=str(index),
+                    size_bytes=video_path.stat().st_size,
+                    duration_sec=float(info.get("duration") or 0.0),
+                )
             )
-            scenes = clip_scenes_to_window(scenes, float(window["start"]), float(window["end"]))
-            if not scenes:
-                raise ValueError(f"no story scenes after trimming OP/ED: {video_path.name}")
-            report(20 + int(38 * index / total), f"評估畫面品質：{video_path.name}")
-            scenes = score_scenes(video_path, scenes, self.config)
-            scenes = drop_interstitial_scenes(scenes)
-            if not scenes:
-                raise ValueError(f"no story scenes after trimming OP/ED: {video_path.name}")
-            if features.get("shot_captions", True):
-                report(22 + int(38 * index / total), f"描述鏡頭內容：{video_path.name}")
-                scenes = describe_scenes(video_path, scenes)
-                scenes = _mark_static_scenes(scenes, self.config)
-            if use_character:
-                report(24 + int(38 * index / total), f"評估角色畫面：{video_path.name}")
-                scenes = score_characters(video_path, scenes, self.config)
-            scenes = assign_scene_groups(scenes, self.config)
-            scenes = attach_scene_vectors(scenes, index, len(video_paths), window)
-            videos.append(
-                {
-                    "id": f"video_{index:02d}",
-                    "path": str(video_path),
-                    "info": info,
-                    "content_window": window,
-                    "scenes": scenes,
-                }
-            )
-        (work_dir / "scenes.json").write_text(
-            json.dumps(videos, ensure_ascii=False, indent=2), encoding="utf-8"
+        batches = plan_batches(
+            batch_items,
+            BatchLimits(
+                max_count=int(runtime.get("max_videos_per_batch") or 4),
+                max_bytes=int(runtime.get("max_batch_upload_bytes") or 800 * 1024 * 1024),
+                max_duration_sec=float(runtime.get("max_batch_duration_sec") or 3000),
+            ),
         )
+        (work_dir / "batches.json").write_text(
+            json.dumps(
+                [[item.key for item in batch] for batch in batches],
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        processed = 0
+        for batch_index, batch in enumerate(batches, start=1):
+            report(
+                12 + int(38 * processed / total),
+                f"分析第 {batch_index}/{len(batches)} 批素材",
+            )
+            for item in batch:
+                index = int(item.key)
+                video_path = video_paths[index]
+                info = probed[index]
+                report(12 + int(38 * processed / total), f"分析影片場景：{video_path.name}")
+                window = windows[index]
+                scenes = detect_scenes(
+                    video_path,
+                    self.config,
+                    start_time=float(window["start"]),
+                    end_time=float(window["end"]),
+                )
+                scenes = clip_scenes_to_window(scenes, float(window["start"]), float(window["end"]))
+                if not scenes:
+                    raise ValueError(f"no story scenes after trimming OP/ED: {video_path.name}")
+                report(20 + int(38 * processed / total), f"評估畫面品質：{video_path.name}")
+                scenes = score_scenes(video_path, scenes, self.config)
+                scenes = drop_interstitial_scenes(scenes)
+                if not scenes:
+                    raise ValueError(f"no story scenes after trimming OP/ED: {video_path.name}")
+                if features.get("shot_captions", True):
+                    report(22 + int(38 * processed / total), f"描述鏡頭內容：{video_path.name}")
+                    scenes = describe_scenes(video_path, scenes)
+                    scenes = _mark_static_scenes(scenes, self.config)
+                if use_character:
+                    report(24 + int(38 * processed / total), f"評估角色畫面：{video_path.name}")
+                    scenes = score_characters(video_path, scenes, self.config)
+                scenes = assign_scene_groups(scenes, self.config)
+                scenes = attach_scene_vectors(scenes, index, len(video_paths), window)
+                videos.append(
+                    {
+                        "id": f"video_{index:02d}",
+                        "path": str(video_path),
+                        "info": info,
+                        "content_window": window,
+                        "scenes": scenes,
+                    }
+                )
+                processed += 1
+            (work_dir / "scenes.json").write_text(
+                json.dumps(videos, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
 
         lyrics = []
         if lyrics_path and lyrics_path.exists():
