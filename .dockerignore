@@ -10,7 +10,10 @@ output
 logs
 data
 models
+main/tests
 *.mp4
 *.wav
 *.mp3
 .env
+.env.*
+!.env.example

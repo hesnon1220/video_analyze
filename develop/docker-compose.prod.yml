@@ -1,0 +1,54 @@
+services:
+  backend:
+    build:
+      context: ..
+      dockerfile: develop/backend.Dockerfile
+    env_file:
+      - ../.env
+    environment:
+      AUTO_AMV_ROOT: /app
+      AUTO_AMV_ENV: production
+      AUTO_AMV_COOKIE_SECURE: "true"
+      AUTO_AMV_ENABLE_DOCS: "false"
+      AUTO_AMV_ALLOWED_HOSTS: ${AUTO_AMV_ALLOWED_HOSTS:-127.0.0.1},127.0.0.1,localhost,backend
+    volumes:
+      - ../data:/app/data:ro
+      - ../models:/app/models:ro
+      - ../output:/app/output
+      - ../logs:/app/logs
+    expose:
+      - "18080"
+    read_only: true
+    tmpfs:
+      - /tmp
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18080/api/health')"]
+      interval: 20s
+      timeout: 5s
+      retries: 8
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ..
+      dockerfile: develop/frontend.Dockerfile
+    ports:
+      - "127.0.0.1:15173:15173"
+    depends_on:
+      backend:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /var/cache/nginx
+      - /var/log/nginx
+      - /var/run
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: unless-stopped

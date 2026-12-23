@@ -15,9 +15,9 @@ COPY main/requirements.txt /app/main/requirements.txt
 RUN pip install --no-cache-dir -r /app/main/requirements.txt
 
 COPY main /app/main
-RUN mkdir -p /app/output /app/logs /app/data /app/models \
+RUN mkdir -p /app/output /app/logs /app/data /app/models /tmp \
     && chown -R appuser:appuser /app
 
 USER appuser
 EXPOSE 18080
-CMD ["uvicorn", "auto_amv.api.app:app", "--host", "0.0.0.0", "--port", "18080"]
+CMD ["uvicorn", "auto_amv.api.app:app", "--host", "0.0.0.0", "--port", "18080", "--proxy-headers", "--forwarded-allow-ips", "*"]

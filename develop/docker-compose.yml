@@ -3,26 +3,62 @@ services:
     build:
       context: ..
       dockerfile: develop/backend.Dockerfile
+    command:
+      - uvicorn
+      - auto_amv.api.app:app
+      - --reload
+      - --host
+      - 0.0.0.0
+      - --port
+      - "18080"
+      - --proxy-headers
+      - --forwarded-allow-ips
+      - "*"
     env_file:
       - ../.env
     environment:
       AUTO_AMV_ROOT: /app
-      AUTO_AMV_CORS_ORIGINS: http://127.0.0.1:15173,http://localhost:15173
+      AUTO_AMV_ENV: development
+      AUTO_AMV_ALLOWED_HOSTS: 127.0.0.1,localhost,backend,frontend,testserver
     volumes:
-      - ../data:/app/data
-      - ../models:/app/models
+      - ../main:/app/main
+      - ../data:/app/data:ro
+      - ../models:/app/models:ro
       - ../output:/app/output
       - ../logs:/app/logs
-    ports:
-      - "127.0.0.1:18080:18080"
+    expose:
+      - "18080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18080/api/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     restart: unless-stopped
 
   frontend:
     build:
       context: ..
-      dockerfile: develop/frontend.Dockerfile
+      dockerfile: develop/frontend.dev.Dockerfile
+    environment:
+      VITE_PROXY_TARGET: http://backend:18080
+      VITE_HOST: 0.0.0.0
+    command:
+      - sh
+      - -c
+      - if [ ! -x node_modules/.bin/vite ]; then npm ci; fi && npm run dev -- --host 0.0.0.0 --port 15173
+    volumes:
+      - ../frontend:/src
+      - frontend_node_modules:/src/node_modules
     ports:
       - "127.0.0.1:15173:15173"
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
     restart: unless-stopped
+
+volumes:
+  frontend_node_modules:

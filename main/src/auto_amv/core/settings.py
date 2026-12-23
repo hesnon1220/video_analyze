@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import yaml
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -24,14 +24,34 @@ class Settings(BaseSettings):
     )
 
     root: Path = Field(default_factory=_detect_project_root)
+    env: str = "development"
     host: str = "127.0.0.1"
     port: int = 18080
     max_upload_mb: int = 2048
+    max_videos_per_job: int = 12
+    max_queued_jobs: int = 20
     cors_origins: str = "http://127.0.0.1:15173,http://localhost:15173"
+    allowed_hosts: str = "127.0.0.1,localhost,testserver,backend"
+    access_token: str = ""
+    cookie_secure: bool = False
+    enable_docs: bool = False
+    rate_limit_per_minute: int = 60
+    login_limit_per_minute: int = 8
     log_level: str = "INFO"
     enable_yolo: bool = False
     enable_demucs: bool = False
+    llm_api_key: str = ""
+    llm_base_url: str = "https://api.openai.com/v1"
+    llm_model: str = "gpt-4o-mini"
     config_path: Optional[Path] = None
+
+    @model_validator(mode="after")
+    def _fallback_llm_key(self) -> "Settings":
+        if not self.llm_api_key:
+            import os
+
+            self.llm_api_key = os.environ.get("OPENAI_API_KEY", "")
+        return self
 
     @field_validator("root", mode="before")
     @classmethod
@@ -40,9 +60,30 @@ class Settings(BaseSettings):
             return _detect_project_root()
         return value
 
+    @field_validator("env", mode="before")
+    @classmethod
+    def _normalize_env(cls, value: object) -> object:
+        text = str(value or "development").strip().lower()
+        if text not in {"development", "production"}:
+            raise ValueError("AUTO_AMV_ENV must be development or production")
+        return text
+
+    @property
+    def is_production(self) -> bool:
+        return self.env == "production"
+
+    @property
+    def auth_required(self) -> bool:
+        return bool(self.access_token) or self.is_production
+
     @property
     def cors_origin_list(self) -> list[str]:
         return [item.strip() for item in self.cors_origins.split(",") if item.strip()]
+
+    @property
+    def allowed_host_list(self) -> list[str]:
+        hosts = [item.strip() for item in self.allowed_hosts.split(",") if item.strip()]
+        return hosts or ["127.0.0.1", "localhost"]
 
     @property
     def max_upload_bytes(self) -> int:
@@ -68,6 +109,17 @@ class Settings(BaseSettings):
     def models_dir(self) -> Path:
         return self.root / "models"
 
+    def validate_runtime(self) -> None:
+        if self.is_production:
+            if len(self.access_token) < 16:
+                raise ValueError("production requires AUTO_AMV_ACCESS_TOKEN with at least 16 characters")
+            if any(origin == "*" for origin in self.cors_origin_list):
+                raise ValueError("production CORS origins cannot contain *")
+            if any(host == "*" for host in self.allowed_host_list):
+                raise ValueError("production allowed hosts cannot contain *")
+            if not self.cors_origin_list:
+                raise ValueError("production requires AUTO_AMV_CORS_ORIGINS")
+
     def pipeline_config(self) -> dict[str, Any]:
         path = self.config_path or (self.root / "main" / "configs" / "default.yaml")
         with path.open("r", encoding="utf-8") as handle:
@@ -83,4 +135,5 @@ def get_settings() -> Settings:
     if not settings.root:
         settings.root = _detect_project_root()
     settings.root = Path(settings.root).resolve()
+    settings.validate_runtime()
     return settings

@@ -1,0 +1,116 @@
+from __future__ import annotations
+
+import hmac
+import time
+from collections import defaultdict, deque
+from typing import Callable, Deque, Optional
+
+from fastapi import Request
+from fastapi.responses import JSONResponse, Response
+from starlette.middleware.base import BaseHTTPMiddleware
+
+from auto_amv.core.settings import Settings
+
+SESSION_COOKIE = "amv_session"
+PUBLIC_API_PATHS = {"/api/health", "/api/login", "/api/session"}
+
+
+def extract_token(request: Request) -> str:
+    header = request.headers.get("authorization") or ""
+    if header.lower().startswith("bearer "):
+        return header[7:].strip()
+    alt = request.headers.get("x-access-token") or ""
+    if alt:
+        return alt.strip()
+    return (request.cookies.get(SESSION_COOKIE) or "").strip()
+
+
+def token_matches(provided: str, expected: str) -> bool:
+    if not provided or not expected:
+        return False
+    return hmac.compare_digest(provided, expected)
+
+
+class SecurityHeadersMiddleware(BaseHTTPMiddleware):
+    def __init__(self, app, production: bool):
+        super().__init__(app)
+        self.production = production
+
+    async def dispatch(self, request: Request, call_next: Callable) -> Response:
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+        response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+        response.headers["Cache-Control"] = "no-store"
+        if self.production:
+            response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+        return response
+
+
+class AccessControlMiddleware(BaseHTTPMiddleware):
+    def __init__(self, app, settings: Settings):
+        super().__init__(app)
+        self.settings = settings
+
+    async def dispatch(self, request: Request, call_next: Callable) -> Response:
+        path = request.url.path
+        if not path.startswith("/api/") or path in PUBLIC_API_PATHS or not self.settings.auth_required:
+            return await call_next(request)
+        if token_matches(extract_token(request), self.settings.access_token):
+            return await call_next(request)
+        return JSONResponse({"detail": "需要存取權杖"}, status_code=401)
+
+
+class RateLimitMiddleware(BaseHTTPMiddleware):
+    def __init__(self, app, settings: Settings):
+        super().__init__(app)
+        self.settings = settings
+        self._hits: dict[str, Deque[float]] = defaultdict(deque)
+
+    async def dispatch(self, request: Request, call_next: Callable) -> Response:
+        path = request.url.path
+        if not path.startswith("/api/"):
+            return await call_next(request)
+        limit = self.settings.login_limit_per_minute if path == "/api/login" else self.settings.rate_limit_per_minute
+        key = f"{_client_ip(request)}:{'login' if path == '/api/login' else 'api'}"
+        now = time.time()
+        bucket = self._hits[key]
+        while bucket and now - bucket[0] > 60:
+            bucket.popleft()
+        if len(bucket) >= max(limit, 1):
+            return JSONResponse({"detail": "請求過於頻繁，請稍後再試"}, status_code=429)
+        bucket.append(now)
+        return await call_next(request)
+
+
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for") or ""
+    if forwarded:
+        return forwarded.split(",")[0].strip() or "unknown"
+    if request.client and request.client.host:
+        return request.client.host
+    return "unknown"
+
+
+def apply_session_cookie(response: Response, token: str, settings: Settings) -> None:
+    response.set_cookie(
+        SESSION_COOKIE,
+        token,
+        httponly=True,
+        secure=settings.cookie_secure or settings.is_production,
+        samesite="lax",
+        max_age=60 * 60 * 12,
+        path="/",
+    )
+
+
+def clear_session_cookie(response: Response) -> None:
+    response.delete_cookie(SESSION_COOKIE, path="/")
+
+
+def request_authenticated(request: Request, settings: Settings) -> bool:
+    if not settings.auth_required:
+        return True
+    return token_matches(extract_token(request), settings.access_token)

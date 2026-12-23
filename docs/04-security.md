@@ -1,13 +1,14 @@
 # 04 安全性
 
-自動剪歌姬會接收使用者上傳的影音，並呼叫 FFmpeg 等外部程式。預設威脅模型是「本機或私人網路中的不可信上傳內容」。
+自動剪歌姬會接收使用者上傳的影音，並呼叫 FFmpeg 等外部程式。本機開發預設只綁 `127.0.0.1`。未來以網域對外時，必須改用 production 設定。
 
 ## 1. 上傳
 
 - 只接受白名單副檔名：影片 `mp4/mov/mkv/webm/avi`，音樂 `mp3/wav/flac/m4a/ogg`，歌詞 `json/lrc/txt`
-- 限制單檔與單次工作總大小
+- 檢查檔頭特徵，並用 FFprobe 確認影音串流與時長
+- 限制單檔大小、單次影片數量與佇列長度
 - 儲存時改用系統產生的安全檔名，不沿用原始檔名當路徑
-- 拒絕空白檔、過短檔與明顯非媒體內容
+- 拒絕空白檔、過短檔與副檔名偽裝內容
 
 ## 2. 路徑
 
@@ -24,26 +25,39 @@
 
 ## 4. 密鑰與設定
 
-- LLM Key 只放環境變數或本機 `.env`
+- 存取權杖與 LLM Key 只放環境變數或本機 `.env`
 - `.env` 不進 Git
-- 前端不得取得後端密鑰
+- 前端不得取得後端密鑰；登入後只保存 HttpOnly Cookie
 - 範例設定放 `.env.example`
 
 ## 5. API
 
-- CORS 只允許已知前端來源
-- 預設監聽 `127.0.0.1`
+- CORS 只允許已知前端來源，production 禁止 `*`
+- 預設監聽本機；對外只暴露前端反向代理
+- `AUTO_AMV_ACCESS_TOKEN` 存在時，除健康檢查、登入與 session 外都要驗證
+- production 強制要求至少 16 字元的存取權杖
+- Host 必須落在 `AUTO_AMV_ALLOWED_HOSTS`
+- 登入與 API 都有頻率限制
+- 預設關閉 `/docs` 與 OpenAPI
 - 錯誤訊息不回傳內部絕對路徑與堆疊
-- 健康檢查不暴露模型路徑與環境細節
+- 補上 `nosniff`、`DENY` frame、Referrer-Policy 等安全標頭
 
 ## 6. 容器
 
-- 非 root 使用者執行
-- 唯讀程式碼層，寫入僅限 output / logs / tmp
+- 後端以非 root 使用者執行
+- production 後端唯讀根檔案系統，寫入僅限 output / logs / tmp
 - 不把 Docker socket 掛進容器
+- 後端不對外公布連接埠，只讓前端反向代理
 - 映像不包含測試素材與舊備份
+- 拿掉不必要的 Linux capabilities，並禁止提權
 
-## 7. 後續 LLM / MCP
+## 7. 網域與 TLS
+
+- 憑證與 HTTPS 由主機反向代理處理，範例見 `develop/host-nginx.example.conf`
+- production 開啟 Secure Cookie 與 HSTS
+- 網域必須同時寫入 CORS 與 Allowed Hosts
+
+## 8. 後續 LLM / MCP
 
 - 模型只能看到結構化分析 JSON
 - 工具呼叫必須對應固定 schema
