@@ -3,12 +3,23 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
-LRC_LINE = re.compile(r"\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\](.*)")
+LRC_TAG = re.compile(r"\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]")
 
 
-def parse_lyrics(path: Path, duration: float) -> list[dict[str, Any]]:
+def plain_lyric_alignment_mode(
+    duration: float,
+    alignment: Optional[dict[str, Any]] = None,
+) -> str:
+    return "vocal" if _alignment_windows(duration, alignment) else "even"
+
+
+def parse_lyrics(
+    path: Path,
+    duration: float,
+    alignment: Optional[dict[str, Any]] = None,
+) -> list[dict[str, Any]]:
     suffix = path.suffix.lower()
     text = path.read_text(encoding="utf-8-sig")
     if suffix == ".json":
@@ -16,11 +27,21 @@ def parse_lyrics(path: Path, duration: float) -> list[dict[str, Any]]:
     elif suffix == ".lrc":
         items = _parse_lrc(text)
     else:
-        items = _parse_plain(text, duration)
+        items = _parse_plain(text, duration, alignment)
     return _normalize(items, duration)
 
 
-def write_ass(lines: list[dict[str, Any]], output_path: Path, width: int, height: int, font_name: str) -> Path:
+def write_ass(
+    lines: list[dict[str, Any]],
+    output_path: Path,
+    width: int,
+    height: int,
+    font_name: str,
+    font_size: int = 56,
+    margin: int = 48,
+) -> Path:
+    size = max(18, min(int(font_size), 96))
+    edge = max(12, min(int(margin), 160))
     header = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {width}
@@ -29,7 +50,7 @@ WrapStyle: 0
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,{font_name},42,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,2,0,2,48,48,42,1
+Style: Default,{font_name},{size},&H00FFFFFF,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,2,0,2,{edge},{edge},{edge},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -87,28 +108,138 @@ def _parse_json(text: str) -> list[dict[str, Any]]:
 def _parse_lrc(text: str) -> list[dict[str, Any]]:
     items = []
     for raw_line in text.splitlines():
-        match = LRC_LINE.match(raw_line.strip())
-        if not match:
+        line = raw_line.strip()
+        if not line or line.startswith("@"):
             continue
-        minutes, seconds, fraction, lyric = match.groups()
-        frac = (fraction or "0").ljust(3, "0")[:3]
-        start = int(minutes) * 60 + int(seconds) + int(frac) / 1000
-        lyric = lyric.strip()
-        if lyric:
-            items.append({"start": start, "end": None, "text": lyric})
+        tags = list(LRC_TAG.finditer(line))
+        if not tags:
+            continue
+        lyric = LRC_TAG.sub("", line).strip()
+        if not lyric or lyric.startswith("@"):
+            continue
+        start = _lrc_seconds(tags[0])
+        end = _lrc_seconds(tags[-1]) if len(tags) > 1 else None
+        if end is not None and end <= start:
+            end = None
+        items.append({"start": start, "end": end, "text": lyric})
     items.sort(key=lambda item: item["start"])
     return items
 
 
-def _parse_plain(text: str, duration: float) -> list[dict[str, Any]]:
+def _lrc_seconds(match: re.Match[str]) -> float:
+    minutes, seconds, fraction = match.groups()
+    frac = fraction or "0"
+    if len(frac) == 1:
+        value = int(frac) / 10
+    elif len(frac) == 2:
+        value = int(frac) / 100
+    else:
+        value = int(frac[:3]) / 1000
+    return int(minutes) * 60 + int(seconds) + value
+
+
+def _parse_plain(
+    text: str,
+    duration: float,
+    alignment: Optional[dict[str, Any]] = None,
+) -> list[dict[str, Any]]:
     rows = [line.strip() for line in text.splitlines() if line.strip()]
     if not rows:
         return []
-    slot = max(duration / len(rows), 1.5)
+    windows = _alignment_windows(duration, alignment)
+    windows = _prefer_lyric_sections(windows, alignment)
+    if windows:
+        return _place_lines(rows, windows, duration)
+    intro = min(max(duration * 0.08, 0.0), 4.0) if duration >= 12 else 0.0
+    usable = max(duration - intro, 0.4)
+    slot = max(usable / len(rows), 1.2)
     items = []
     for index, row in enumerate(rows):
-        start = min(index * slot, max(duration - 0.4, 0.0))
+        start = min(intro + index * slot, max(duration - 0.4, 0.0))
         items.append({"start": start, "end": min(start + slot, duration), "text": row})
+    return items
+
+
+def _alignment_windows(
+    duration: float,
+    alignment: Optional[dict[str, Any]],
+) -> list[tuple[float, float]]:
+    if not alignment or duration <= 0:
+        return []
+    curve = alignment.get("vocal_activity") or alignment.get("energy_curve") or []
+    if len(curve) < 4:
+        return []
+    values = [float(item.get("value") or 0.0) for item in curve]
+    times = [float(item.get("time") or 0.0) for item in curve]
+    ranked = sorted(values)
+    threshold = max(0.28, ranked[len(ranked) // 2])
+    windows: list[tuple[float, float]] = []
+    start = None
+    for time, value in zip(times, values):
+        active = value >= threshold
+        if active and start is None:
+            start = time
+        elif not active and start is not None:
+            if time - start >= 0.6:
+                windows.append((start, time))
+            start = None
+    if start is not None and duration - start >= 0.6:
+        windows.append((start, duration))
+    merged: list[tuple[float, float]] = []
+    for window in windows:
+        if merged and window[0] - merged[-1][1] <= 0.45:
+            merged[-1] = (merged[-1][0], window[1])
+        else:
+            merged.append(window)
+    covered = sum(end - start for start, end in merged)
+    if covered < duration * 0.18:
+        return []
+    return merged
+
+
+def _prefer_lyric_sections(
+    windows: list[tuple[float, float]],
+    alignment: Optional[dict[str, Any]],
+) -> list[tuple[float, float]]:
+    sections = (alignment or {}).get("sections") or []
+    if not windows or not sections:
+        return windows
+    lyric_labels = {"verse", "chorus", "bridge"}
+    preferred = []
+    for start, end in windows:
+        for section in sections:
+            if str(section.get("label") or "") not in lyric_labels:
+                continue
+            left = max(start, float(section.get("start") or 0.0))
+            right = min(end, float(section.get("end") or 0.0))
+            if right - left >= 0.6:
+                preferred.append((left, right))
+    return preferred or windows
+
+
+def _place_lines(
+    rows: list[str],
+    windows: list[tuple[float, float]],
+    duration: float,
+) -> list[dict[str, Any]]:
+    spans = []
+    for start, end in windows:
+        cursor = start
+        while cursor < end:
+            spans.append(cursor)
+            cursor += 0.2
+    if not spans:
+        return []
+    items = []
+    total = len(rows)
+    for index, row in enumerate(rows):
+        start_idx = int(index * len(spans) / total)
+        end_idx = int((index + 1) * len(spans) / total)
+        start = spans[min(start_idx, len(spans) - 1)]
+        end = spans[min(max(end_idx, start_idx + 1), len(spans) - 1)]
+        if index == total - 1:
+            end = min(duration, max(end, windows[-1][1]))
+        items.append({"start": start, "end": max(end, start + 0.8), "text": row})
     return items
 
 
