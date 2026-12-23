@@ -32,7 +32,7 @@ pytest -q
 
 開發與正式映像會安裝 YOLO 與 Demucs，並把 `models/` 掛進容器。`models/yolov8n.pt` 供角色選鏡使用，Demucs 權重下載到 `models/cache/`。Compose 會把本機 NVIDIA GPU 交給後端；GPU 記憶體不足時改回 CPU。Beat This!、TransNetV2 與 SongFormer 仍是可選能力，缺少時分別降級到 librosa 拍點、直方圖切鏡與能量段落。
 
-LLM 導演只讀 `AUTO_AMV_LLM_API_KEY` 或 `OPENAI_API_KEY`。沒有 Key 時自動使用規則剪輯表。
+LLM 導演讀設定頁保存的 Key，或 `AUTO_AMV_LLM_API_KEY`、`OPENAI_API_KEY`。沒有 Key 時自動使用規則剪輯表。前端 E2E 見 [13 LLM、設定與前端驗收](13-llm-settings-frontend.md)。
 
 ## 正式部署
 
