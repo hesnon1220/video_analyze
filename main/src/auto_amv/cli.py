@@ -17,7 +17,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output", required=True, help="輸出影片路徑")
     parser.add_argument("--lyrics", default="", help="歌詞檔路徑")
     parser.add_argument("--style", default="balanced", help="balanced/fast/dense/lyrical/character")
-    parser.add_argument("--beats-per-cut", type=int, default=0, help="覆寫每幾拍切一次")
+    parser.add_argument("--beats-per-cut", type=int, default=0, help="覆寫一般停留的拍數；0 表示依歌曲自動決定")
     parser.add_argument("--work-dir", default="", help="工作目錄")
     parser.add_argument("--character", dest="character", action="store_true", default=True)
     parser.add_argument("--no-character", dest="character", action="store_false")
@@ -97,6 +97,12 @@ def main() -> None:
                 "transitions": sorted(
                     {str(clip.get("transition") or "cut") for clip in result["plan"].get("clips") or []}
                 ),
+                "flash_count": (result.get("timeline_qa") or {}).get("flash_count"),
+                "offbeat_planned": (result.get("timeline_qa") or {}).get("offbeat_planned"),
+                "missed_cuts": (result.get("timeline_qa") or {}).get("missed_cuts"),
+                "missed_onsets": (result.get("timeline_qa") or {}).get("missed_onsets"),
+                "fit_score": (result.get("refine") or {}).get("total"),
+                "refine_rounds": (result.get("refine") or {}).get("rounds"),
             },
             ensure_ascii=False,
         )

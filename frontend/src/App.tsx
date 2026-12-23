@@ -6,6 +6,7 @@ import {
   createJob,
   downloadUrl,
   subtitleUrl,
+  timelineChartUrl,
   updateSubtitles,
   fetchAnalysis,
   fetchHealth,
@@ -37,18 +38,18 @@ function _sectionLabel(label?: string): string {
 }
 
 const FALLBACK_STYLES: StyleOption[] = [
-  { id: "balanced", label: "均衡", beats_per_cut: 4 },
-  { id: "fast", label: "快切", beats_per_cut: 2 },
-  { id: "dense", label: "密剪", beats_per_cut: 2 },
-  { id: "lyrical", label: "抒情", beats_per_cut: 8 },
-  { id: "character", label: "角色向", beats_per_cut: 4 },
+  { id: "balanced", label: "均衡", beats_per_cut: 0 },
+  { id: "fast", label: "快切", beats_per_cut: 0 },
+  { id: "dense", label: "密剪", beats_per_cut: 0 },
+  { id: "lyrical", label: "抒情", beats_per_cut: 0 },
+  { id: "character", label: "角色向", beats_per_cut: 0 },
 ];
 
 export default function App() {
   const [videos, setVideos] = useState<File[]>([]);
   const [audio, setAudio] = useState<File | null>(null);
   const [lyrics, setLyrics] = useState<File | null>(null);
-  const [beatsPerCut, setBeatsPerCut] = useState(4);
+  const [beatsPerCut, setBeatsPerCut] = useState(0);
   const [style, setStyle] = useState("balanced");
   const [styles, setStyles] = useState<StyleOption[]>(FALLBACK_STYLES);
   const [useCharacter, setUseCharacter] = useState(true);
@@ -293,11 +294,11 @@ export default function App() {
           </div>
 
           <label className="slider">
-            <span>每 {beatsPerCut} 拍切一次</span>
+            <span>{beatsPerCut > 0 ? `一般停留每 ${beatsPerCut} 拍` : "依歌曲拍點自動決定停留"}</span>
             <input
               type="range"
-              min={1}
-              max={8}
+              min={0}
+              max={12}
               value={beatsPerCut}
               onChange={(event) => setBeatsPerCut(Number(event.target.value))}
             />
@@ -381,6 +382,28 @@ export default function App() {
                       />
                     );
                   })}
+                </div>
+              ) : null}
+              {analysis?.refine ? (
+                <p className="meta">
+                  適配 {Number(analysis.refine.total || 0).toFixed(3)} · 節奏{" "}
+                  {Number(analysis.refine.rhythm || 0).toFixed(2)} · 銜接{" "}
+                  {Number(analysis.refine.continuity || 0).toFixed(2)} · 調整 {analysis.refine.rounds ?? 0} 輪
+                </p>
+              ) : null}
+              {analysis?.timeline_qa ? (
+                <div className="qa-block">
+                  <p className="meta">
+                    閃畫面 {analysis.timeline_qa.flash_count ?? 0} · 錯拍 {analysis.timeline_qa.offbeat_planned ?? 0} ·
+                    漏切 {analysis.timeline_qa.missed_cuts ?? 0}
+                  </p>
+                  {job ? (
+                    <img
+                      className="qa-chart"
+                      src={timelineChartUrl(job.id)}
+                      alt="色彩分布與音譜對照"
+                    />
+                  ) : null}
                 </div>
               ) : null}
               {analysis?.scenes?.length ? (

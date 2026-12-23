@@ -297,6 +297,17 @@ button:disabled {
   background: #000;
 }
 
+.qa-block {
+  margin-top: 12px;
+}
+
+.qa-chart {
+  width: 100%;
+  margin-top: 8px;
+  border-radius: 12px;
+  background: #090b10;
+}
+
 .error {
   color: var(--danger);
 }

@@ -10,12 +10,15 @@ from auto_amv.pipeline.composer import render_edit
 from auto_amv.pipeline.detection import score_characters
 from auto_amv.pipeline.director import direct_edit
 from auto_amv.pipeline.features import score_scenes
+from auto_amv.pipeline.refine import refine_edit
 from auto_amv.pipeline.lyrics import parse_lyrics, plain_lyric_alignment_mode
 from auto_amv.pipeline.oped import clip_scenes_to_window, detect_content_windows
 from auto_amv.pipeline.probe import probe_media
 from auto_amv.pipeline.rhythm import analyze_rhythm
 from auto_amv.pipeline.scene_detector import detect_scenes
 from auto_amv.pipeline.similarity import assign_scene_groups, drop_interstitial_scenes
+from auto_amv.pipeline.styles import refine_style_from_song
+from auto_amv.pipeline.timeline_qa import inspect_timeline, public_timeline_qa
 from auto_amv.pipeline.vectors import attach_scene_vectors
 from auto_amv.pipeline.stems import isolate_vocals
 
@@ -64,6 +67,8 @@ class PipelineRunner:
 
         report(8, "分析音樂節奏")
         rhythm = analyze_rhythm(audio_path, self.config, analysis_audio=vocals_path)
+        self.config = refine_style_from_song(self.config, rhythm)
+        rhythm["edit_pace"] = (self.config.get("rhythm") or {}).get("edit_pace")
         lyric_alignment = "timed"
         (work_dir / "rhythm.json").write_text(
             json.dumps(rhythm, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -146,11 +151,32 @@ class PipelineRunner:
 
         report(62, "產生對拍剪輯表")
         plan = direct_edit(videos, rhythm, self.config, lyrics=lyrics)
+        (work_dir / "edit_decision_rough.json").write_text(
+            json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        refine_report = None
+        if bool((self.config.get("refine") or {}).get("enabled", True)):
+            report(66, "計算適配分數並調整")
+            try:
+                refined = refine_edit(
+                    plan,
+                    videos,
+                    rhythm,
+                    config=self.config,
+                    audio_path=audio_path,
+                )
+                plan = refined["plan"]
+                refine_report = refined["score"]
+                (work_dir / "fit_score.json").write_text(
+                    json.dumps(refine_report, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+            except Exception as exc:
+                logger.warning("refine failed, keep rough cut: %s", exc)
         (work_dir / "edit_decision.json").write_text(
             json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8"
         )
 
-        report(72, "合成成片")
+        report(74, "上字幕與片尾並合成成片")
         render_edit(
             plan=plan,
             audio_path=audio_path,
@@ -164,12 +190,28 @@ class PipelineRunner:
         rendered_ass = work_dir / "render" / "lyrics.ass"
         if rendered_ass.exists():
             sidecar.write_text(rendered_ass.read_text(encoding="utf-8"), encoding="utf-8")
+        timeline_qa = None
+        if bool((self.config.get("timeline_qa") or {}).get("enabled", True)):
+            report(90, "檢查色彩曲線與音譜")
+            try:
+                timeline_qa = inspect_timeline(
+                    output_path,
+                    work_dir / "timeline_qa",
+                    audio_path=audio_path,
+                    plan=plan,
+                    rhythm=rhythm,
+                    config=self.config,
+                )
+            except Exception as exc:
+                logger.warning("timeline qa failed: %s", exc)
         report(100, "完成")
         return {
             "rhythm": rhythm,
             "videos": videos,
             "plan": plan,
             "lyrics": lyrics,
+            "refine": refine_report,
+            "timeline_qa": public_timeline_qa(timeline_qa) if timeline_qa else None,
             "output_path": str(output_path),
             "subtitle_path": str(sidecar) if sidecar.exists() else "",
         }

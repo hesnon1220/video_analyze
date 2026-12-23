@@ -11,6 +11,8 @@ def load_public_analysis(job_dir: Path) -> Optional[dict[str, Any]]:
     plan = _read_json(work_dir / "edit_decision.json")
     lyrics = _read_json(work_dir / "lyrics.json") or []
     scenes = _read_json(work_dir / "scenes.json") or []
+    timeline_qa = _read_json(work_dir / "timeline_qa" / "timeline_qa.json")
+    fit_score = _read_json(work_dir / "fit_score.json")
     if rhythm is None and plan is None:
         return None
 
@@ -89,6 +91,29 @@ def load_public_analysis(job_dir: Path) -> Optional[dict[str, Any]]:
         "scenes": public_scenes,
         "clips": clips,
         "lyrics": public_lyrics,
+        "refine": None
+        if not isinstance(fit_score, dict)
+        else {
+            "total": fit_score.get("total"),
+            "rhythm": fit_score.get("rhythm"),
+            "continuity": fit_score.get("continuity"),
+            "color": fit_score.get("color"),
+            "spectrum": fit_score.get("spectrum"),
+            "flash_count": fit_score.get("flash_count"),
+            "rounds": fit_score.get("rounds"),
+            "converged": fit_score.get("converged"),
+        },
+        "timeline_qa": None
+        if not isinstance(timeline_qa, dict)
+        else {
+            "flash_count": timeline_qa.get("flash_count"),
+            "offbeat_planned": timeline_qa.get("offbeat_planned"),
+            "offbeat_detected": timeline_qa.get("offbeat_detected"),
+            "missed_cuts": timeline_qa.get("missed_cuts"),
+            "missed_onsets": timeline_qa.get("missed_onsets"),
+            "flash_islands": timeline_qa.get("flash_islands") or [],
+            "charts": timeline_qa.get("charts") or {},
+        },
     }
 
 

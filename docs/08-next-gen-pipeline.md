@@ -119,7 +119,14 @@ MCP 工具只暴露固定能力：
 - `analyze_video`
 - `propose_edit`
 - `validate_edit`
+- `score_edit`
+- `adjust_edit`
+- `refine_edit`
+- `replace_clip`
+- `resize_clip`
+- `drop_spikes`
 - `set_transition`
+- `inspect_timeline`
 - `burn_subtitles`
 - `render`
 

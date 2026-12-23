@@ -8,11 +8,14 @@ from auto_amv.pipeline.composer import render_edit
 from auto_amv.pipeline.director import direct_edit
 from auto_amv.pipeline.edit_schema import ALLOWED_TRANSITIONS, EditSchemaError, validate_edit
 from auto_amv.pipeline.features import score_scenes
+from auto_amv.pipeline.fit_score import public_fit_score, score_edit
 from auto_amv.pipeline.lyrics import parse_lyrics
 from auto_amv.pipeline.oped import clip_scenes_to_window, detect_content_windows
+from auto_amv.pipeline.refine import adjust_edit, drop_spikes, refine_edit, replace_clip, resize_clip
 from auto_amv.pipeline.rhythm import analyze_rhythm
 from auto_amv.pipeline.scene_detector import detect_scenes
 from auto_amv.pipeline.similarity import assign_scene_groups, drop_interstitial_scenes
+from auto_amv.pipeline.timeline_qa import inspect_timeline, public_timeline_qa
 from auto_amv.pipeline.vectors import attach_scene_vectors
 
 ToolFn = Callable[..., Any]
@@ -24,9 +27,16 @@ def list_tools() -> list[str]:
         "analyze_video",
         "propose_edit",
         "validate_edit",
+        "score_edit",
+        "adjust_edit",
+        "refine_edit",
+        "replace_clip",
+        "resize_clip",
+        "drop_spikes",
         "set_transition",
         "burn_subtitles",
         "render",
+        "inspect_timeline",
     ]
 
 
@@ -43,9 +53,16 @@ def _tools() -> dict[str, ToolFn]:
         "analyze_video": _analyze_video,
         "propose_edit": _propose_edit,
         "validate_edit": _validate_edit,
+        "score_edit": _score_edit,
+        "adjust_edit": _adjust_edit,
+        "refine_edit": _refine_edit,
+        "replace_clip": _replace_clip,
+        "resize_clip": _resize_clip,
+        "drop_spikes": _drop_spikes,
         "set_transition": _set_transition,
         "burn_subtitles": _burn_subtitles,
         "render": _render,
+        "inspect_timeline": _inspect_timeline,
     }
 
 
@@ -130,6 +147,120 @@ def _render(payload: dict[str, Any]) -> dict[str, Any]:
         lyrics=payload.get("lyrics"),
     )
     return {"output": output.name}
+
+
+def _optional_audio(payload: dict[str, Any]):
+    if not payload.get("audio_path"):
+        return None
+    return _job_file(payload, "audio_path")
+
+
+def _score_edit(payload: dict[str, Any]) -> dict[str, Any]:
+    return public_fit_score(
+        score_edit(
+            payload.get("plan") or {},
+            payload.get("videos") or [],
+            payload.get("rhythm") or {},
+            audio_path=_optional_audio(payload),
+            config=payload.get("config") or {},
+        )
+    )
+
+
+def _adjust_edit(payload: dict[str, Any]) -> dict[str, Any]:
+    plan, actions = adjust_edit(
+        payload.get("plan") or {},
+        payload.get("videos") or [],
+        payload.get("rhythm") or {},
+        score=payload.get("score"),
+        config=payload.get("config") or {},
+        audio_path=_optional_audio(payload),
+    )
+    validated = validate_edit(plan, payload.get("videos") or [], payload.get("duration"))
+    return {"plan": validated, "actions": actions}
+
+
+def _refine_edit(payload: dict[str, Any]) -> dict[str, Any]:
+    result = refine_edit(
+        payload.get("plan") or {},
+        payload.get("videos") or [],
+        payload.get("rhythm") or {},
+        config=payload.get("config") or {},
+        audio_path=_optional_audio(payload),
+    )
+    return {"plan": result["plan"], "score": result["score"]}
+
+
+def _replace_clip(payload: dict[str, Any]) -> dict[str, Any]:
+    plan = replace_clip(
+        payload.get("plan") or {},
+        payload.get("videos") or [],
+        int(payload.get("index")),
+        str(payload.get("video_id") or ""),
+        int(payload.get("scene_id")),
+    )
+    return validate_edit(plan, payload.get("videos") or [], payload.get("duration"))
+
+
+def _resize_clip(payload: dict[str, Any]) -> dict[str, Any]:
+    plan = resize_clip(
+        payload.get("plan") or {},
+        payload.get("rhythm") or {},
+        int(payload.get("index")),
+        float(payload.get("timeline_end")),
+    )
+    return validate_edit(plan, payload.get("videos") or [], payload.get("duration"))
+
+
+def _drop_spikes(payload: dict[str, Any]) -> dict[str, Any]:
+    plan, actions = drop_spikes(
+        payload.get("plan") or {},
+        payload.get("videos") or [],
+        score=payload.get("score"),
+        config=payload.get("config") or {},
+    )
+    if payload.get("score") is None:
+        scored = score_edit(
+            payload.get("plan") or {},
+            payload.get("videos") or [],
+            payload.get("rhythm") or {},
+            audio_path=_optional_audio(payload),
+            config=payload.get("config") or {},
+        )
+        plan, actions = drop_spikes(
+            payload.get("plan") or {},
+            payload.get("videos") or [],
+            score=scored,
+            config=payload.get("config") or {},
+        )
+    validated = validate_edit(plan, payload.get("videos") or [], payload.get("duration"))
+    return {"plan": validated, "actions": actions}
+
+
+def _inspect_timeline(payload: dict[str, Any]) -> dict[str, Any]:
+    video_path = _job_file(payload, "video_path")
+    audio_raw = payload.get("audio_path")
+    audio_path = _job_file(payload, "audio_path") if audio_raw else None
+    work_dir = _job_dir(payload, "work_dir")
+    plan = payload.get("plan")
+    rhythm = payload.get("rhythm")
+    if plan is None and (work_dir / "edit_decision.json").exists():
+        import json
+
+        plan = json.loads((work_dir / "edit_decision.json").read_text(encoding="utf-8"))
+    if rhythm is None and (work_dir / "rhythm.json").exists():
+        import json
+
+        rhythm = json.loads((work_dir / "rhythm.json").read_text(encoding="utf-8"))
+    report = inspect_timeline(
+        video_path,
+        work_dir / "timeline_qa",
+        audio_path=audio_path,
+        plan=plan,
+        rhythm=rhythm,
+        config=payload.get("config") or {},
+    )
+    return public_timeline_qa(report)
 
 
 def _job_dir(payload: dict[str, Any], key: str) -> Path:

@@ -98,6 +98,24 @@ export type AnalysisPayload = {
     lyric?: string;
   }[];
   lyrics?: { start?: number; end?: number; text?: string }[];
+  refine?: {
+    total?: number;
+    rhythm?: number;
+    continuity?: number;
+    color?: number | null;
+    spectrum?: number | null;
+    flash_count?: number;
+    rounds?: number;
+    converged?: boolean;
+  } | null;
+  timeline_qa?: {
+    flash_count?: number;
+    offbeat_planned?: number;
+    offbeat_detected?: number;
+    missed_cuts?: number;
+    missed_onsets?: number;
+    flash_islands?: { start?: number; end?: number; frames?: number; kind?: string }[];
+  } | null;
 };
 
 async function readError(response: Response, fallback: string): Promise<string> {
@@ -195,6 +213,10 @@ export function downloadUrl(jobId: string): string {
 
 export function subtitleUrl(jobId: string): string {
   return `/api/jobs/${jobId}/subtitles`;
+}
+
+export function timelineChartUrl(jobId: string, chart = "color_spectrum_compare.png"): string {
+  return `/api/jobs/${jobId}/timeline/${chart}`;
 }
 
 export async function updateSubtitles(

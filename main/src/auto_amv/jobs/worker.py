@@ -36,7 +36,8 @@ class JobWorker:
 
         try:
             self.store.update(job_id, status="running", progress=1, message="開始處理", error=None)
-            beats_per_cut = int(record["inputs"].get("beats_per_cut") or 4)
+            raw_beats = record["inputs"].get("beats_per_cut")
+            beats_per_cut = 0 if raw_beats is None else int(raw_beats)
             style = record["inputs"].get("style") or "balanced"
             config = apply_style(self.base_config, style, beats_per_cut)
             use_character = bool(record["inputs"].get("use_character", True))
@@ -87,6 +88,12 @@ class JobWorker:
                     "director_source": result["plan"].get("director_source") or "rules",
                     "has_subtitles": bool(result.get("subtitle_path")),
                     "subtitle_size": int((config.get("render") or {}).get("subtitle_size", 56)),
+                    "flash_count": ((result.get("timeline_qa") or {}).get("flash_count")),
+                    "offbeat_planned": ((result.get("timeline_qa") or {}).get("offbeat_planned")),
+                    "missed_cuts": ((result.get("timeline_qa") or {}).get("missed_cuts")),
+                    "missed_onsets": ((result.get("timeline_qa") or {}).get("missed_onsets")),
+                    "fit_score": ((result.get("refine") or {}).get("total")),
+                    "refine_rounds": ((result.get("refine") or {}).get("rounds")),
                 },
             )
         except Exception as exc:

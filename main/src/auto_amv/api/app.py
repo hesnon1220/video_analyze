@@ -130,7 +130,7 @@ def create_app() -> FastAPI:
         videos: list[UploadFile] = File(...),
         audio: UploadFile = File(...),
         lyrics: Optional[UploadFile] = File(None),
-        beats_per_cut: int = Form(4),
+        beats_per_cut: int = Form(0),
         style: str = Form("balanced"),
         use_character: bool = Form(True),
         use_vocals: bool = Form(False),
@@ -141,7 +141,7 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=400, detail="影片數量超過上限")
         if store.count_active() >= settings.max_queued_jobs:
             raise HTTPException(status_code=429, detail="目前工作過多，請稍後再試")
-        if beats_per_cut < 1 or beats_per_cut > 16:
+        if beats_per_cut < 0 or beats_per_cut > 16:
             raise HTTPException(status_code=400, detail="beats_per_cut 超出允許範圍")
         try:
             style_id = normalize_style(style)
@@ -233,6 +233,27 @@ def create_app() -> FastAPI:
         if payload is None:
             raise HTTPException(status_code=409, detail="分析結果尚未完成")
         return payload
+
+    @app.get("/api/jobs/{job_id}/timeline/{chart_name}")
+    def job_timeline_chart(job_id: str, chart_name: str) -> FileResponse:
+        allowed = {
+            "color_curve.png",
+            "spectrogram.png",
+            "color_spectrum_compare.png",
+        }
+        if chart_name not in allowed:
+            raise HTTPException(status_code=404, detail="找不到檢查圖")
+        try:
+            record = store.get(job_id)
+            directory = store.directory(job_id)
+        except (FileNotFoundError, PathSandboxError) as exc:
+            raise HTTPException(status_code=404, detail="找不到工作") from exc
+        if record.get("status") != "succeeded":
+            raise HTTPException(status_code=409, detail="成片尚未完成")
+        chart = directory / "work" / "timeline_qa" / chart_name
+        if not chart.exists():
+            raise HTTPException(status_code=404, detail="找不到檢查圖")
+        return FileResponse(chart, media_type="image/png", filename=chart_name)
 
     @app.get("/api/jobs/{job_id}/download")
     def download_job(job_id: str) -> FileResponse:

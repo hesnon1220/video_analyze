@@ -85,6 +85,16 @@ def test_validate_edit_rejects_reused_scene() -> None:
         assert "reuses" in str(exc)
 
 
+def test_validate_edit_rejects_source_past_scene_end() -> None:
+    plan = plan_edit(VIDEOS, RHYTHM, CONFIG)
+    plan["clips"][0]["source_duration"] = 4.4
+    try:
+        validate_edit(plan, VIDEOS, 4.0)
+        assert False, "expected scene overflow error"
+    except EditSchemaError as exc:
+        assert "outside" in str(exc)
+
+
 def test_director_falls_back_to_rules_without_key() -> None:
     plan = direct_edit(VIDEOS, RHYTHM, CONFIG)
     assert plan["director_source"] == "rules"
@@ -93,6 +103,11 @@ def test_director_falls_back_to_rules_without_key() -> None:
 
 def test_mcp_tools_are_whitelisted() -> None:
     assert "propose_edit" in list_tools()
+    assert "inspect_timeline" in list_tools()
+    assert "score_edit" in list_tools()
+    assert "refine_edit" in list_tools()
+    assert "replace_clip" in list_tools()
+    assert "drop_spikes" in list_tools()
     plan = call_tool(
         "propose_edit",
         {"videos": VIDEOS, "rhythm": RHYTHM, "config": CONFIG, "lyrics": []},
