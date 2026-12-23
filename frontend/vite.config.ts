@@ -10,6 +10,7 @@ export default defineConfig({
     host,
     port: 15173,
     strictPort: true,
+    allowedHosts: ["frontend", "localhost", "127.0.0.1"],
     proxy: {
       "/api": {
         target: proxyTarget,

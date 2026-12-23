@@ -1,0 +1,20 @@
+services:
+  e2e:
+    image: mcr.microsoft.com/playwright:v1.49.1-noble
+    working_dir: /src
+    environment:
+      E2E_BASE_URL: http://frontend:15173
+    volumes:
+      - ../frontend:/src
+      - e2e_node_modules:/src/node_modules
+    command:
+      - sh
+      - -c
+      - npm ci && npx playwright test
+    depends_on:
+      - frontend
+    networks:
+      - default
+
+volumes:
+  e2e_node_modules:

@@ -1,0 +1,93 @@
+import { expect, test } from "@playwright/test";
+import { existsSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const fixtureDir = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures");
+
+test("studio shows parameter summary and settings navigation", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.getByRole("heading", { name: "自動剪歌姬" })).toBeVisible();
+  await expect(page.getByTestId("studio-params")).toBeVisible();
+  await expect(page.getByTestId("nav-settings")).toBeVisible();
+  await expect(page.getByRole("button", { name: "開始自動剪輯" })).toBeVisible();
+  await expect(page.getByTestId("job-progress")).toBeVisible();
+  await expect(page.getByText("目前沒有處理中的工作")).toBeVisible();
+});
+
+test("studio splits a large selection into batches", async ({ page }) => {
+  const blobFailures: string[] = [];
+  page.on("requestfailed", (request) => {
+    if (request.url().startsWith("blob:")) blobFailures.push(request.url());
+  });
+  await page.goto("/");
+  await expect(page.getByTestId("studio-params")).toBeVisible();
+  const clips = [1, 2, 3, 4, 5].map((index) => path.join(fixtureDir, `clip${index}.mp4`));
+  test.skip(!clips.every((clip) => existsSync(clip)), "缺少本機拆批測試影片");
+  await page.locator('input[type="file"]').first().setInputFiles(clips);
+  await expect(page.getByTestId("batch-plan")).toContainText("將拆成 2 批");
+  await expect(page.getByText("第 1 批 · 4 部")).toBeVisible();
+  await expect(page.getByText("第 2 批 · 1 部")).toBeVisible();
+  expect(blobFailures).toEqual([]);
+});
+
+test("settings page saves editing parameters without exposing a key", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.getByTestId("studio-params")).toBeVisible();
+  await page.getByTestId("nav-settings").click();
+  await expect(page.getByTestId("settings-api-key")).toBeVisible();
+  const keyInput = page.getByTestId("settings-api-key");
+  await expect(keyInput).toHaveAttribute("type", "password");
+  await expect(keyInput).toHaveValue("");
+
+  const hold = page.getByTestId("param-hold-target");
+  const original = await hold.inputValue();
+  await hold.fill("4.2");
+  await page.getByTestId("settings-save").click();
+  await expect(page.getByTestId("settings-status")).toContainText("設定已儲存");
+
+  await page.reload();
+  await expect(page.getByTestId("studio-params")).toBeVisible();
+  await page.getByTestId("nav-settings").click();
+  await expect(page.getByTestId("settings-api-key")).toBeVisible();
+  await expect(page.getByTestId("param-hold-target")).toHaveValue("4.2");
+  await expect(page.getByTestId("settings-api-key")).toHaveValue("");
+  const body = await page.locator("body").innerText();
+  expect(body).not.toContain("secret-test-key");
+
+  await page.getByTestId("param-hold-target").fill(original || "4");
+  await page.getByTestId("settings-save").click();
+  await expect(page.getByTestId("settings-status")).toContainText("設定已儲存");
+});
+
+test("model template fills Grok endpoint and model", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.getByTestId("studio-params")).toBeVisible();
+  await page.getByTestId("nav-settings").click();
+  await expect(page.getByTestId("settings-api-key")).toBeVisible();
+  await page.getByTestId("llm-template-grok-4.7").click();
+  await expect(page.getByTestId("settings-base-url")).toHaveValue("https://api.x.ai/v1");
+  await expect(page.getByTestId("settings-model")).toHaveValue("grok-4.7");
+  await expect(page.getByTestId("settings-api-key")).toHaveValue("");
+});
+
+test("connection test reports a missing key", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.getByTestId("studio-params")).toBeVisible();
+  await page.getByTestId("nav-settings").click();
+  await expect(page.getByTestId("settings-status")).toBeVisible();
+  const status = await page.getByTestId("settings-status").innerText();
+  test.skip(!status.includes("尚未設定"), "這個環境已經設定 API Key");
+  await page.getByTestId("settings-test").click();
+  await expect(page.getByTestId("settings-status")).toContainText("尚未設定 API Key");
+});
+
+test("settings layout remains usable on a narrow screen", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/");
+  await expect(page.getByTestId("studio-params")).toBeVisible();
+  await page.getByTestId("nav-settings").click();
+  await expect(page.getByTestId("settings-base-url")).toBeVisible();
+  await expect(page.getByTestId("settings-test")).toBeVisible();
+  await expect(page.getByTestId("param-hold-min")).toBeVisible();
+});
