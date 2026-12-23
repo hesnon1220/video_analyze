@@ -1,6 +1,6 @@
 # 本機模型
 
-可選的 YOLO / Demucs 權重放在此目錄。YOLO 預設讀取 `yolov8n.pt`。
+YOLO 權重放在此目錄，預設讀取 `yolov8n.pt`。Demucs 下載的權重寫入 `cache/`，這個目錄會掛進容器。
 
 預設管線不強制依賴這些模型。缺少函式庫或權重時：
 

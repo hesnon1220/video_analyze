@@ -11,11 +11,20 @@ services:
       AUTO_AMV_COOKIE_SECURE: "true"
       AUTO_AMV_ENABLE_DOCS: "false"
       AUTO_AMV_ALLOWED_HOSTS: ${AUTO_AMV_ALLOWED_HOSTS:-127.0.0.1},127.0.0.1,localhost,backend
+      AUTO_AMV_ENABLE_YOLO: "true"
+      AUTO_AMV_ENABLE_DEMUCS: "true"
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      TORCH_HOME: /home/appuser/.cache/torch
+      YOLO_CONFIG_DIR: /home/appuser/.cache/ultralytics
     volumes:
       - ../data:/app/data:ro
       - ../models:/app/models:ro
+      - ../models/cache:/home/appuser/.cache
       - ../output:/app/output
       - ../logs:/app/logs
+    gpus: all
+    shm_size: "1gb"
     expose:
       - "18080"
     read_only: true

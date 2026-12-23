@@ -20,24 +20,34 @@ def isolate_vocals(
         return None
     output_dir = work_dir / "stems"
     output_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        run_command(
-            [
-                sys.executable,
-                "-m",
-                "demucs",
-                "--two-stems",
-                "vocals",
-                "-n",
-                "htdemucs",
-                "-o",
-                str(output_dir),
-                str(audio_path),
-            ],
-            timeout=timeout_sec,
-        )
-    except MediaProbeError as exc:
-        logger.warning("vocal isolation unavailable, fallback to mix: %s", exc)
+    devices = ["cuda", "cpu"] if _cuda_available() else ["cpu"]
+    last_error = ""
+    for device in devices:
+        try:
+            run_command(
+                [
+                    sys.executable,
+                    "-m",
+                    "demucs",
+                    "--two-stems",
+                    "vocals",
+                    "-n",
+                    "htdemucs",
+                    "-d",
+                    device,
+                    "-o",
+                    str(output_dir),
+                    str(audio_path),
+                ],
+                timeout=timeout_sec,
+            )
+            last_error = ""
+            break
+        except MediaProbeError as exc:
+            last_error = str(exc)
+            logger.warning("vocal isolation on %s failed: %s", device, exc)
+    if last_error:
+        logger.warning("vocal isolation unavailable, fallback to mix: %s", last_error)
         return None
 
     matches = sorted(output_dir.rglob("vocals.wav"))
@@ -45,3 +55,12 @@ def isolate_vocals(
         logger.warning("vocal isolation finished without a vocals track, fallback to mix")
         return None
     return matches[0]
+
+
+def _cuda_available() -> bool:
+    try:
+        import torch
+
+        return bool(torch.cuda.is_available())
+    except Exception:
+        return False

@@ -19,4 +19,4 @@ docker compose -f develop/docker-compose.prod.yml up --build -d
 
 正式環境必須設定存取權杖、網域 CORS 與 Allowed Hosts。TLS 由主機反向代理處理，範例見 `host-nginx.example.conf`。
 
-素材、模型、輸出以 volume 掛到主機對應目錄。
+素材、模型、輸出以 volume 掛到主機對應目錄。後端會使用本機 NVIDIA GPU，模型快取寫入 `models/cache/`。

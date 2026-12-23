@@ -114,6 +114,11 @@ def _load_yolo(models_dir: Path) -> Optional[Any]:
         return None
     try:
         _YOLO_MODEL = YOLO(str(weights))
+        device = _infer_device()
+        try:
+            _YOLO_MODEL.to(device)
+        except Exception as exc:
+            logger.warning("YOLO could not move to %s, using CPU: %s", device, exc)
         return _YOLO_MODEL
     except Exception as exc:  # pragma: no cover - model load can fail
         logger.warning("YOLO model failed to load, fallback to center scoring: %s", exc)
@@ -121,9 +126,27 @@ def _load_yolo(models_dir: Path) -> Optional[Any]:
         return None
 
 
+def _infer_device() -> str:
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return "cuda"
+    except Exception:
+        pass
+    return "cpu"
+
+
 def _yolo_person_score(model: Any, frame: np.ndarray) -> Optional[float]:
     try:
-        results = model.predict(frame, verbose=False, classes=[0])
+        device = _infer_device()
+        try:
+            results = model.predict(frame, verbose=False, classes=[0], device=device)
+        except Exception:
+            if device == "cpu":
+                raise
+            logger.warning("YOLO GPU inference failed, retrying on CPU")
+            results = model.predict(frame, verbose=False, classes=[0], device="cpu")
     except Exception as exc:  # pragma: no cover - inference fallback
         logger.warning("YOLO inference failed: %s", exc)
         return None

@@ -20,12 +20,22 @@ services:
       AUTO_AMV_ROOT: /app
       AUTO_AMV_ENV: development
       AUTO_AMV_ALLOWED_HOSTS: 127.0.0.1,localhost,backend,frontend,testserver
+      AUTO_AMV_RATE_LIMIT_PER_MINUTE: "300"
+      AUTO_AMV_ENABLE_YOLO: "true"
+      AUTO_AMV_ENABLE_DEMUCS: "true"
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      TORCH_HOME: /home/appuser/.cache/torch
+      YOLO_CONFIG_DIR: /home/appuser/.cache/ultralytics
     volumes:
       - ../main:/app/main
       - ../data:/app/data:ro
       - ../models:/app/models:ro
+      - ../models/cache:/home/appuser/.cache
       - ../output:/app/output
       - ../logs:/app/logs
+    gpus: all
+    shm_size: "1gb"
     expose:
       - "18080"
     healthcheck:
