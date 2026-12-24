@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import logging
+import os
 import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from auto_amv.core.exports import export_dir, publish_job_export
+from auto_amv.api.review import clear_review_backup, restore_review_backup
+from auto_amv.core.exports import FILM_EXTS, export_dir, film_path, publish_job_export
 from auto_amv.pipeline.render_profile import normalize_render, output_extension
 from auto_amv.core.public_errors import public_job_error
 from auto_amv.core.resources import apply_thread_limits
@@ -104,6 +106,9 @@ class JobWorker:
     def _run(self, job_id: str) -> None:
         directory = self.store.directory(job_id)
         record = self.store.get(job_id)
+        if (record.get("inputs") or {}).get("review_render"):
+            self._run_review_render(job_id, record)
+            return
         videos = [directory / "input" / name for name in record["inputs"]["videos"]]
         audio = directory / "input" / record["inputs"]["audio"]
         lyrics_name = record["inputs"].get("lyrics")
@@ -222,6 +227,153 @@ class JobWorker:
                 status="failed",
                 message="處理失敗",
                 error=public_job_error(exc),
+            )
+            (directory / "error.log").write_text(str(exc), encoding="utf-8")
+
+    def _job_config(self, record: dict) -> tuple[dict, str]:
+        raw_beats = record["inputs"].get("beats_per_cut")
+        beats_per_cut = 0 if raw_beats is None else int(raw_beats)
+        style = record["inputs"].get("style") or "balanced"
+        overlay = load_overlay(self.settings)
+        config = apply_style(apply_pipeline_overlay(self.settings.pipeline_config(), overlay), style, beats_per_cut)
+        config = apply_job_params(config, record["inputs"].get("params") or {})
+        profile = normalize_render(config.get("render") or {})
+        config.setdefault("render", {}).update(profile)
+        llm = effective_llm(self.settings, overlay)
+        resources = effective_resources(self.settings, overlay, sample=True)
+        apply_thread_limits(int(resources["worker_threads"]))
+        use_character = bool(record["inputs"].get("use_character", True))
+        use_vocals = bool(record["inputs"].get("use_vocals", False))
+        features = config.get("features") or {}
+        config["runtime"] = {
+            "models_dir": str(self.settings.models_dir),
+            "enable_yolo": bool(self.settings.enable_yolo and use_character),
+            "enable_demucs": bool(self.settings.enable_demucs or use_vocals),
+            "enable_character": use_character,
+            "enable_transnet": bool(features.get("transnet")),
+            "enable_beat_this": bool(features.get("beat_this")),
+            "enable_songformer": bool(features.get("songformer")),
+            "llm_api_key": llm["api_key"],
+            "llm_base_url": llm["base_url"],
+            "llm_model": llm["model"],
+            "llm_director": llm["director_mode"],
+            "llm_max_tool_steps": llm["max_tool_steps"],
+            "max_videos_per_batch": self.settings.max_videos_per_batch,
+            "max_batch_upload_bytes": self.settings.max_batch_upload_bytes,
+            "max_batch_duration_sec": self.settings.max_batch_duration_sec,
+            "enable_gpu": bool(resources["enable_gpu"]),
+            "cpu_threads": int(resources["cpu_threads"]),
+            "worker_threads": int(resources["worker_threads"]),
+        }
+        if not use_character:
+            config["editing"]["character_weight"] = 0.0
+        return config, style
+
+    def _run_review_render(self, job_id: str, record: dict) -> None:
+        directory = self.store.directory(job_id)
+        audio = directory / "input" / record["inputs"]["audio"]
+        export_directory = export_dir(self.settings.exports_dir, job_id)
+        export_directory.mkdir(parents=True, exist_ok=True)
+        previous_result = dict(record.get("result") or {})
+        previous_film = None
+        try:
+            previous_film = film_path(directory, export_directory)
+            if not previous_film.exists():
+                previous_film = None
+        except Exception:
+            previous_film = None
+        temp_path = None
+
+        def progress(percent: int, message: str) -> None:
+            self.store.update(job_id, status="running", progress=percent, message=message)
+
+        try:
+            self.store.update(job_id, status="running", progress=1, message="開始重渲染", error=None)
+            _ensure_free_disk(self.settings.output_dir, float(self.settings.min_free_gb))
+            config, style = self._job_config(record)
+            film_name = f"film.{output_extension(normalize_render(config.get('render') or {}))}"
+            output_path = export_directory / film_name
+            temp_path = export_directory / f"film.reviewing.{output_extension(normalize_render(config.get('render') or {}))}"
+            if temp_path.exists():
+                temp_path.unlink()
+            runner = PipelineRunner(config)
+            result = runner.render_existing(
+                audio_path=audio,
+                work_dir=directory / "work",
+                output_path=temp_path,
+                allowed_roots=[directory, export_directory],
+                progress=progress,
+            )
+            os.replace(temp_path, output_path)
+            for ext in FILM_EXTS:
+                leftover = export_directory / f"film.{ext}"
+                if leftover.exists() and leftover != output_path:
+                    leftover.unlink()
+            sidecar_temp = temp_path.with_suffix(".ass")
+            sidecar = output_path.with_suffix(".ass")
+            if sidecar_temp.exists():
+                os.replace(sidecar_temp, sidecar)
+            published = publish_job_export(
+                directory,
+                export_directory,
+                {
+                    "bpm": result["rhythm"].get("bpm"),
+                    "style": style,
+                    "clip_count": result["plan"].get("clip_count"),
+                    "duration": result["rhythm"].get("duration"),
+                },
+            )
+            pace = result["rhythm"].get("edit_pace") or {}
+            inputs = dict(record.get("inputs") or {})
+            inputs["review_render"] = False
+            clear_review_backup(directory)
+            self.store.update(
+                job_id,
+                status="succeeded",
+                progress=100,
+                message="重渲染完成",
+                error=None,
+                inputs=inputs,
+                result={
+                    **previous_result,
+                    "output": film_name,
+                    "export_dir": f"exports/{job_id}",
+                    "bpm": result["rhythm"].get("bpm"),
+                    "hold_beats": pace.get("hold_beats") or previous_result.get("hold_beats"),
+                    "insert_beats": pace.get("insert_beats") or previous_result.get("insert_beats"),
+                    "hold_target_sec": pace.get("hold_target_sec") or previous_result.get("hold_target_sec"),
+                    "clip_count": result["plan"].get("clip_count"),
+                    "duration": result["rhythm"].get("duration"),
+                    "lyric_count": len(result.get("lyrics") or []),
+                    "style": style,
+                    "has_export": bool(published.get("film")),
+                    "has_subtitles": bool(result.get("subtitle_path")),
+                    "flash_count": ((result.get("timeline_qa") or {}).get("flash_count")),
+                    "offbeat_planned": ((result.get("timeline_qa") or {}).get("offbeat_planned")),
+                    "missed_cuts": ((result.get("timeline_qa") or {}).get("missed_cuts")),
+                    "missed_onsets": ((result.get("timeline_qa") or {}).get("missed_onsets")),
+                },
+            )
+        except Exception as exc:
+            if _interrupted_by_shutdown(exc):
+                logger.warning("review render %s interrupted by backend shutdown", job_id)
+                self.store.update(job_id, status="running", message="後端重新啟動，等待繼續處理")
+                return
+            logger.exception("review render %s failed", job_id)
+            restore_review_backup(directory)
+            if temp_path is not None and temp_path.exists():
+                temp_path.unlink(missing_ok=True)
+            inputs = dict(record.get("inputs") or {})
+            inputs["review_render"] = False
+            kept = previous_film is not None and previous_film.exists()
+            self.store.update(
+                job_id,
+                status="succeeded" if kept else "failed",
+                progress=100 if kept else record.get("progress") or 0,
+                message="重渲染失敗，已保留上一份成片" if kept else "重渲染失敗",
+                error=public_job_error(exc),
+                inputs=inputs,
+                result=previous_result if kept else None,
             )
             (directory / "error.log").write_text(str(exc), encoding="utf-8")
 

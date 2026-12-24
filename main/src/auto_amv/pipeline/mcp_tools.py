@@ -11,7 +11,14 @@ from auto_amv.pipeline.features import score_scenes
 from auto_amv.pipeline.fit_score import public_fit_score, score_edit
 from auto_amv.pipeline.lyrics import parse_lyrics
 from auto_amv.pipeline.oped import clip_scenes_to_window, detect_content_windows
-from auto_amv.pipeline.refine import adjust_edit, drop_spikes, refine_edit, replace_clip, resize_clip
+from auto_amv.pipeline.refine import (
+    adjust_edit,
+    drop_spikes,
+    locked_from_config,
+    refine_edit,
+    replace_clip,
+    resize_clip,
+)
 from auto_amv.pipeline.rhythm import analyze_rhythm
 from auto_amv.pipeline.scene_detector import detect_scenes
 from auto_amv.pipeline.similarity import assign_scene_groups, drop_interstitial_scenes
@@ -111,6 +118,14 @@ def _validate_edit(payload: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def _assert_unlocked(payload: dict[str, Any], index: int, include_next: bool = False) -> None:
+    locked = locked_from_config(payload.get("config") or {})
+    if index in locked:
+        raise EditSchemaError("clip is locked")
+    if include_next and (index + 1) in locked:
+        raise EditSchemaError("next clip is locked")
+
+
 def _set_transition(payload: dict[str, Any]) -> dict[str, Any]:
     plan = dict(payload.get("plan") or {})
     clips = [dict(item) for item in plan.get("clips") or []]
@@ -120,6 +135,7 @@ def _set_transition(payload: dict[str, Any]) -> dict[str, Any]:
         raise EditSchemaError("unsupported transition")
     if index < 0 or index >= len(clips):
         raise EditSchemaError("clip index out of range")
+    _assert_unlocked(payload, index)
     clips[index]["transition"] = transition
     plan["clips"] = clips
     return validate_edit(plan, payload.get("videos") or [], payload.get("duration"))
@@ -193,6 +209,7 @@ def _refine_edit(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _replace_clip(payload: dict[str, Any]) -> dict[str, Any]:
+    _assert_unlocked(payload, int(payload.get("index")))
     plan = replace_clip(
         payload.get("plan") or {},
         payload.get("videos") or [],
@@ -204,6 +221,7 @@ def _replace_clip(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _resize_clip(payload: dict[str, Any]) -> dict[str, Any]:
+    _assert_unlocked(payload, int(payload.get("index")), include_next=True)
     plan = resize_clip(
         payload.get("plan") or {},
         payload.get("rhythm") or {},

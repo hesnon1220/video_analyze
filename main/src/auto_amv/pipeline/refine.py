@@ -57,6 +57,13 @@ def refine_edit(
     report = public_fit_score(best_score)
     report["rounds"] = len(history) - 1
     report["converged"] = converged
+    locked = locked_from_config(config)
+    if locked:
+        best = restore_locked_clips(best, current, locked)
+        try:
+            best = validate_edit(best, videos, float(rhythm.get("duration") or best.get("audio_duration") or 0.0))
+        except EditSchemaError:
+            best = current
     report["history"] = [
         {
             "round": item["round"],
@@ -88,6 +95,7 @@ def adjust_edit(
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     current_score = score or score_edit(plan, videos, rhythm, audio_path=audio_path, config=config)
     updated = copy.deepcopy(plan)
+    original = copy.deepcopy(plan)
     actions: list[dict[str, Any]] = []
     updated, flash_actions = drop_spikes(updated, videos, current_score, config)
     actions.extend(flash_actions)
@@ -95,8 +103,36 @@ def adjust_edit(
     actions.extend(snap_actions)
     updated, replace_actions = _replace_weak_joins(updated, videos, current_score, config)
     actions.extend(replace_actions)
+    updated = restore_locked_clips(updated, original, locked_from_config(config))
     _reindex(updated)
     return updated, actions
+
+
+def locked_from_config(config: Optional[dict[str, Any]]) -> set[int]:
+    review = (config or {}).get("review") or {}
+    locked = {int(item) for item in review.get("locked") or []}
+    for item in review.get("clips") or []:
+        if isinstance(item, dict) and item.get("locked"):
+            locked.add(int(item.get("index") or 0))
+    return locked
+
+
+def restore_locked_clips(
+    plan: dict[str, Any],
+    original: dict[str, Any],
+    locked: set[int],
+) -> dict[str, Any]:
+    if not locked:
+        return plan
+    clips = [dict(item) for item in plan.get("clips") or []]
+    source = original.get("clips") or []
+    for index in locked:
+        if 0 <= index < len(clips) and index < len(source):
+            clips[index] = dict(source[index])
+            clips[index]["index"] = index
+    updated = dict(plan)
+    updated["clips"] = clips
+    return updated
 
 
 def drop_spikes(
@@ -113,7 +149,7 @@ def drop_spikes(
     actions = []
     for island in islands:
         index = _clip_index_at(clips, float(island.get("start") or 0.0))
-        if index is None:
+        if index is None or index in locked_from_config(config):
             continue
         clip = clips[index]
         scene = catalog.get((str(clip["video_id"]), int(clip["scene_id"])))
@@ -211,7 +247,7 @@ def _replace_weak_joins(
     used = {(str(clip["video_id"]), int(clip["scene_id"])) for clip in clips}
     for issue in weak[:3]:
         index = int(issue.get("index") or 0)
-        if index <= 0 or index >= len(clips):
+        if index <= 0 or index >= len(clips) or index in locked_from_config(config):
             continue
         replacement = _best_replacement(clips, index, videos, config, used=used)
         if replacement is None:
@@ -244,9 +280,12 @@ def _snap_offbeat_cuts(
     if not anchors:
         return plan, []
     tolerance = float(((config or {}).get("timeline_qa") or {}).get("beat_tolerance_sec", 0.08))
+    locked = locked_from_config(config)
     clips = [dict(item) for item in plan.get("clips") or []]
     actions = []
     for index in range(1, len(clips)):
+        if index in locked or (index - 1) in locked:
+            continue
         stamp = float(clips[index]["timeline_start"])
         nearest = _nearest(anchors, stamp)
         if abs(nearest - stamp) <= tolerance:
@@ -423,8 +462,29 @@ def _clip_index_at(clips: list[dict[str, Any]], stamp: float) -> Optional[int]:
     return None
 
 
+def filled_beat_times(rhythm: dict[str, Any], duration: float) -> list[float]:
+    beats = sorted({round(float(item), 3) for item in rhythm.get("beat_times") or [] if 0 <= float(item) <= duration + 0.05})
+    interval = float(rhythm.get("beat_interval") or 0.0)
+    if interval <= 0 and rhythm.get("bpm"):
+        interval = 60.0 / float(rhythm["bpm"])
+    if interval <= 0:
+        return beats
+    points = [0.0, *beats, float(duration or 0.0)]
+    filled = list(beats)
+    for start, end in zip(points, points[1:]):
+        gap = end - start
+        if gap <= interval * 1.6:
+            continue
+        steps = max(1, int(round(gap / interval)))
+        for index in range(1, steps):
+            stamp = start + gap * index / steps
+            if 0 < stamp < duration:
+                filled.append(stamp)
+    return sorted({round(item, 3) for item in filled})
+
+
 def _anchors(rhythm: dict[str, Any], duration: float) -> list[float]:
-    beats = [float(item) for item in rhythm.get("beat_times") or [] if 0 <= float(item) <= duration + 0.05]
+    beats = filled_beat_times(rhythm, duration)
     onsets = [float(item) for item in rhythm.get("onset_times") or [] if 0 <= float(item) <= duration + 0.05]
     return sorted(set(round(item, 3) for item in beats + onsets))
 

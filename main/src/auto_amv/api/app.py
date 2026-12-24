@@ -4,7 +4,7 @@ import json
 import logging
 from typing import Optional
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
@@ -12,6 +12,16 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from auto_amv import __version__
 from auto_amv.api.analysis import load_public_analysis
+from auto_amv.api.review import (
+    ReviewError,
+    commit_review_plan,
+    list_candidates,
+    load_plan,
+    load_public_review,
+    preview_review_plan,
+    public_review_error,
+    save_review_marks,
+)
 from auto_amv.api.security import (
     AccessControlMiddleware,
     RateLimitMiddleware,
@@ -74,6 +84,28 @@ class LlmTestRequest(BaseModel):
     base_url: Optional[str] = Field(default=None, max_length=300)
     model: Optional[str] = Field(default=None, max_length=80)
     api_key: Optional[str] = Field(default=None, max_length=512)
+
+
+class ReviewMarkItem(BaseModel):
+    index: int = Field(ge=0)
+    marks: list[str] = Field(default_factory=list)
+    comment: str = Field(default="", max_length=200)
+    locked: bool = False
+
+
+class ReviewMarksRequest(BaseModel):
+    clips: list[ReviewMarkItem] = Field(default_factory=list)
+
+
+class ReviewEditItem(BaseModel):
+    index: int = Field(ge=0)
+    timeline_end: Optional[float] = None
+    video_id: Optional[str] = Field(default=None, max_length=40)
+    scene_id: Optional[int] = None
+
+
+class ReviewEditRequest(BaseModel):
+    clips: list[ReviewEditItem] = Field(default_factory=list)
 
 
 def _video_meta(path) -> dict[str, object]:
@@ -141,7 +173,7 @@ def create_app() -> FastAPI:
         CORSMiddleware,
         allow_origins=settings.cors_origin_list,
         allow_credentials=True,
-        allow_methods=["GET", "POST"],
+        allow_methods=["GET", "POST", "PUT"],
         allow_headers=["Authorization", "Content-Type", "X-Access-Token"],
     )
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.allowed_host_list)
@@ -535,6 +567,82 @@ def create_app() -> FastAPI:
         result["burn_subtitles"] = payload.burn
         store.update(job_id, result=result)
         return {"ok": True, "size": payload.size, "margin": payload.margin, "burn": payload.burn}
+
+    def _review_record(job_id: str) -> tuple[dict[str, object], object]:
+        try:
+            record = store.get(job_id)
+            directory = store.directory(job_id)
+        except (FileNotFoundError, PathSandboxError) as exc:
+            raise HTTPException(status_code=404, detail="找不到工作") from exc
+        status = record.get("status")
+        if status in {"uploading", "queued", "running"}:
+            raise HTTPException(status_code=409, detail="工作仍在處理中")
+        if status != "succeeded":
+            raise HTTPException(status_code=409, detail="請先完成自動剪輯")
+        try:
+            load_plan(directory)
+        except ReviewError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return record, directory
+
+    def _review_config(record: dict[str, object]) -> dict[str, object]:
+        overlay = load_overlay(settings)
+        config = apply_pipeline_overlay(settings.pipeline_config(), overlay)
+        return apply_job_params(config, (record.get("inputs") or {}).get("params") or {})
+
+    @app.get("/api/jobs/{job_id}/review")
+    def get_review(job_id: str) -> dict[str, object]:
+        _record, directory = _review_record(job_id)
+        try:
+            return load_public_review(directory, job_id)
+        except ReviewError as exc:
+            raise HTTPException(status_code=409, detail=public_review_error(exc)) from exc
+
+    @app.put("/api/jobs/{job_id}/review")
+    def put_review(job_id: str, payload: ReviewMarksRequest) -> dict[str, object]:
+        _record, directory = _review_record(job_id)
+        try:
+            plan = load_plan(directory)
+            save_review_marks(directory, job_id, payload.model_dump(), len(plan.get("clips") or []))
+            return load_public_review(directory, job_id)
+        except ReviewError as exc:
+            raise HTTPException(status_code=400, detail=public_review_error(exc)) from exc
+
+    @app.get("/api/jobs/{job_id}/review/candidates")
+    def review_candidates(job_id: str, index: int = Query(ge=0)) -> dict[str, object]:
+        _record, directory = _review_record(job_id)
+        try:
+            return list_candidates(directory, index)
+        except ReviewError as exc:
+            raise HTTPException(status_code=400, detail=public_review_error(exc)) from exc
+
+    @app.post("/api/jobs/{job_id}/review/preview")
+    def preview_review(job_id: str, payload: ReviewEditRequest) -> dict[str, object]:
+        record, directory = _review_record(job_id)
+        try:
+            return preview_review_plan(directory, payload.model_dump(), config=_review_config(record))
+        except ReviewError as exc:
+            raise HTTPException(status_code=400, detail=public_review_error(exc)) from exc
+
+    @app.post("/api/jobs/{job_id}/review/render")
+    def render_review(job_id: str, payload: ReviewEditRequest) -> dict[str, object]:
+        record, directory = _review_record(job_id)
+        try:
+            commit_review_plan(directory, payload.model_dump(), config=_review_config(record))
+        except ReviewError as exc:
+            raise HTTPException(status_code=400, detail=public_review_error(exc)) from exc
+        inputs = dict(record.get("inputs") or {})
+        inputs["review_render"] = True
+        store.update(
+            job_id,
+            status="queued",
+            progress=0,
+            message="審核重渲染已排隊",
+            error=None,
+            inputs=inputs,
+        )
+        worker.submit(job_id)
+        return store.get(job_id)
 
     return app
 

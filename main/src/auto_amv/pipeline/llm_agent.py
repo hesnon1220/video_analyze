@@ -57,6 +57,7 @@ def run_cut_agent(
                 "You are an AMV editor. Use only the provided tools. "
                 "Start with propose_edit, then score_edit, then adjust or refine until the cut converges. "
                 "You may replace_clip, resize_clip, drop_spikes, or set_transition. "
+                "Do not change clips marked locked. Prefer clips marked replace. "
                 "Never request file paths, ffmpeg filters, or shell commands. "
                 "When the plan is ready, reply with a short confirmation and stop calling tools."
             ),
@@ -199,6 +200,7 @@ class _AgentSession:
                 for item in self.lyrics
             ],
             "scenes": scenes,
+            "review": (self.config.get("review") or {"clips": []}),
             "tools": list(AGENT_TOOLS),
         }
 

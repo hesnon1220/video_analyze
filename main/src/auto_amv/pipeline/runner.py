@@ -13,6 +13,7 @@ from auto_amv.pipeline.captions import describe_scenes
 from auto_amv.pipeline.composer import cleanup_render_intermediates, render_edit
 from auto_amv.pipeline.detection import score_characters
 from auto_amv.pipeline.director import direct_edit
+from auto_amv.pipeline.edit_schema import validate_edit
 from auto_amv.pipeline.features import score_scenes
 from auto_amv.pipeline.refine import refine_edit
 from auto_amv.pipeline.lyrics import parse_lyrics, plain_lyric_alignment_mode
@@ -263,6 +264,7 @@ class PipelineRunner:
         runtime = dict(self.config.get("runtime") or {})
         runtime["audio_path"] = str(audio_path)
         self.config["runtime"] = runtime
+        self._attach_review(work_dir)
         with meter.measure("director"):
             plan = direct_edit(videos, rhythm, self.config, lyrics=lyrics)
         agent_trace = plan.pop("agent_trace", None)
@@ -340,4 +342,96 @@ class PipelineRunner:
             "timeline_qa": public_timeline_qa(timeline_qa) if timeline_qa else None,
             "output_path": str(output_path),
             "subtitle_path": str(sidecar) if sidecar.exists() else "",
+        }
+
+    def render_existing(
+        self,
+        audio_path: Path,
+        work_dir: Path,
+        output_path: Path,
+        allowed_roots: list[Path],
+        progress: Optional[ProgressFn] = None,
+    ) -> dict[str, Any]:
+        def report(percent: int, message: str) -> None:
+            logger.info("%s (%s%%)", message, percent)
+            if progress:
+                progress(percent, message)
+
+        rhythm_path = work_dir / "rhythm.json"
+        scenes_path = work_dir / "scenes.json"
+        plan_path = work_dir / "edit_decision.json"
+        if not rhythm_path.exists() or not scenes_path.exists() or not plan_path.exists():
+            raise RuntimeError("review render is missing analysis cache")
+        rhythm = json.loads(rhythm_path.read_text(encoding="utf-8"))
+        videos = json.loads(scenes_path.read_text(encoding="utf-8"))
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        lyrics_path = work_dir / "lyrics.json"
+        lyrics = json.loads(lyrics_path.read_text(encoding="utf-8")) if lyrics_path.exists() else []
+        plan = validate_edit(plan, videos, float(rhythm.get("duration") or plan.get("audio_duration") or 0.0))
+        report(74, "依審核剪輯表重出成片")
+        render_edit(
+            plan=plan,
+            audio_path=audio_path,
+            work_dir=work_dir / "render",
+            output_path=output_path,
+            config=self.config,
+            allowed_roots=allowed_roots,
+            lyrics=lyrics,
+        )
+        sidecar = output_path.with_suffix(".ass")
+        rendered_ass = work_dir / "render" / "lyrics.ass"
+        if rendered_ass.exists():
+            sidecar.write_text(rendered_ass.read_text(encoding="utf-8"), encoding="utf-8")
+        timeline_qa = None
+        if bool((self.config.get("timeline_qa") or {}).get("enabled", True)):
+            report(90, "檢查色彩曲線與音譜")
+            try:
+                timeline_qa = inspect_timeline(
+                    output_path,
+                    work_dir / "timeline_qa",
+                    audio_path=audio_path,
+                    plan=plan,
+                    rhythm=rhythm,
+                    config=self.config,
+                )
+            except Exception as exc:
+                logger.warning("timeline qa failed: %s", exc)
+        if output_path.exists():
+            removed = cleanup_render_intermediates(work_dir / "render")
+            if removed:
+                logger.info("removed %s render intermediates", removed)
+        report(100, "完成")
+        return {
+            "rhythm": rhythm,
+            "videos": videos,
+            "plan": plan,
+            "lyrics": lyrics,
+            "timeline_qa": public_timeline_qa(timeline_qa) if timeline_qa else None,
+            "output_path": str(output_path),
+            "subtitle_path": str(sidecar) if sidecar.exists() else "",
+        }
+
+    def _attach_review(self, work_dir: Path) -> None:
+        review_path = work_dir / "review.json"
+        if not review_path.exists():
+            self.config["review"] = {"clips": [], "locked": []}
+            return
+        try:
+            payload = json.loads(review_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            self.config["review"] = {"clips": [], "locked": []}
+            return
+        clips = payload.get("clips") if isinstance(payload, dict) else []
+        cleaned = [item for item in clips or [] if isinstance(item, dict)]
+        self.config["review"] = {
+            "clips": [
+                {
+                    "index": item.get("index"),
+                    "marks": item.get("marks") or [],
+                    "comment": item.get("comment") or "",
+                    "locked": bool(item.get("locked")),
+                }
+                for item in cleaned
+            ],
+            "locked": [int(item.get("index") or 0) for item in cleaned if item.get("locked")],
         }
