@@ -7,6 +7,7 @@ from typing import Any, Callable, Optional
 
 from auto_amv.core.batches import BatchLimits, MediaBatchItem, plan_batches
 from auto_amv.core.resources import apply_thread_limits, plan_resources
+from auto_amv.core.stage_meter import StageMeter
 from auto_amv.pipeline.capabilities import cuda_available
 from auto_amv.pipeline.captions import describe_scenes
 from auto_amv.pipeline.composer import render_edit
@@ -78,16 +79,18 @@ class PipelineRunner:
         work_dir.mkdir(parents=True, exist_ok=True)
         runtime = self.config.get("runtime") or {}
         features = self.config.get("features") or {}
+        meter = StageMeter(work_dir / "runtime_profile.json")
 
         vocals_path = None
         if runtime.get("enable_demucs") or features.get("demucs"):
             report(4, "分離人聲")
-            vocals_path = isolate_vocals(
-                audio_path,
-                work_dir,
-                enabled=True,
-                enable_gpu=bool(runtime.get("enable_gpu", True)),
-            )
+            with meter.measure("demucs"):
+                vocals_path = isolate_vocals(
+                    audio_path,
+                    work_dir,
+                    enabled=True,
+                    enable_gpu=bool(runtime.get("enable_gpu", True)),
+                )
 
         rhythm_path = work_dir / "rhythm.json"
         if rhythm_path.exists():
@@ -95,7 +98,8 @@ class PipelineRunner:
             rhythm = json.loads(rhythm_path.read_text(encoding="utf-8"))
         else:
             report(8, "分析音樂節奏")
-            rhythm = analyze_rhythm(audio_path, self.config, analysis_audio=vocals_path)
+            with meter.measure("rhythm"):
+                rhythm = analyze_rhythm(audio_path, self.config, analysis_audio=vocals_path)
         self.config = refine_style_from_song(self.config, rhythm)
         rhythm["edit_pace"] = (self.config.get("rhythm") or {}).get("edit_pace")
         if not rhythm_path.exists():
@@ -114,11 +118,13 @@ class PipelineRunner:
             windows = json.loads(oped_path.read_text(encoding="utf-8"))
         else:
             report(10, "偵測片頭片尾")
-            windows = detect_content_windows(video_paths, self.config)
+            with meter.measure("oped"):
+                windows = detect_content_windows(video_paths, self.config)
             oped_path.write_text(json.dumps(windows, ensure_ascii=False, indent=2), encoding="utf-8")
         if not isinstance(windows, list) or len(windows) != len(video_paths):
             report(10, "偵測片頭片尾")
-            windows = detect_content_windows(video_paths, self.config)
+            with meter.measure("oped"):
+                windows = detect_content_windows(video_paths, self.config)
             oped_path.write_text(json.dumps(windows, ensure_ascii=False, indent=2), encoding="utf-8")
         resumed = _load_completed_videos(work_dir / "scenes.json")
         probed: list[dict[str, Any]] = []
@@ -181,27 +187,31 @@ class PipelineRunner:
                     f"分析影片場景：{video_path.name} · {resources['worker_threads']} 緒",
                 )
                 window = windows[index]
-                scenes = detect_scenes(
-                    video_path,
-                    self.config,
-                    start_time=float(window["start"]),
-                    end_time=float(window["end"]),
-                )
-                scenes = clip_scenes_to_window(scenes, float(window["start"]), float(window["end"]))
+                with meter.measure(f"scenes:{video_path.name}"):
+                    scenes = detect_scenes(
+                        video_path,
+                        self.config,
+                        start_time=float(window["start"]),
+                        end_time=float(window["end"]),
+                    )
+                    scenes = clip_scenes_to_window(scenes, float(window["start"]), float(window["end"]))
                 if not scenes:
                     raise ValueError(f"no story scenes after trimming OP/ED: {video_path.name}")
                 report(20 + int(38 * processed / total), f"評估畫面品質：{video_path.name}")
-                scenes = score_scenes(video_path, scenes, self.config)
+                with meter.measure(f"quality:{video_path.name}"):
+                    scenes = score_scenes(video_path, scenes, self.config)
                 scenes = drop_interstitial_scenes(scenes)
                 if not scenes:
                     raise ValueError(f"no story scenes after trimming OP/ED: {video_path.name}")
                 if features.get("shot_captions", True):
                     report(22 + int(38 * processed / total), f"描述鏡頭內容：{video_path.name}")
-                    scenes = describe_scenes(video_path, scenes, self.config)
+                    with meter.measure(f"captions:{video_path.name}"):
+                        scenes = describe_scenes(video_path, scenes, self.config)
                     scenes = _mark_static_scenes(scenes, self.config)
                 if use_character:
                     report(24 + int(38 * processed / total), f"評估角色畫面：{video_path.name}")
-                    scenes = score_characters(video_path, scenes, self.config)
+                    with meter.measure(f"characters:{video_path.name}"):
+                        scenes = score_characters(video_path, scenes, self.config)
                 scenes = assign_scene_groups(scenes, self.config)
                 scenes = attach_scene_vectors(scenes, index, len(video_paths), window)
                 videos.append(
@@ -246,7 +256,8 @@ class PipelineRunner:
         runtime = dict(self.config.get("runtime") or {})
         runtime["audio_path"] = str(audio_path)
         self.config["runtime"] = runtime
-        plan = direct_edit(videos, rhythm, self.config, lyrics=lyrics)
+        with meter.measure("director"):
+            plan = direct_edit(videos, rhythm, self.config, lyrics=lyrics)
         agent_trace = plan.pop("agent_trace", None)
         if agent_trace:
             (work_dir / "llm_agent.json").write_text(
@@ -259,13 +270,14 @@ class PipelineRunner:
         if bool((self.config.get("refine") or {}).get("enabled", True)):
             report(66, "計算適配分數並調整")
             try:
-                refined = refine_edit(
-                    plan,
-                    videos,
-                    rhythm,
-                    config=self.config,
-                    audio_path=audio_path,
-                )
+                with meter.measure("refine"):
+                    refined = refine_edit(
+                        plan,
+                        videos,
+                        rhythm,
+                        config=self.config,
+                        audio_path=audio_path,
+                    )
                 plan = refined["plan"]
                 refine_report = refined["score"]
                 (work_dir / "fit_score.json").write_text(
@@ -278,15 +290,16 @@ class PipelineRunner:
         )
 
         report(74, "上字幕與片尾並合成成片")
-        render_edit(
-            plan=plan,
-            audio_path=audio_path,
-            work_dir=work_dir / "render",
-            output_path=output_path,
-            config=self.config,
-            allowed_roots=allowed_roots,
-            lyrics=lyrics,
-        )
+        with meter.measure("render"):
+            render_edit(
+                plan=plan,
+                audio_path=audio_path,
+                work_dir=work_dir / "render",
+                output_path=output_path,
+                config=self.config,
+                allowed_roots=allowed_roots,
+                lyrics=lyrics,
+            )
         sidecar = output_path.with_suffix(".ass")
         rendered_ass = work_dir / "render" / "lyrics.ass"
         if rendered_ass.exists():
@@ -295,14 +308,15 @@ class PipelineRunner:
         if bool((self.config.get("timeline_qa") or {}).get("enabled", True)):
             report(90, "檢查色彩曲線與音譜")
             try:
-                timeline_qa = inspect_timeline(
-                    output_path,
-                    work_dir / "timeline_qa",
-                    audio_path=audio_path,
-                    plan=plan,
-                    rhythm=rhythm,
-                    config=self.config,
-                )
+                with meter.measure("timeline_qa"):
+                    timeline_qa = inspect_timeline(
+                        output_path,
+                        work_dir / "timeline_qa",
+                        audio_path=audio_path,
+                        plan=plan,
+                        rhythm=rhythm,
+                        config=self.config,
+                    )
             except Exception as exc:
                 logger.warning("timeline qa failed: %s", exc)
         report(100, "完成")
