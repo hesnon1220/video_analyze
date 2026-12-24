@@ -43,4 +43,19 @@ def test_refine_style_follows_song_pace() -> None:
         balanced,
         {"bpm": 92.29, "duration": 100.0, "sections": [{"start": 0.0, "end": 20.0, "label": "verse"}]},
     )
-    assert slow_song["editing"]["hold_target_sec"] == 4.5
+    assert slow_song["editing"]["hold_beats"] == 7
+    assert slow_song["editing"]["hold_target_sec"] == round(7 * (60.0 / 92.29), 3)
+    lyrical = refine_style_from_song(
+        apply_style({"rhythm": {}, "editing": {}}, "lyrical"),
+        {"bpm": 95.7, "duration": 100.0, "sections": [{"start": 0.0, "end": 40.0, "label": "chorus"}]},
+    )
+    assert lyrical["editing"]["insert_mode"] == "rare"
+    assert lyrical["editing"]["hold_beats"] >= 6
+    assert lyrical["rhythm"]["edit_pace"]["insert_beats"] == 2
+    locked = apply_style({"rhythm": {}, "editing": {}}, "lyrical")
+    locked["editing"]["holds_locked"] = True
+    locked["editing"]["hold_min_sec"] = 3.0
+    locked["editing"]["hold_target_sec"] = 4.0
+    locked["editing"]["hold_max_sec"] = 5.0
+    locked = refine_style_from_song(locked, {"bpm": 95.7, "duration": 80.0, "beat_times": [0.627, 1.254, 1.881]})
+    assert locked["editing"]["hold_target_sec"] == round(locked["editing"]["hold_beats"] * (1.254 - 0.627), 3)

@@ -345,13 +345,40 @@ def test_plan_edit_spreads_later_picks_away_from_used_times() -> None:
 
 
 def test_long_tail_without_beats_does_not_invent_offbeat_cuts() -> None:
-    rhythm = {"duration": 10.0, "beat_times": [1.0, 2.0, 3.0, 4.0], "onset_times": [1.0, 2.0, 3.0, 4.0]}
+    rhythm = {"duration": 10.0, "bpm": 60, "beat_times": [1.0, 2.0, 3.0, 4.0], "onset_times": [1.0, 2.0, 3.0, 4.0]}
     segments = build_beat_segments(rhythm, CONFIG)
     assert segments[-1]["end"] == 10.0
-    anchors = [0.0, 1.0, 2.0, 3.0, 4.0, 10.0]
+    anchors = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]
     for segment in segments:
         assert min(abs(segment["start"] - item) for item in anchors) <= 0.08
         assert min(abs(segment["end"] - item) for item in anchors) <= 0.08
+
+
+def test_late_first_beat_still_cuts_on_bpm_grid() -> None:
+    rhythm = {
+        "duration": 16.0,
+        "bpm": 96.0,
+        "beat_times": [13.073, 13.698, 14.323, 14.948, 15.573],
+        "sections": [{"start": 0.0, "end": 16.0, "label": "intro"}],
+    }
+    config = {
+        "rhythm": {"beats_per_cut": 0},
+        "editing": {
+            "hold_min_sec": 3.0,
+            "hold_target_sec": 4.0,
+            "hold_max_sec": 5.0,
+            "max_clip_length": 8.0,
+            "insert_mode": "rare",
+        },
+    }
+    segments = build_beat_segments(rhythm, config)
+    assert segments[0]["start"] == 0.0
+    assert segments[-1]["end"] == 16.0
+    assert max(item["end"] - item["start"] for item in segments) <= 8.05
+    interval = 60.0 / 96.0
+    for segment in segments[1:-1]:
+        beats = (segment["end"] - segment["start"]) / interval
+        assert abs(beats - round(beats)) <= 0.2
 
 
 def test_dense_style_cuts_more_than_balanced() -> None:

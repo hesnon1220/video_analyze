@@ -33,11 +33,18 @@ def build_beat_segments(rhythm: dict[str, Any], config: dict[str, Any]) -> list[
     mean_energy = _mean_curve(energy_curve)
     sections = rhythm.get("sections") or []
     interval = _beat_interval(rhythm, beat_times)
+    beat_times = _complete_beat_grid(rhythm, beat_times, duration, interval)
 
     if duration + 1e-6 < hold_min:
         return [{"start": 0.0, "end": round(duration, 3)}]
 
-    hold_beats = manual_beats if manual_beats > 0 else _beats_for_span(hold_target, interval, hold_min, min(hold_max, max_clip))
+    configured_holds = int(editing.get("hold_beats") or 0)
+    if manual_beats > 0:
+        hold_beats = manual_beats
+    elif configured_holds > 0:
+        hold_beats = configured_holds
+    else:
+        hold_beats = _beats_for_span(hold_target, interval, hold_min, min(hold_max, max_clip))
     cuts = [0.0]
     if beat_times:
         index = 0
@@ -456,6 +463,46 @@ def _repeats_used_scene(
         ):
             return True
     return False
+
+
+def _complete_beat_grid(
+    rhythm: dict[str, Any],
+    beat_times: list[float],
+    duration: float,
+    interval: float,
+) -> list[float]:
+    if interval <= 0.05 or duration <= 0:
+        return beat_times
+    detected = sorted(item for item in beat_times if 0.0 < item < duration)
+    if not detected:
+        grid: list[float] = []
+        cursor = interval
+        while cursor < duration - 0.05:
+            grid.append(round(cursor, 3))
+            cursor += interval
+        return grid
+
+    grid: list[float] = []
+    cursor = detected[0]
+    while cursor - interval > 0.05:
+        cursor -= interval
+        grid.append(cursor)
+    grid.reverse()
+    grid.append(detected[0])
+    for stamp in detected[1:]:
+        previous = grid[-1]
+        gap = stamp - previous
+        if gap > interval * 1.6:
+            steps = max(1, int(round(gap / interval)))
+            for index in range(1, steps):
+                grid.append(previous + gap * index / steps)
+        if stamp - grid[-1] > 0.04:
+            grid.append(stamp)
+    cursor = grid[-1] + interval
+    while cursor < duration - 0.05:
+        grid.append(cursor)
+        cursor += interval
+    return [round(item, 3) for item in grid]
 
 
 def _beat_interval(rhythm: dict[str, Any], beat_times: list[float]) -> float:
