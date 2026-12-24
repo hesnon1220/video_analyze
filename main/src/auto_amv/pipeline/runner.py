@@ -10,7 +10,7 @@ from auto_amv.core.resources import apply_thread_limits, plan_resources
 from auto_amv.core.stage_meter import StageMeter
 from auto_amv.pipeline.capabilities import cuda_available
 from auto_amv.pipeline.captions import describe_scenes
-from auto_amv.pipeline.composer import render_edit
+from auto_amv.pipeline.composer import cleanup_render_intermediates, render_edit
 from auto_amv.pipeline.detection import score_characters
 from auto_amv.pipeline.director import direct_edit
 from auto_amv.pipeline.features import score_scenes
@@ -197,9 +197,16 @@ class PipelineRunner:
                     scenes = clip_scenes_to_window(scenes, float(window["start"]), float(window["end"]))
                 if not scenes:
                     raise ValueError(f"no story scenes after trimming OP/ED: {video_path.name}")
-                report(20 + int(38 * processed / total), f"評估畫面品質：{video_path.name}")
+                quality_percent = 20 + int(38 * processed / total)
+                report(quality_percent, f"評估畫面品質：{video_path.name}")
+
+                def quality_progress(done: int, scene_total: int, name: str = video_path.name, base: int = quality_percent) -> None:
+                    span = max(1, int(38 / total))
+                    percent = min(base + span - 1, base + int(span * done / max(scene_total, 1)))
+                    report(percent, f"評估畫面品質：{name} · {done}/{scene_total}")
+
                 with meter.measure(f"quality:{video_path.name}"):
-                    scenes = score_scenes(video_path, scenes, self.config)
+                    scenes = score_scenes(video_path, scenes, self.config, progress=quality_progress)
                 scenes = drop_interstitial_scenes(scenes)
                 if not scenes:
                     raise ValueError(f"no story scenes after trimming OP/ED: {video_path.name}")
@@ -319,6 +326,10 @@ class PipelineRunner:
                     )
             except Exception as exc:
                 logger.warning("timeline qa failed: %s", exc)
+        if output_path.exists():
+            removed = cleanup_render_intermediates(work_dir / "render")
+            if removed:
+                logger.info("removed %s render intermediates", removed)
         report(100, "完成")
         return {
             "rhythm": rhythm,

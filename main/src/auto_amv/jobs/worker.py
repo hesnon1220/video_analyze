@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -115,6 +116,7 @@ class JobWorker:
 
         try:
             self.store.update(job_id, status="running", progress=1, message="開始處理", error=None)
+            _ensure_free_disk(self.settings.output_dir, float(self.settings.min_free_gb))
             raw_beats = record["inputs"].get("beats_per_cut")
             beats_per_cut = 0 if raw_beats is None else int(raw_beats)
             style = record["inputs"].get("style") or "balanced"
@@ -217,6 +219,16 @@ class JobWorker:
                 error=public_job_error(exc),
             )
             (directory / "error.log").write_text(str(exc), encoding="utf-8")
+
+
+def _ensure_free_disk(path: Path, min_free_gb: float) -> None:
+    needed = max(0.0, float(min_free_gb or 0.0))
+    if needed <= 0:
+        return
+    path.mkdir(parents=True, exist_ok=True)
+    free_gb = shutil.disk_usage(path).free / (1024 ** 3)
+    if free_gb < needed:
+        raise RuntimeError("not enough disk space")
 
 
 def _interrupted_by_shutdown(exc: BaseException) -> bool:

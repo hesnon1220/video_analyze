@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Optional
 
 import cv2
 import numpy as np
@@ -15,15 +16,23 @@ from auto_amv.pipeline.similarity import (
 )
 from auto_amv.pipeline.textcheck import scene_text_flags
 
+WORK_FRAME_WIDTH = 1280
+ProgressFn = Callable[[int, int], None]
+
 
 def score_scenes(
     video_path: Path,
     scenes: list[dict[str, Any]],
     config: dict[str, Any] | None = None,
+    progress: Optional[ProgressFn] = None,
 ) -> list[dict[str, Any]]:
     threshold = float(((config or {}).get("editing") or {}).get("text_threshold", 0.72))
+    total = len(scenes)
+    done = 0
+    lock = threading.Lock()
 
     def process_chunk(path: Path, chunk: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        nonlocal done
         capture = cv2.VideoCapture(str(path))
         if not capture.isOpened():
             raise ValueError(f"unable to open video: {path.name}")
@@ -45,6 +54,12 @@ def score_scenes(
                 if frame is not None:
                     item["signature"] = signature_from_frame(frame)
                 scored.append(item)
+                if progress and total:
+                    with lock:
+                        done += 1
+                        current = done
+                    if current == total or current % 8 == 0:
+                        progress(current, total)
         finally:
             capture.release()
         return scored
@@ -61,8 +76,16 @@ def _sample_scene_frames(capture: cv2.VideoCapture, scene: dict[str, Any]) -> li
         capture.set(cv2.CAP_PROP_POS_MSEC, max(stamp, 0.0) * 1000)
         ok, frame = capture.read()
         if ok and frame is not None:
-            frames.append(frame)
+            frames.append(_working_frame(frame))
     return frames
+
+
+def _working_frame(frame: np.ndarray) -> np.ndarray:
+    width = int(frame.shape[1])
+    if width <= WORK_FRAME_WIDTH:
+        return frame
+    height = max(1, int(round(frame.shape[0] * WORK_FRAME_WIDTH / width)))
+    return cv2.resize(frame, (WORK_FRAME_WIDTH, height), interpolation=cv2.INTER_AREA)
 
 
 def _frame_features(frame: np.ndarray) -> dict[str, float]:

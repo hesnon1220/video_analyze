@@ -234,7 +234,7 @@ export default function SettingsPage({ onSaved }: Props) {
       <h3>運算資源</h3>
       <p className="placeholder" data-testid="settings-resources">
         偵測到 {resources.logical_cpus} 個邏輯核心，目前負載 {resources.cpu_percent}% ，這次會用{" "}
-        {resources.worker_threads} 條處理緒。
+        {resources.worker_threads} 條處理緒。自動模式最多 4 條，避免畫面品質互相搶讀片。
         {resources.gpu_available
           ? resources.gpu_enabled
             ? " GPU 運算已開啟。"
@@ -243,7 +243,7 @@ export default function SettingsPage({ onSaved }: Props) {
       </p>
       <div className="settings-grid">
         <label className="field">
-          <span>CPU 核心數，0 為自動</span>
+          <span>CPU 核心數，0 為自動，最多 4 條</span>
           <input
             data-testid="settings-cpu-threads"
             type="number"

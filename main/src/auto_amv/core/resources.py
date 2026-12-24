@@ -6,6 +6,9 @@ from pathlib import Path
 from typing import Any
 
 
+SCENE_WORKER_CAP = 4
+
+
 def logical_cpus() -> int:
     return max(1, int(os.cpu_count() or 1))
 
@@ -44,6 +47,8 @@ def plan_resources(
         workers = max(1, min(quota, spare, max(1, quota // 2)))
     else:
         workers = max(1, min(quota, spare if spare < quota else quota))
+    if requested <= 0:
+        workers = min(workers, SCENE_WORKER_CAP, quota)
     gpu_enabled = bool(enable_gpu and gpu_available)
     return {
         "logical_cpus": logical,
@@ -51,6 +56,7 @@ def plan_resources(
         "quota": quota,
         "cpu_percent": load,
         "worker_threads": workers,
+        "worker_cap": SCENE_WORKER_CAP if requested <= 0 else quota,
         "enable_gpu": bool(enable_gpu),
         "gpu_available": bool(gpu_available),
         "gpu_enabled": gpu_enabled,

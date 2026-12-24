@@ -26,6 +26,7 @@ _JOB_RULES: tuple[tuple[str, str], ...] = (
     ("duration is invalid", "素材長度無效，無法排出成片。"),
     ("interpreter shutdown", "後端重新啟動時工作被中斷，恢復後會繼續處理。"),
     ("cannot schedule new futures", "後端重新啟動時工作被中斷，恢復後會繼續處理。"),
+    ("not enough disk space", "輸出磁碟剩餘空間不足 40 GB，請先清掉舊的渲染中間檔。"),
 )
 
 

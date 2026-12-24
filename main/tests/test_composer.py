@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from auto_amv.pipeline.composer import render_edit
+from auto_amv.pipeline.composer import cleanup_render_intermediates, render_edit
 from auto_amv.pipeline.probe import probe_media
 
 
@@ -444,3 +444,20 @@ def test_render_edit_appends_end_card(tmp_path: Path) -> None:
     assert abs(float(info["duration"]) - 7.0) < 0.15
     joined = probe_media(tmp_path / "render" / "video_only.mp4")
     assert abs(float(joined["duration"]) - 7.0) < 0.08
+
+
+def test_cleanup_render_intermediates_keeps_rewrite_files(tmp_path: Path) -> None:
+    render = tmp_path / "render"
+    render.mkdir()
+    (render / "video_only.mp4").write_bytes(b"keep-video")
+    (render / "lyrics.ass").write_text("keep-ass", encoding="utf-8")
+    (render / "clip_0000.mp4").write_bytes(b"clip")
+    (render / "xfade_0001.mp4").write_bytes(b"xfade")
+    (render / "piece_0001.mp4").write_bytes(b"piece")
+    (render / "video_with_card.mp4").write_bytes(b"card")
+    removed = cleanup_render_intermediates(render)
+    assert removed == 4
+    assert (render / "video_only.mp4").read_bytes() == b"keep-video"
+    assert (render / "lyrics.ass").read_text(encoding="utf-8") == "keep-ass"
+    assert not (render / "clip_0000.mp4").exists()
+    assert not (render / "xfade_0001.mp4").exists()

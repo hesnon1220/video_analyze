@@ -4,7 +4,7 @@ import cv2
 import numpy as np
 
 from auto_amv.pipeline.edit_schema import EditSchemaError, validate_edit
-from auto_amv.pipeline.features import score_scenes
+from auto_amv.pipeline.features import _working_frame, score_scenes
 from auto_amv.pipeline.planner import plan_edit
 from auto_amv.pipeline.similarity import (
     drop_interstitial_scenes,
@@ -69,11 +69,22 @@ def test_score_scenes_marks_interstitial_card(tmp_path: Path) -> None:
         {"id": 0, "start_time": 0.0, "end_time": 1.0, "duration": 1.0},
         {"id": 1, "start_time": 1.0, "end_time": 2.0, "duration": 1.0},
     ]
-    scored = score_scenes(video_path, scenes)
+    seen = []
+    scored = score_scenes(video_path, scenes, progress=lambda done, total: seen.append((done, total)))
     assert scored[0]["interstitial"] is False
     assert scored[0]["signature"]["thumb"]
     kept = drop_interstitial_scenes(scored)
     assert [scene["id"] for scene in kept] == [0]
+    assert seen[-1] == (2, 2)
+
+
+def test_working_frame_downscales_wide_source() -> None:
+    frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    resized = _working_frame(frame)
+    assert resized.shape[1] == 1280
+    assert resized.shape[0] == 720
+    small = np.zeros((90, 160, 3), dtype=np.uint8)
+    assert _working_frame(small).shape == small.shape
 
 
 def test_plan_edit_skips_visual_duplicates() -> None:

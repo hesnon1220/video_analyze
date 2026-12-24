@@ -13,6 +13,7 @@ def _reset_settings_cache(monkeypatch):
     from auto_amv.core.settings import get_settings
 
     monkeypatch.setenv("AUTO_AMV_RECOVER_JOBS", "false")
+    monkeypatch.setenv("AUTO_AMV_MIN_FREE_GB", "0")
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()

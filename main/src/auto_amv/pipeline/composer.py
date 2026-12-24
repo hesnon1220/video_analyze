@@ -213,6 +213,35 @@ def render_edit(
     return output_path
 
 
+_RENDER_KEEP = {"video_only.mp4", "video_only.mkv", "lyrics.ass"}
+_RENDER_PREFIXES = ("clip_", "xfade_", "piece_", "held_", "body_")
+_RENDER_NAMES = {
+    "video_with_card.mp4",
+    "video_with_card.mkv",
+    "video_deliver.mp4",
+    "video_deliver.mkv",
+    "video_sub.mp4",
+    "video_sub.mkv",
+    "end_card.mp4",
+    "end_card.mkv",
+    "concat.txt",
+    "audio_padded.wav",
+}
+
+
+def cleanup_render_intermediates(work_dir: Path) -> int:
+    if not work_dir.exists():
+        return 0
+    removed = 0
+    for path in work_dir.iterdir():
+        if not path.is_file() or path.name in _RENDER_KEEP:
+            continue
+        if path.name in _RENDER_NAMES or path.name.startswith(_RENDER_PREFIXES):
+            path.unlink()
+            removed += 1
+    return removed
+
+
 def rewrite_subtitles(
     work_dir: Path,
     output_path: Path,

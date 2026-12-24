@@ -46,6 +46,7 @@ class Settings(BaseSettings):
     enable_demucs: bool = False
     enable_gpu: bool = True
     cpu_threads: int = 0
+    min_free_gb: float = 40
     recover_jobs: bool = True
     llm_api_key: str = ""
     llm_base_url: str = "https://api.openai.com/v1"
