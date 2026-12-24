@@ -15,12 +15,16 @@ def isolate_vocals(
     work_dir: Path,
     enabled: bool,
     timeout_sec: int = 900,
+    enable_gpu: bool = True,
 ) -> Optional[Path]:
     if not enabled:
         return None
     output_dir = work_dir / "stems"
     output_dir.mkdir(parents=True, exist_ok=True)
-    devices = ["cuda", "cpu"] if _cuda_available() else ["cpu"]
+    existing = sorted(output_dir.rglob("vocals.wav"))
+    if existing:
+        return existing[0]
+    devices = ["cuda", "cpu"] if enable_gpu and _cuda_available() else ["cpu"]
     last_error = ""
     for device in devices:
         try:

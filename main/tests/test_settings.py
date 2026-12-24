@@ -51,6 +51,20 @@ def test_llm_connection_requires_key(tmp_path, monkeypatch) -> None:
     assert response.json()["ok"] is False
 
 
+def test_settings_roundtrip_resources(tmp_path, monkeypatch) -> None:
+    client = _client(tmp_path, monkeypatch)
+    response = client.post(
+        "/api/settings",
+        json={"resources": {"cpu_threads": 2, "enable_gpu": False}},
+    )
+    assert response.status_code == 200
+    payload = response.json()["resources"]
+    assert payload["cpu_threads"] == 2
+    assert payload["enable_gpu"] is False
+    assert payload["worker_threads"] >= 1
+    assert payload["gpu_enabled"] is False
+
+
 def test_settings_roundtrip_editing(tmp_path, monkeypatch) -> None:
     client = _client(tmp_path, monkeypatch)
     response = client.post(

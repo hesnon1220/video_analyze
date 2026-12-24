@@ -6,6 +6,8 @@ from typing import Any
 import cv2
 import numpy as np
 
+from auto_amv.core.resources import scene_workers
+from auto_amv.pipeline.scene_pool import map_scene_chunks
 from auto_amv.pipeline.similarity import (
     representative_frame,
     scene_is_interstitial,
@@ -19,31 +21,35 @@ def score_scenes(
     scenes: list[dict[str, Any]],
     config: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    capture = cv2.VideoCapture(str(video_path))
-    if not capture.isOpened():
-        raise ValueError(f"unable to open video: {video_path.name}")
-    scored = []
-    try:
-        for scene in scenes:
-            frames = _sample_scene_frames(capture, scene)
-            frame = representative_frame(frames)
-            features = _frame_features(frame) if frame is not None else _empty_features()
-            threshold = float(((config or {}).get("editing") or {}).get("text_threshold", 0.72))
-            text_flags = scene_text_flags(frames, threshold=threshold)
-            item = {
-                **scene,
-                "features": features,
-                "visual_score": features["visual_score"],
-                "interstitial": scene_is_interstitial(frames),
-                "text_score": text_flags["text_score"],
-                "has_text": text_flags["has_text"],
-            }
-            if frame is not None:
-                item["signature"] = signature_from_frame(frame)
-            scored.append(item)
-    finally:
-        capture.release()
-    return scored
+    threshold = float(((config or {}).get("editing") or {}).get("text_threshold", 0.72))
+
+    def process_chunk(path: Path, chunk: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        capture = cv2.VideoCapture(str(path))
+        if not capture.isOpened():
+            raise ValueError(f"unable to open video: {path.name}")
+        scored = []
+        try:
+            for scene in chunk:
+                frames = _sample_scene_frames(capture, scene)
+                frame = representative_frame(frames)
+                features = _frame_features(frame) if frame is not None else _empty_features()
+                text_flags = scene_text_flags(frames, threshold=threshold)
+                item = {
+                    **scene,
+                    "features": features,
+                    "visual_score": features["visual_score"],
+                    "interstitial": scene_is_interstitial(frames),
+                    "text_score": text_flags["text_score"],
+                    "has_text": text_flags["has_text"],
+                }
+                if frame is not None:
+                    item["signature"] = signature_from_frame(frame)
+                scored.append(item)
+        finally:
+            capture.release()
+        return scored
+
+    return map_scene_chunks(video_path, scenes, process_chunk, scene_workers(config))
 
 
 def _sample_scene_frames(capture: cv2.VideoCapture, scene: dict[str, Any]) -> list[np.ndarray]:

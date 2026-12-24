@@ -24,6 +24,8 @@ _JOB_RULES: tuple[tuple[str, str], ...] = (
     ("ffprobe", "無法讀取素材資訊，請確認檔案完整。"),
     ("no audio", "音樂無法分析，請換一支有聲音的檔案。"),
     ("duration is invalid", "素材長度無效，無法排出成片。"),
+    ("interpreter shutdown", "後端重新啟動時工作被中斷，恢復後會繼續處理。"),
+    ("cannot schedule new futures", "後端重新啟動時工作被中斷，恢復後會繼續處理。"),
 )
 
 

@@ -6,22 +6,32 @@ from typing import Any
 import cv2
 import numpy as np
 
+from auto_amv.core.resources import scene_workers
+from auto_amv.pipeline.scene_pool import map_scene_chunks
 
-def describe_scenes(video_path: Path, scenes: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    capture = cv2.VideoCapture(str(video_path))
-    if not capture.isOpened():
-        raise ValueError(f"unable to open video: {video_path.name}")
-    described = []
-    try:
-        for scene in scenes:
-            start = float(scene["start_time"])
-            end = float(scene["end_time"])
-            frames = _sample_frames(capture, start, end)
-            features = _describe_frames(frames)
-            described.append({**scene, **features})
-    finally:
-        capture.release()
-    return described
+
+def describe_scenes(
+    video_path: Path,
+    scenes: list[dict[str, Any]],
+    config: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    def process_chunk(path: Path, chunk: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        capture = cv2.VideoCapture(str(path))
+        if not capture.isOpened():
+            raise ValueError(f"unable to open video: {path.name}")
+        described = []
+        try:
+            for scene in chunk:
+                start = float(scene["start_time"])
+                end = float(scene["end_time"])
+                frames = _sample_frames(capture, start, end)
+                features = _describe_frames(frames)
+                described.append({**scene, **features})
+        finally:
+            capture.release()
+        return described
+
+    return map_scene_chunks(video_path, scenes, process_chunk, scene_workers(config))
 
 
 def _sample_frames(capture: cv2.VideoCapture, start: float, end: float) -> list[np.ndarray]:

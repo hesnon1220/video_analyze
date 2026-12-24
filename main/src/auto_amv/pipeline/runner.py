@@ -6,6 +6,8 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from auto_amv.core.batches import BatchLimits, MediaBatchItem, plan_batches
+from auto_amv.core.resources import apply_thread_limits, plan_resources
+from auto_amv.pipeline.capabilities import cuda_available
 from auto_amv.pipeline.captions import describe_scenes
 from auto_amv.pipeline.composer import render_edit
 from auto_amv.pipeline.detection import score_characters
@@ -25,6 +27,22 @@ from auto_amv.pipeline.stems import isolate_vocals
 
 logger = logging.getLogger(__name__)
 ProgressFn = Callable[[int, str], None]
+
+
+def _load_completed_videos(path: Path) -> dict[str, dict[str, Any]]:
+    if not path.exists():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(payload, list):
+        return {}
+    completed = {}
+    for item in payload:
+        if isinstance(item, dict) and item.get("id") and item.get("scenes"):
+            completed[str(item["id"])] = item
+    return completed
 
 
 def _mark_static_scenes(scenes: list[dict[str, Any]], config: dict[str, Any]) -> list[dict[str, Any]]:
@@ -64,16 +82,25 @@ class PipelineRunner:
         vocals_path = None
         if runtime.get("enable_demucs") or features.get("demucs"):
             report(4, "分離人聲")
-            vocals_path = isolate_vocals(audio_path, work_dir, enabled=True)
+            vocals_path = isolate_vocals(
+                audio_path,
+                work_dir,
+                enabled=True,
+                enable_gpu=bool(runtime.get("enable_gpu", True)),
+            )
 
-        report(8, "分析音樂節奏")
-        rhythm = analyze_rhythm(audio_path, self.config, analysis_audio=vocals_path)
+        rhythm_path = work_dir / "rhythm.json"
+        if rhythm_path.exists():
+            report(8, "沿用已完成的節奏分析")
+            rhythm = json.loads(rhythm_path.read_text(encoding="utf-8"))
+        else:
+            report(8, "分析音樂節奏")
+            rhythm = analyze_rhythm(audio_path, self.config, analysis_audio=vocals_path)
         self.config = refine_style_from_song(self.config, rhythm)
         rhythm["edit_pace"] = (self.config.get("rhythm") or {}).get("edit_pace")
+        if not rhythm_path.exists():
+            rhythm_path.write_text(json.dumps(rhythm, ensure_ascii=False, indent=2), encoding="utf-8")
         lyric_alignment = "timed"
-        (work_dir / "rhythm.json").write_text(
-            json.dumps(rhythm, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
 
         videos: list[dict[str, Any]] = []
         total = max(len(video_paths), 1)
@@ -82,11 +109,18 @@ class PipelineRunner:
             or runtime.get("enable_yolo")
             or (self.config.get("editing") or {}).get("style") == "character"
         )
-        report(10, "偵測片頭片尾")
-        windows = detect_content_windows(video_paths, self.config)
-        (work_dir / "oped.json").write_text(
-            json.dumps(windows, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        oped_path = work_dir / "oped.json"
+        if oped_path.exists():
+            windows = json.loads(oped_path.read_text(encoding="utf-8"))
+        else:
+            report(10, "偵測片頭片尾")
+            windows = detect_content_windows(video_paths, self.config)
+            oped_path.write_text(json.dumps(windows, ensure_ascii=False, indent=2), encoding="utf-8")
+        if not isinstance(windows, list) or len(windows) != len(video_paths):
+            report(10, "偵測片頭片尾")
+            windows = detect_content_windows(video_paths, self.config)
+            oped_path.write_text(json.dumps(windows, ensure_ascii=False, indent=2), encoding="utf-8")
+        resumed = _load_completed_videos(work_dir / "scenes.json")
         probed: list[dict[str, Any]] = []
         batch_items: list[MediaBatchItem] = []
         for index, video_path in enumerate(video_paths):
@@ -127,7 +161,25 @@ class PipelineRunner:
                 index = int(item.key)
                 video_path = video_paths[index]
                 info = probed[index]
-                report(12 + int(38 * processed / total), f"分析影片場景：{video_path.name}")
+                cached = resumed.get(f"video_{index:02d}")
+                if cached and cached.get("scenes"):
+                    videos.append(cached)
+                    processed += 1
+                    report(12 + int(38 * processed / total), f"沿用已分析素材：{video_path.name}")
+                    continue
+                resources = plan_resources(
+                    cpu_threads=int(runtime.get("cpu_threads") or 0),
+                    enable_gpu=bool(runtime.get("enable_gpu", True)),
+                    gpu_available=cuda_available(),
+                    sample=True,
+                )
+                runtime["worker_threads"] = int(resources["worker_threads"])
+                self.config["runtime"] = runtime
+                apply_thread_limits(int(resources["worker_threads"]))
+                report(
+                    12 + int(38 * processed / total),
+                    f"分析影片場景：{video_path.name} · {resources['worker_threads']} 緒",
+                )
                 window = windows[index]
                 scenes = detect_scenes(
                     video_path,
@@ -145,7 +197,7 @@ class PipelineRunner:
                     raise ValueError(f"no story scenes after trimming OP/ED: {video_path.name}")
                 if features.get("shot_captions", True):
                     report(22 + int(38 * processed / total), f"描述鏡頭內容：{video_path.name}")
-                    scenes = describe_scenes(video_path, scenes)
+                    scenes = describe_scenes(video_path, scenes, self.config)
                     scenes = _mark_static_scenes(scenes, self.config)
                 if use_character:
                     report(24 + int(38 * processed / total), f"評估角色畫面：{video_path.name}")
@@ -162,6 +214,9 @@ class PipelineRunner:
                     }
                 )
                 processed += 1
+                (work_dir / "scenes.json").write_text(
+                    json.dumps(videos, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
             (work_dir / "scenes.json").write_text(
                 json.dumps(videos, ensure_ascii=False, indent=2), encoding="utf-8"
             )

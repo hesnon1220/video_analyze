@@ -23,6 +23,8 @@ def test_health() -> None:
     assert payload["limits"]["max_videos_per_batch"] >= 1
     assert payload["limits"]["max_batch_upload_mb"] >= 1
     assert payload["limits"]["max_batch_duration_sec"] >= 1
+    assert payload["resources"]["logical_cpus"] >= 1
+    assert payload["resources"]["worker_threads"] >= 1
 
 
 def test_styles_and_job_list() -> None:

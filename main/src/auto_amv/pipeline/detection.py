@@ -1,17 +1,22 @@
 from __future__ import annotations
 
 import logging
+import threading
 from pathlib import Path
 from typing import Any, Optional
 
 import cv2
 import numpy as np
 
+from auto_amv.core.resources import scene_workers
 from auto_amv.pipeline.capabilities import yolo_weights_path
+from auto_amv.pipeline.scene_pool import map_scene_chunks
 
 logger = logging.getLogger(__name__)
 _YOLO_MODEL = None
 _YOLO_FAILED = False
+_YOLO_LOCK = threading.Lock()
+_ENABLE_GPU = True
 
 
 def score_characters(
@@ -20,47 +25,51 @@ def score_characters(
     config: dict[str, Any],
 ) -> list[dict[str, Any]]:
     runtime = config.get("runtime") or {}
+    global _ENABLE_GPU
+    _ENABLE_GPU = bool(runtime.get("enable_gpu", True))
     use_yolo = bool(runtime.get("enable_yolo"))
     models_dir = Path(runtime.get("models_dir") or "models")
     detector = _load_yolo(models_dir) if use_yolo else None
 
-    capture = cv2.VideoCapture(str(video_path))
-    if not capture.isOpened():
-        raise ValueError(f"unable to open video: {video_path.name}")
-
-    scored = []
-    try:
-        for scene in scenes:
-            mid = (float(scene["start_time"]) + float(scene["end_time"])) / 2
-            capture.set(cv2.CAP_PROP_POS_MSEC, mid * 1000)
-            ok, frame = capture.read()
-            if not ok or frame is None:
+    def process_chunk(path: Path, chunk: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        capture = cv2.VideoCapture(str(path))
+        if not capture.isOpened():
+            raise ValueError(f"unable to open video: {path.name}")
+        scored = []
+        try:
+            for scene in chunk:
+                mid = (float(scene["start_time"]) + float(scene["end_time"])) / 2
+                capture.set(cv2.CAP_PROP_POS_MSEC, mid * 1000)
+                ok, frame = capture.read()
+                if not ok or frame is None:
+                    scored.append(
+                        {
+                            **scene,
+                            "character_score": 0.2,
+                            "character_method": "none",
+                        }
+                    )
+                    continue
+                center_score = score_character_frame(frame)
+                method = "center"
+                character_score = center_score
+                if detector is not None:
+                    yolo_score = _yolo_person_score(detector, frame)
+                    if yolo_score is not None:
+                        character_score = round(0.35 * center_score + 0.65 * yolo_score, 4)
+                        method = "yolo"
                 scored.append(
                     {
                         **scene,
-                        "character_score": 0.2,
-                        "character_method": "none",
+                        "character_score": character_score,
+                        "character_method": method,
                     }
                 )
-                continue
-            center_score = score_character_frame(frame)
-            method = "center"
-            character_score = center_score
-            if detector is not None:
-                yolo_score = _yolo_person_score(detector, frame)
-                if yolo_score is not None:
-                    character_score = round(0.35 * center_score + 0.65 * yolo_score, 4)
-                    method = "yolo"
-            scored.append(
-                {
-                    **scene,
-                    "character_score": character_score,
-                    "character_method": method,
-                }
-            )
-    finally:
-        capture.release()
-    return scored
+        finally:
+            capture.release()
+        return scored
+
+    return map_scene_chunks(video_path, scenes, process_chunk, scene_workers(config))
 
 
 def score_character_frame(frame: np.ndarray) -> float:
@@ -127,6 +136,8 @@ def _load_yolo(models_dir: Path) -> Optional[Any]:
 
 
 def _infer_device() -> str:
+    if not _ENABLE_GPU:
+        return "cpu"
     try:
         import torch
 
@@ -140,13 +151,14 @@ def _infer_device() -> str:
 def _yolo_person_score(model: Any, frame: np.ndarray) -> Optional[float]:
     try:
         device = _infer_device()
-        try:
-            results = model.predict(frame, verbose=False, classes=[0], device=device)
-        except Exception:
-            if device == "cpu":
-                raise
-            logger.warning("YOLO GPU inference failed, retrying on CPU")
-            results = model.predict(frame, verbose=False, classes=[0], device="cpu")
+        with _YOLO_LOCK:
+            try:
+                results = model.predict(frame, verbose=False, classes=[0], device=device)
+            except Exception:
+                if device == "cpu":
+                    raise
+                logger.warning("YOLO GPU inference failed, retrying on CPU")
+                results = model.predict(frame, verbose=False, classes=[0], device="cpu")
     except Exception as exc:  # pragma: no cover - inference fallback
         logger.warning("YOLO inference failed: %s", exc)
         return None

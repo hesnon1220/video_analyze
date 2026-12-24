@@ -44,6 +44,9 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     enable_yolo: bool = False
     enable_demucs: bool = False
+    enable_gpu: bool = True
+    cpu_threads: int = 0
+    recover_jobs: bool = True
     llm_api_key: str = ""
     llm_base_url: str = "https://api.openai.com/v1"
     llm_model: str = "gpt-4o-mini"
@@ -112,6 +115,14 @@ class Settings(BaseSettings):
     @property
     def jobs_dir(self) -> Path:
         return self.output_dir / "jobs"
+
+    @property
+    def exports_dir(self) -> Path:
+        return self.output_dir / "exports"
+
+    @property
+    def archive_dir(self) -> Path:
+        return self.output_dir / "archive"
 
     @property
     def logs_dir(self) -> Path:

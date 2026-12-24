@@ -9,9 +9,10 @@ if str(ROOT) not in sys.path:
 
 
 @pytest.fixture(autouse=True)
-def _reset_settings_cache():
+def _reset_settings_cache(monkeypatch):
     from auto_amv.core.settings import get_settings
 
+    monkeypatch.setenv("AUTO_AMV_RECOVER_JOBS", "false")
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()

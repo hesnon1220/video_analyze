@@ -8,7 +8,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from auto_amv.core.resources import plan_resources
 from auto_amv.core.settings import Settings
+from auto_amv.pipeline.capabilities import cuda_available
 
 DIRECTOR_MODES = {"rules", "llm_mcp"}
 INSERT_MODES = {"chorus", "energy", "rare"}
@@ -64,10 +66,32 @@ def effective_llm(settings: Settings, overlay: dict[str, Any] | None = None) -> 
     }
 
 
+def effective_resources(
+    settings: Settings,
+    overlay: dict[str, Any] | None = None,
+    sample: bool = False,
+) -> dict[str, Any]:
+    stored = overlay if overlay is not None else load_overlay(settings)
+    resources = stored.get("resources") if isinstance(stored.get("resources"), dict) else {}
+    cpu_threads = resources.get("cpu_threads", settings.cpu_threads)
+    enable_gpu = resources.get("enable_gpu", settings.enable_gpu)
+    try:
+        cpu_threads = int(cpu_threads)
+    except (TypeError, ValueError):
+        cpu_threads = 0
+    return plan_resources(
+        cpu_threads=cpu_threads,
+        enable_gpu=bool(enable_gpu),
+        gpu_available=cuda_available(),
+        sample=sample,
+    )
+
+
 def public_settings(settings: Settings) -> dict[str, Any]:
     overlay = load_overlay(settings)
     config = apply_pipeline_overlay(settings.pipeline_config(), overlay)
     llm = effective_llm(settings, overlay)
+    resources = effective_resources(settings, overlay, sample=True)
     editing = config.get("editing") or {}
     render = config.get("render") or {}
     refine = config.get("refine") or {}
@@ -123,13 +147,26 @@ def public_settings(settings: Settings) -> dict[str, Any]:
             "flash_max_frames": int(timeline.get("flash_max_frames") or 4),
             "beat_tolerance_sec": float(timeline.get("beat_tolerance_sec") or 0.08),
         },
+        "resources": {
+            "cpu_threads": int(resources["cpu_threads"]),
+            "enable_gpu": bool(resources["enable_gpu"]),
+            "logical_cpus": int(resources["logical_cpus"]),
+            "quota": int(resources["quota"]),
+            "cpu_percent": float(resources["cpu_percent"]),
+            "worker_threads": int(resources["worker_threads"]),
+            "gpu_available": bool(resources["gpu_available"]),
+            "gpu_enabled": bool(resources["gpu_enabled"]),
+        },
     }
 
 
 def apply_settings_update(settings: Settings, payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise SettingsError("設定內容必須是物件")
-    _reject_unknown(payload, {"llm", "rhythm", "editing", "oped", "render", "refine", "timeline_qa", "clear_api_key"})
+    _reject_unknown(
+        payload,
+        {"llm", "rhythm", "editing", "oped", "render", "refine", "timeline_qa", "resources", "clear_api_key"},
+    )
     overlay = load_overlay(settings)
     if payload.get("clear_api_key"):
         llm = dict(overlay.get("llm") or {})
@@ -144,6 +181,8 @@ def apply_settings_update(settings: Settings, payload: dict[str, Any]) -> dict[s
         editing = dict(overlay.get("editing") or {})
         editing["holds_locked"] = True
         overlay["editing"] = editing
+    if "resources" in payload:
+        overlay["resources"] = _merge_resources(overlay.get("resources") or {}, payload.get("resources") or {})
     save_overlay(settings, overlay)
     return public_settings(settings)
 
@@ -187,7 +226,17 @@ def validate_job_params(params: dict[str, Any]) -> dict[str, Any]:
         if section in params:
             cleaned[section] = _merge_section(section, {}, params.get(section) or {})
     if "editing" in cleaned:
-        cleaned["editing"]["holds_locked"] = True
+        hold_keys = {
+            "hold_min_sec",
+            "hold_target_sec",
+            "hold_max_sec",
+            "insert_beats",
+            "insert_group",
+            "insert_mode",
+            "max_clip_length",
+        }
+        if hold_keys.intersection(cleaned["editing"]):
+            cleaned["editing"]["holds_locked"] = True
     return cleaned
 
 
@@ -217,6 +266,18 @@ def validate_base_url(url: str, development: bool) -> str:
         if private and not (development and host == "127.0.0.1"):
             raise SettingsError("LLM 位址不能指向內部位址")
     return text
+
+
+def _merge_resources(current: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(incoming, dict):
+        raise SettingsError("運算資源設定必須是物件")
+    _reject_unknown(incoming, {"cpu_threads", "enable_gpu"})
+    merged = dict(current)
+    if "cpu_threads" in incoming:
+        merged["cpu_threads"] = _require_int(incoming.get("cpu_threads"), 0, 64, "CPU 核心數")
+    if "enable_gpu" in incoming:
+        merged["enable_gpu"] = bool(incoming.get("enable_gpu"))
+    return merged
 
 
 def _merge_llm(settings: Settings, current: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
