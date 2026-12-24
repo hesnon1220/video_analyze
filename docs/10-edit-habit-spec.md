@@ -7,7 +7,7 @@
 
 - 先前九項剪輯提案
 - `data/sample` 原有十一支成片，以及後來補上的五支
-- 目前柯南成片 `output/conan_hanzawa/result.mp4`
+- 目前柯南成片 `output/archive/conan_hanzawa/result.mp4`
 - 2026-12-23 的審核回覆
 
 ## 1. 已確認的剪法
@@ -185,7 +185,7 @@
 - 歌曲結束後接 5 秒「自動剪歌姬」簽名
 - 字幕維持獨立檔
 
-柯南成片已依這套規則重剪，結果在 `output/conan_hanzawa/result.mp4`。
+柯南成片已依這套規則重剪，結果在 `output/archive/conan_hanzawa/result.mp4`。
 
 ## 8. 這次不做的事
 

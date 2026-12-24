@@ -29,6 +29,7 @@
 - 存取權杖與 LLM Key 只放環境變數、本機 `.env`，或後端可寫入的 `output/settings/runtime.json`
 - `.env` 與執行期設定不進 Git
 - 前端不得取得後端密鑰；設定頁只顯示 Key 是否已設定，登入後只保存 HttpOnly Cookie
+- CPU 核心數與 GPU 開關只存在後端設定，前端輪詢中斷後會重連；後端重啟會接回未完成工作
 - 範例設定放 `.env.example`
 - LLM 位址只接受 HTTPS；開發環境可連本機位址，正式環境拒絕內網與本機位址
 

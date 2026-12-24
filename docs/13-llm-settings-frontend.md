@@ -8,8 +8,9 @@
 - `POST /api/settings` 保存 LLM 位址、模型、導演模式與剪輯參數
 - `POST /api/settings/llm/test` 由後端測試連線
 - `POST /api/settings/reset` 恢復 `default.yaml` 與環境變數預設
+- 設定頁可指定 CPU 核心數，`0` 為自動；也可開關 GPU 運算。畫面會顯示偵測到的核心數、目前負載與這次會使用的處理緒
 
-保存後的值寫入 `output/settings/runtime.json`。這個檔案不進 Git。
+保存後的值寫入 `output/settings/runtime.json`。這個檔案不進 Git。工作台送出時以所選風格為準，分析到 BPM 後再把停留秒數收成整拍。
 
 設定頁提供常用模型模板。選 Grok 會帶入 `https://api.x.ai/v1` 與對應模型名稱，API Key 仍由使用者自行貼上。
 
