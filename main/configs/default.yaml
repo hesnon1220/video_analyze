@@ -76,6 +76,7 @@ render:
   fps: source
   video_codec: libx264
   audio_codec: aac
+  container: mp4
   crf: 18
   preset: medium
   intermediate_crf: 12

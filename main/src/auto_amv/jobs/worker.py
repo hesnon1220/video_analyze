@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from auto_amv.core.exports import export_dir, publish_job_export
+from auto_amv.pipeline.render_profile import normalize_render, output_extension
 from auto_amv.core.public_errors import public_job_error
 from auto_amv.core.resources import apply_thread_limits
 from auto_amv.core.runtime_config import (
@@ -123,6 +124,10 @@ class JobWorker:
             overlay = load_overlay(self.settings)
             config = apply_style(apply_pipeline_overlay(self.settings.pipeline_config(), overlay), style, beats_per_cut)
             config = apply_job_params(config, record["inputs"].get("params") or {})
+            profile = normalize_render(config.get("render") or {})
+            config.setdefault("render", {}).update(profile)
+            film_name = f"film.{output_extension(profile)}"
+            output_path = export_directory / film_name
             llm = effective_llm(self.settings, overlay)
             resources = effective_resources(self.settings, overlay, sample=True)
             apply_thread_limits(int(resources["worker_threads"]))
@@ -178,7 +183,7 @@ class JobWorker:
                 progress=100,
                 message="完成",
                 result={
-                    "output": "film.mp4",
+                    "output": film_name,
                     "export_dir": f"exports/{job_id}",
                     "bpm": result["rhythm"].get("bpm"),
                     "hold_beats": pace.get("hold_beats"),

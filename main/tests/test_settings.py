@@ -65,6 +65,34 @@ def test_settings_roundtrip_resources(tmp_path, monkeypatch) -> None:
     assert payload["gpu_enabled"] is False
 
 
+def test_settings_roundtrip_output(tmp_path, monkeypatch) -> None:
+    client = _client(tmp_path, monkeypatch)
+    payload = client.get("/api/settings").json()["render"]
+    assert payload["width"] == 1280
+    assert payload["height"] == 720
+    assert payload["fps"] == "source"
+    assert payload["video_codec"] == "libx264"
+    assert payload["audio_codec"] == "aac"
+    assert payload["container"] == "mp4"
+    assert payload["crf"] == 18
+    assert payload["preset"] == "medium"
+    response = client.post(
+        "/api/settings",
+        json={"render": {"width": 1920, "height": 1080, "fps": "30", "crf": 20, "preset": "fast"}},
+    )
+    assert response.status_code == 200
+    saved = response.json()["render"]
+    assert saved["width"] == 1920
+    assert saved["height"] == 1080
+    assert saved["fps"] == "30"
+    assert saved["crf"] == 20
+    rejected = client.post(
+        "/api/settings",
+        json={"render": {"container": "webm", "video_codec": "libx264", "audio_codec": "aac"}},
+    )
+    assert rejected.status_code == 400
+
+
 def test_settings_roundtrip_editing(tmp_path, monkeypatch) -> None:
     client = _client(tmp_path, monkeypatch)
     response = client.post(

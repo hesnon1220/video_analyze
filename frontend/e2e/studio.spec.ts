@@ -31,6 +31,25 @@ test("studio splits a large selection into batches", async ({ page }) => {
   expect(blobFailures).toEqual([]);
 });
 
+test("settings page shows output defaults and saves them", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.getByTestId("studio-params")).toBeVisible();
+  await expect(page.getByTestId("studio-output")).toContainText("1280×720");
+  await page.getByTestId("nav-settings").click();
+  await expect(page.getByTestId("param-resolution")).toHaveValue("1280x720");
+  await expect(page.getByTestId("param-fps")).toHaveValue("source");
+  await expect(page.getByTestId("param-container")).toHaveValue("mp4");
+  await expect(page.getByTestId("param-video-codec")).toHaveValue("libx264");
+  await expect(page.getByTestId("param-crf")).toHaveValue("18");
+  await page.getByTestId("param-resolution").selectOption("1920x1080");
+  await page.getByTestId("settings-save").click();
+  await expect(page.getByTestId("settings-status")).toContainText("設定已儲存");
+  await page.getByTestId("output-defaults").click();
+  await expect(page.getByTestId("param-resolution")).toHaveValue("1280x720");
+  await page.getByTestId("settings-save").click();
+  await expect(page.getByTestId("settings-status")).toContainText("設定已儲存");
+});
+
 test("settings page saves editing parameters without exposing a key", async ({ page }) => {
   await page.goto("/");
   await expect(page.getByTestId("studio-params")).toBeVisible();

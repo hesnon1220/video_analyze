@@ -10,6 +10,7 @@ import shutil
 from auto_amv.core.paths import ensure_within
 from auto_amv.pipeline.lyrics import detect_subtitle_font, write_ass
 from auto_amv.pipeline.probe import MediaProbeError, run_command
+from auto_amv.pipeline.render_profile import audio_encode_args, normalize_render, video_encode_args
 
 logger = logging.getLogger(__name__)
 
@@ -28,17 +29,17 @@ def render_edit(
     allowed_roots: list[Path],
     lyrics: Optional[list[dict[str, Any]]] = None,
 ) -> Path:
-    render = config.get("render", {})
-    width = int(render.get("width", 1280))
-    height = int(render.get("height", 720))
+    render = {**(config.get("render") or {}), **normalize_render(config.get("render") or {})}
+    width = int(render["width"])
+    height = int(render["height"])
     fps = _resolve_fps(plan, render)
-    crf = int(render.get("crf", 18))
-    preset = str(render.get("preset", "medium"))
+    crf = int(render["crf"])
+    preset = str(render["preset"])
     intermediate_crf = int(render.get("intermediate_crf", crf if preset == "ultrafast" else 12))
     intermediate_preset = str(render.get("intermediate_preset", preset if preset == "ultrafast" else "veryfast"))
     timeout = int(render.get("timeout_sec", 1800))
-    video_codec = str(render.get("video_codec", "libx264"))
-    audio_codec = str(render.get("audio_codec", "aac"))
+    video_codec = str(render["video_codec"])
+    audio_codec = str(render["audio_codec"])
     handle_limit = float(render.get("crossfade_handle_sec", 3.0))
     dissolve_sec = float(render.get("crossfade_sec", 0.5))
     end_card_sec = float(render.get("end_card_sec", 0.0))
@@ -159,16 +160,7 @@ def render_edit(
                     "video_only.mp4",
                     "-vf",
                     f"ass=lyrics.ass,fps={_fps_text(fps)},setpts=N/{_fps_pts(fps)}/TB",
-                    "-c:v",
-                    video_codec,
-                    "-preset",
-                    preset,
-                    "-crf",
-                    str(crf),
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-bf",
-                    "0",
+                    *_encode_flags(video_codec, preset, crf),
                     "-r",
                     _fps_text(fps),
                     "-frames:v",
@@ -196,16 +188,14 @@ def render_edit(
             str(mux_audio),
             "-c:v",
             "copy",
-            "-c:a",
-            audio_codec,
+            *audio_encode_args(audio_codec),
             "-map",
             "0:v:0",
             "-map",
             "1:a:0",
             "-t",
             f"{output_duration:.3f}",
-            "-movflags",
-            "+faststart",
+            *(["-movflags", "+faststart"] if output_path.suffix.lower() == ".mp4" else []),
             str(output_path),
         ],
         timeout=timeout,
@@ -252,10 +242,14 @@ def rewrite_subtitles(
     margin: int,
     burn: bool,
 ) -> Path:
-    render = config.get("render", {})
-    width = int(render.get("width", 1280))
-    height = int(render.get("height", 720))
+    render = {**(config.get("render") or {}), **normalize_render(config.get("render") or {})}
+    width = int(render["width"])
+    height = int(render["height"])
     timeout = int(render.get("timeout_sec", 1800))
+    video_codec = str(render["video_codec"])
+    audio_codec = str(render["audio_codec"])
+    preset = str(render["preset"])
+    crf = int(render["crf"])
     silent_video = work_dir / "video_only.mp4"
     if not silent_video.exists():
         raise FileNotFoundError("找不到可重出字幕的畫面")
@@ -286,14 +280,7 @@ def rewrite_subtitles(
             "video_only.mp4",
             "-vf",
             f"ass=lyrics.ass,fps={_fps_text(fps)},setpts=N/{_fps_pts(fps)}/TB",
-            "-c:v",
-            str(render.get("video_codec", "libx264")),
-            "-preset",
-            str(render.get("preset", "medium")),
-            "-crf",
-            str(render.get("crf", 18)),
-            "-pix_fmt",
-            "yuv420p",
+            *_encode_flags(video_codec, preset, crf),
             "-frames:v",
             str(total_frames),
             "-an",
@@ -314,14 +301,14 @@ def rewrite_subtitles(
             str(mux_audio),
             "-c:v",
             "copy",
-            "-c:a",
-            str(render.get("audio_codec", "aac")),
+            *audio_encode_args(audio_codec),
             "-map",
             "0:v:0",
             "-map",
             "1:a:0",
             "-t",
             f"{output_duration:.3f}",
+            *(["-movflags", "+faststart"] if output_path.suffix.lower() == ".mp4" else []),
             str(output_path),
         ],
         timeout=timeout,
@@ -366,17 +353,7 @@ def _render_clip(
             "-dn",
             "-vf",
             clip_vf,
-            "-c:v",
-            video_codec,
-            "-preset",
-            preset,
-            "-crf",
-            str(crf),
-            "-pix_fmt",
-            "yuv420p",
-            "-bf",
-            "0",
-            *_intra_args(crf),
+            *_encode_flags(video_codec, preset, crf, intra=True),
             "-frames:v",
             str(frame_count),
             "-avoid_negative_ts",
@@ -535,17 +512,7 @@ def _concat_clips(
             f"setpts=N/{_fps_pts(fps)}/TB,fps={_fps_text(fps)}",
             "-an",
             "-dn",
-            "-c:v",
-            video_codec,
-            "-preset",
-            preset,
-            "-crf",
-            str(crf),
-            "-pix_fmt",
-            "yuv420p",
-            "-bf",
-            "0",
-            *_intra_args(crf),
+            *_encode_flags(video_codec, preset, crf, intra=True),
             "-r",
             _fps_text(fps),
             "-frames:v",
@@ -594,15 +561,7 @@ def _trim_frames(
             "-vf",
             f"trim=start_frame={start_frame}:end_frame={start_frame + frame_count},setpts=N/{_fps_pts(fps)}/TB,fps={_fps_text(fps)}",
             "-an",
-            "-c:v",
-            video_codec,
-            "-preset",
-            preset,
-            "-crf",
-            str(crf),
-            "-pix_fmt",
-            "yuv420p",
-            *_intra_args(crf),
+            *_encode_flags(video_codec, preset, crf, intra=True),
             "-frames:v",
             str(frame_count),
             str(dest),
@@ -639,15 +598,7 @@ def _xfade_pair(
             "-map",
             "[v]",
             "-an",
-            "-c:v",
-            video_codec,
-            "-preset",
-            preset,
-            "-crf",
-            str(crf),
-            "-pix_fmt",
-            "yuv420p",
-            *_intra_args(crf),
+            *_encode_flags(video_codec, preset, crf, intra=True),
             "-r",
             _fps_text(fps),
             "-frames:v",
@@ -767,6 +718,13 @@ def _clip_filter(base_vf: str, clip: dict[str, Any], duration: float) -> str:
     return base_vf
 
 
+def _encode_flags(video_codec: str, preset: str, crf: int, intra: bool = False) -> list[str]:
+    args = video_encode_args(video_codec, preset, crf)
+    if intra and video_codec in {"libx264", "libx265"}:
+        args.extend(_intra_args(crf))
+    return args
+
+
 def _intra_args(crf: int) -> list[str]:
     if crf <= 14:
         return ["-g", "1"]
@@ -833,16 +791,7 @@ def _deliver_video(
             "-vf",
             f"fps={_fps_text(fps)},setpts=N/{_fps_pts(fps)}/TB",
             "-an",
-            "-c:v",
-            video_codec,
-            "-preset",
-            preset,
-            "-crf",
-            str(crf),
-            "-pix_fmt",
-            "yuv420p",
-            "-bf",
-            "0",
+            *_encode_flags(video_codec, preset, crf),
             "-r",
             _fps_text(fps),
             "-frames:v",
@@ -937,15 +886,7 @@ def _append_end_card(
             vf,
             "-frames:v",
             str(frames),
-            "-c:v",
-            video_codec,
-            "-preset",
-            preset,
-            "-crf",
-            str(crf),
-            "-pix_fmt",
-            "yuv420p",
-            *_intra_args(crf),
+            *_encode_flags(video_codec, preset, crf, intra=True),
             "-an",
             str(card),
         ],

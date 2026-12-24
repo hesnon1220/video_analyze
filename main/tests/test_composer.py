@@ -84,6 +84,8 @@ def test_render_edit_keeps_planned_duration(tmp_path: Path) -> None:
         allowed_roots=[tmp_path],
     )
     info = probe_media(output)
+    assert info.get("width") == 320
+    assert info.get("height") == 180
     assert abs(float(info["duration"]) - 2.0) < 0.12
     joined = probe_media(tmp_path / "render" / "video_only.mp4")
     assert abs(float(joined["duration"]) - 2.0) < 0.05

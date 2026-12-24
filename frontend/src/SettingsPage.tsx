@@ -16,6 +16,39 @@ function numberValue(value: string, fallback: number): number {
   return Number.isFinite(parsed) ? parsed : fallback;
 }
 
+const DEFAULT_OUTPUT = {
+  width: 1280,
+  height: 720,
+  fps: "source",
+  video_codec: "libx264",
+  audio_codec: "aac",
+  container: "mp4",
+  crf: 18,
+  preset: "medium",
+};
+
+const CONTAINER_CODECS: Record<string, string[]> = {
+  mp4: ["libx264", "libx265"],
+  mkv: ["libx264", "libx265", "libvpx-vp9"],
+  webm: ["libvpx-vp9"],
+};
+
+const CONTAINER_AUDIO: Record<string, string[]> = {
+  mp4: ["aac"],
+  mkv: ["aac", "libopus"],
+  webm: ["libopus"],
+};
+
+function applyContainer(container: string, current: { video_codec: string; audio_codec: string }) {
+  const codecs = CONTAINER_CODECS[container] || CONTAINER_CODECS.mp4;
+  const audios = CONTAINER_AUDIO[container] || CONTAINER_AUDIO.mp4;
+  return {
+    container,
+    video_codec: codecs.includes(current.video_codec) ? current.video_codec : codecs[0],
+    audio_codec: audios.includes(current.audio_codec) ? current.audio_codec : audios[0],
+  };
+}
+
 const LLM_TEMPLATES = [
   { id: "grok-4.7", label: "Grok 4.7", base_url: "https://api.x.ai/v1", model: "grok-4.7" },
   { id: "grok-4.6", label: "Grok 4.6", base_url: "https://api.x.ai/v1", model: "grok-4.6" },
@@ -34,7 +67,10 @@ export default function SettingsPage({ onSaved }: Props) {
   useEffect(() => {
     fetchSettings()
       .then((payload) => {
-        setSettings(payload);
+        setSettings({
+          ...payload,
+          render: { ...DEFAULT_OUTPUT, ...payload.render },
+        });
         setStatus(payload.llm.api_key_set ? "API Key 已設定" : "尚未設定 API Key");
       })
       .catch((err) => setError(err instanceof Error ? err.message : "讀取設定失敗"));
@@ -107,7 +143,10 @@ export default function SettingsPage({ onSaved }: Props) {
     setError("");
     try {
       const restored = await resetSettings();
-      setSettings(restored);
+      setSettings({
+        ...restored,
+        render: { ...DEFAULT_OUTPUT, ...restored.render },
+      });
       setApiKey("");
       setStatus("已恢復預設設定");
       onSaved?.(restored);
@@ -269,6 +308,116 @@ export default function SettingsPage({ onSaved }: Props) {
           <span>啟用 GPU 運算</span>
         </label>
       </div>
+
+      <h3>影片輸出</h3>
+      <p className="meta" data-testid="output-default-note">
+        預設是 1280×720、跟隨來源幀率、H.264、AAC、MP4、壓縮率 18。
+      </p>
+      <div className="settings-grid">
+        <label className="field">
+          <span>解析度</span>
+          <select
+            data-testid="param-resolution"
+            value={`${settings.render.width}x${settings.render.height}`}
+            onChange={(event) => {
+              const [width, height] = event.target.value.split("x").map(Number);
+              update("render", { width, height });
+            }}
+          >
+            <option value="854x480">854×480</option>
+            <option value="1280x720">1280×720</option>
+            <option value="1920x1080">1920×1080</option>
+          </select>
+        </label>
+        <label className="field">
+          <span>幀率</span>
+          <select
+            data-testid="param-fps"
+            value={settings.render.fps}
+            onChange={(event) => update("render", { fps: event.target.value })}
+          >
+            <option value="source">跟隨來源</option>
+            <option value="23.976">23.976</option>
+            <option value="24">24</option>
+            <option value="25">25</option>
+            <option value="30">30</option>
+            <option value="60">60</option>
+          </select>
+        </label>
+        <label className="field">
+          <span>檔案格式</span>
+          <select
+            data-testid="param-container"
+            value={settings.render.container}
+            onChange={(event) => update("render", applyContainer(event.target.value, settings.render))}
+          >
+            <option value="mp4">MP4</option>
+            <option value="mkv">MKV</option>
+            <option value="webm">WebM</option>
+          </select>
+        </label>
+        <label className="field">
+          <span>影像編碼</span>
+          <select
+            data-testid="param-video-codec"
+            value={settings.render.video_codec}
+            onChange={(event) => update("render", { video_codec: event.target.value })}
+          >
+            {(CONTAINER_CODECS[settings.render.container] || CONTAINER_CODECS.mp4).map((codec) => (
+              <option key={codec} value={codec}>
+                {codec === "libx264" ? "H.264" : codec === "libx265" ? "H.265" : "VP9"}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="field">
+          <span>音訊編碼</span>
+          <select
+            data-testid="param-audio-codec"
+            value={settings.render.audio_codec}
+            onChange={(event) => update("render", { audio_codec: event.target.value })}
+          >
+            {(CONTAINER_AUDIO[settings.render.container] || CONTAINER_AUDIO.mp4).map((codec) => (
+              <option key={codec} value={codec}>
+                {codec === "aac" ? "AAC" : "Opus"}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="field">
+          <span>壓縮率 {settings.render.crf}</span>
+          <input
+            data-testid="param-crf"
+            type="range"
+            min={0}
+            max={settings.render.video_codec === "libvpx-vp9" ? 63 : 51}
+            value={settings.render.crf}
+            onChange={(event) => update("render", { crf: Number(event.target.value) })}
+          />
+        </label>
+        <label className="field">
+          <span>編碼速度</span>
+          <select
+            data-testid="param-preset"
+            value={settings.render.preset}
+            onChange={(event) => update("render", { preset: event.target.value })}
+          >
+            <option value="ultrafast">最快</option>
+            <option value="veryfast">很快</option>
+            <option value="fast">快</option>
+            <option value="medium">標準</option>
+            <option value="slow">慢</option>
+          </select>
+        </label>
+      </div>
+      <button
+        type="button"
+        className="secondary"
+        data-testid="output-defaults"
+        onClick={() => update("render", DEFAULT_OUTPUT)}
+      >
+        套用輸出預設
+      </button>
 
       <h3>剪輯參數</h3>
       <p className="meta">工作台會先套用所選風格。秒數只是範圍，實際切點會依該首歌的 BPM 取最接近的整拍。</p>

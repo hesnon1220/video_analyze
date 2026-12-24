@@ -11,6 +11,17 @@ from urllib.parse import urlparse
 from auto_amv.core.resources import plan_resources
 from auto_amv.core.settings import Settings
 from auto_amv.pipeline.capabilities import cuda_available
+from auto_amv.pipeline.render_profile import (
+    AUDIO_CODECS,
+    CONTAINER_AUDIO,
+    CONTAINER_CODECS,
+    CONTAINERS,
+    FPS_CHOICES,
+    PRESETS,
+    RESOLUTIONS,
+    VIDEO_CODECS,
+    normalize_render,
+)
 
 DIRECTOR_MODES = {"rules", "llm_mcp"}
 INSERT_MODES = {"chorus", "energy", "rare"}
@@ -123,6 +134,7 @@ def public_settings(settings: Settings) -> dict[str, Any]:
         },
         "oped": {"enabled": bool(oped.get("enabled", True))},
         "render": {
+            **normalize_render(render),
             "crossfade_sec": float(render.get("crossfade_sec") or 0.5),
             "crossfade_handle_sec": float(render.get("crossfade_handle_sec") or 3.0),
             "end_card_sec": float(render.get("end_card_sec") or 0.0),
@@ -378,6 +390,14 @@ def _merge_section(section: str, current: dict[str, Any], incoming: dict[str, An
                 "burn_subtitles",
                 "subtitle_size",
                 "subtitle_margin",
+                "width",
+                "height",
+                "fps",
+                "video_codec",
+                "audio_codec",
+                "container",
+                "crf",
+                "preset",
             },
         )
         if "crossfade_sec" in incoming:
@@ -397,6 +417,59 @@ def _merge_section(section: str, current: dict[str, Any], incoming: dict[str, An
             merged["subtitle_size"] = _require_int(incoming.get("subtitle_size"), 18, 96, "字幕大小")
         if "subtitle_margin" in incoming:
             merged["subtitle_margin"] = _require_int(incoming.get("subtitle_margin"), 12, 160, "字幕邊距")
+        if "width" in incoming:
+            merged["width"] = _require_int(incoming.get("width"), 640, 3840, "寬度")
+        if "height" in incoming:
+            merged["height"] = _require_int(incoming.get("height"), 360, 2160, "高度")
+        if "width" in incoming or "height" in incoming:
+            resolution = f"{int(merged.get('width') or 1280)}x{int(merged.get('height') or 720)}"
+            if resolution not in RESOLUTIONS and not (
+                640 <= int(merged.get("width") or 0) <= 3840 and 360 <= int(merged.get("height") or 0) <= 2160
+            ):
+                raise SettingsError("不支援的解析度")
+        if "fps" in incoming:
+            fps = str(incoming.get("fps") or "source").strip().lower()
+            if fps not in FPS_CHOICES:
+                raise SettingsError("不支援的幀率")
+            merged["fps"] = fps
+        if "container" in incoming:
+            container = str(incoming.get("container") or "").strip().lower()
+            if container not in CONTAINERS:
+                raise SettingsError("不支援的檔案格式")
+            merged["container"] = container
+        if "video_codec" in incoming:
+            codec = str(incoming.get("video_codec") or "").strip()
+            if codec not in VIDEO_CODECS:
+                raise SettingsError("不支援的影像編碼")
+            merged["video_codec"] = codec
+        if "audio_codec" in incoming:
+            codec = str(incoming.get("audio_codec") or "").strip()
+            if codec not in AUDIO_CODECS:
+                raise SettingsError("不支援的音訊編碼")
+            merged["audio_codec"] = codec
+        if "crf" in incoming:
+            high = 63 if str(merged.get("video_codec") or "") == "libvpx-vp9" else 51
+            merged["crf"] = _require_int(incoming.get("crf"), 0, high, "壓縮率")
+        if "preset" in incoming:
+            preset = str(incoming.get("preset") or "").strip().lower()
+            if preset not in PRESETS:
+                raise SettingsError("不支援的編碼速度")
+            merged["preset"] = preset
+        output_keys = ("width", "height", "fps", "video_codec", "audio_codec", "container", "crf", "preset")
+        if any(key in incoming for key in output_keys):
+            normalized = normalize_render(merged)
+            container = str(normalized["container"])
+            if "video_codec" in incoming and incoming.get("video_codec") not in CONTAINER_CODECS[container]:
+                raise SettingsError("這個檔案格式不支援目前的影像編碼")
+            if "audio_codec" in incoming and incoming.get("audio_codec") not in CONTAINER_AUDIO[container]:
+                raise SettingsError("這個檔案格式不支援目前的音訊編碼")
+            if "container" in incoming:
+                if normalized["video_codec"] not in CONTAINER_CODECS[container]:
+                    raise SettingsError("這個檔案格式不支援目前的影像編碼")
+                if normalized["audio_codec"] not in CONTAINER_AUDIO[container]:
+                    raise SettingsError("這個檔案格式不支援目前的音訊編碼")
+            for key in output_keys:
+                merged[key] = normalized[key]
     elif section == "refine":
         _reject_unknown(incoming, {"enabled", "max_rounds", "min_delta", "weights"})
         if "enabled" in incoming:

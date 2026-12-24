@@ -25,13 +25,24 @@ from auto_amv.api.uploads import save_upload
 from auto_amv.core.public_errors import public_upload_error
 from auto_amv.core.logging import setup_logging
 from auto_amv.core.media_types import AUDIO_EXTENSIONS, LYRICS_EXTENSIONS, VIDEO_EXTENSIONS
-from auto_amv.core.exports import chart_path, export_dir, film_path, organize_output, publish_job_export, subtitle_path
+from auto_amv.core.exports import (
+    chart_path,
+    export_dir,
+    film_mime,
+    film_path,
+    organize_output,
+    publish_job_export,
+    subtitle_path,
+)
 from auto_amv.core.paths import PathSandboxError
 from auto_amv.core.runtime_config import (
     SettingsError,
+    apply_job_params,
+    apply_pipeline_overlay,
     apply_settings_update,
     effective_llm,
     effective_resources,
+    load_overlay,
     public_settings,
     reset_settings,
     validate_job_params,
@@ -456,7 +467,11 @@ def create_app() -> FastAPI:
         result = film_path(directory, export_directory)
         if not result.exists():
             raise HTTPException(status_code=404, detail="找不到成片")
-        return FileResponse(result, media_type="video/mp4", filename=f"auto-amv-{job_id[:8]}.mp4")
+        return FileResponse(
+            result,
+            media_type=film_mime(result),
+            filename=f"auto-amv-{job_id[:8]}{result.suffix.lower() or '.mp4'}",
+        )
 
     @app.get("/api/jobs/{job_id}/subtitles")
     def download_subtitles(job_id: str) -> FileResponse:
@@ -503,7 +518,10 @@ def create_app() -> FastAPI:
                 output_path=output_path,
                 audio_path=directory / "input" / audio_name,
                 lyrics=lyrics,
-                config=settings.pipeline_config(),
+                config=apply_job_params(
+                    apply_pipeline_overlay(settings.pipeline_config(), load_overlay(settings)),
+                    record.get("inputs", {}).get("params") or {},
+                ),
                 font_size=payload.size,
                 margin=payload.margin,
                 burn=payload.burn,

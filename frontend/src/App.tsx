@@ -339,6 +339,14 @@ export default function App() {
             },
             oped: platform.oped,
             render: {
+              width: platform.render.width,
+              height: platform.render.height,
+              fps: platform.render.fps,
+              video_codec: platform.render.video_codec,
+              audio_codec: platform.render.audio_codec,
+              container: platform.render.container,
+              crf: platform.render.crf,
+              preset: platform.render.preset,
               crossfade_sec: platform.render.crossfade_sec,
               end_card_sec: platform.render.end_card_sec,
               end_card_text: platform.render.end_card_text,
@@ -566,6 +574,10 @@ export default function App() {
             <div className="param-summary" data-testid="studio-params">
               <span>停留會依這首歌的 BPM 對齊整拍</span>
               <span>疊化 {platform.render.crossfade_sec.toFixed(1)} 秒</span>
+              <span data-testid="studio-output">
+                {platform.render.width}×{platform.render.height} · {platform.render.fps === "source" ? "來源幀率" : `${platform.render.fps} fps`} ·{" "}
+                {platform.render.container.toUpperCase()} · CRF {platform.render.crf}
+              </span>
               <span>{platform.llm.director_mode === "llm_mcp" ? "LLM MCP 導演" : "規則導演"}</span>
               <span>{platform.llm.api_key_set ? "LLM 已設定" : "LLM 未設定，使用規則"}</span>
             </div>
@@ -735,7 +747,7 @@ export default function App() {
                   </a>
                   {job.status === "succeeded" ? (
                     <p className="meta" data-testid="export-path">
-                      成片位置 output/exports/{job.id}/film.mp4
+                      成片位置 output/exports/{job.id}/{job.result?.output || "film.mp4"}
                     </p>
                   ) : null}
                   {job.result?.lyric_count ? (

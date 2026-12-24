@@ -20,6 +20,12 @@ TIMELINE_CHARTS = (
     "spectrogram.png",
     "color_spectrum_compare.png",
 )
+FILM_EXTS = ("mp4", "mkv", "webm")
+FILM_MIME = {
+    ".mp4": "video/mp4",
+    ".mkv": "video/x-matroska",
+    ".webm": "video/webm",
+}
 
 
 def export_dir(exports_root: Path, job_id: str) -> Path:
@@ -28,11 +34,24 @@ def export_dir(exports_root: Path, job_id: str) -> Path:
     return ensure_within(exports_root / job_id, exports_root)
 
 
+def film_candidates(job_directory: Path, export_directory: Path) -> list[Path]:
+    found: list[Path] = []
+    for folder, stem in ((export_directory, "film"), (job_directory, "result")):
+        matches = [folder / f"{stem}.{ext}" for ext in FILM_EXTS if (folder / f"{stem}.{ext}").exists()]
+        matches.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+        found.extend(matches)
+    return found
+
+
 def film_path(job_directory: Path, export_directory: Path) -> Path:
-    exported = export_directory / "film.mp4"
-    if exported.exists():
-        return exported
-    return job_directory / "result.mp4"
+    candidates = film_candidates(job_directory, export_directory)
+    if candidates:
+        return candidates[0]
+    return export_directory / "film.mp4"
+
+
+def film_mime(path: Path) -> str:
+    return FILM_MIME.get(path.suffix.lower(), "video/mp4")
 
 
 def subtitle_path(job_directory: Path, export_directory: Path) -> Path:
@@ -49,6 +68,13 @@ def chart_path(job_directory: Path, export_directory: Path, chart_name: str) -> 
     return job_directory / "work" / "timeline_qa" / chart_name
 
 
+def _exported_film_name(export_directory: Path, source: Path) -> str:
+    suffix = source.suffix.lower().lstrip(".") or "mp4"
+    if suffix not in FILM_EXTS:
+        suffix = "mp4"
+    return f"film.{suffix}"
+
+
 def publish_job_export(
     job_directory: Path,
     export_directory: Path,
@@ -58,11 +84,15 @@ def publish_job_export(
     film = film_path(job_directory, export_directory)
     if not film.exists():
         raise FileNotFoundError("找不到成片")
-    target_film = export_directory / "film.mp4"
+    target_name = _exported_film_name(export_directory, film)
+    target_film = export_directory / target_name
     if film.resolve() != target_film.resolve():
         shutil.copy2(film, target_film)
-        if film.parent == job_directory and film.name == "result.mp4":
+        if film.parent == job_directory and film.name.startswith("result."):
             film.unlink()
+    for leftover in export_directory.glob("film.*"):
+        if leftover.name != target_name and leftover.suffix.lower().lstrip(".") in FILM_EXTS:
+            leftover.unlink()
     sidecar = None
     for candidate in (
         export_directory / "film.ass",
@@ -91,7 +121,7 @@ def publish_job_export(
                 shutil.copy2(source, timeline_dst / name)
     payload = {
         "job_id": job_directory.name,
-        "film": "film.mp4",
+        "film": target_name,
         "lyrics": "lyrics.ass" if (export_directory / "lyrics.ass").exists() else None,
         "timeline": "timeline" if (export_directory / "timeline").exists() else None,
         "bpm": (result or {}).get("bpm"),
@@ -139,8 +169,8 @@ def organize_output(output_dir: Path, jobs_root: Path, exports_root: Path) -> No
         if record.get("status") != "succeeded":
             continue
         export_directory = export_dir(exports_root, directory.name)
-        if (export_directory / "film.mp4").exists():
+        if any((export_directory / f"film.{ext}").exists() for ext in FILM_EXTS):
             continue
-        if not (directory / "result.mp4").exists():
+        if not any((directory / f"result.{ext}").exists() for ext in FILM_EXTS):
             continue
         publish_job_export(directory, export_directory, record.get("result") or {})

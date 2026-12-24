@@ -64,6 +64,14 @@ export type PlatformSettings = {
   };
   oped: { enabled: boolean };
   render: {
+    width: number;
+    height: number;
+    fps: string;
+    video_codec: string;
+    audio_codec: string;
+    container: string;
+    crf: number;
+    preset: string;
     crossfade_sec: number;
     crossfade_handle_sec: number;
     end_card_sec: number;

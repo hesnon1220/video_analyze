@@ -42,4 +42,4 @@ LLM 導演讀設定頁保存的 Key，或 `AUTO_AMV_LLM_API_KEY`、`OPENAI_API_K
 
 把測試影片放到 `data/video/`，音樂放到 `data/audio/`。這些目錄不進 Git。
 
-成片在 `output/exports/<job_id>/film.mp4`，字幕在同資料夾的 `lyrics.ass`。分析 JSON 與階段量測留在 `output/jobs/<job_id>/work/`。成片完成後會刪除渲染過程的 clip 與疊化中間檔。
+成片在 `output/exports/<job_id>/film.mp4`（若輸出格式改成 MKV 或 WebM，副檔名會跟著變），字幕在同資料夾的 `lyrics.ass`。分析 JSON 與階段量測留在 `output/jobs/<job_id>/work/`。成片完成後會刪除渲染過程的 clip 與疊化中間檔。設定頁的影片輸出預設是 1280×720、來源幀率、H.264、AAC、MP4。
