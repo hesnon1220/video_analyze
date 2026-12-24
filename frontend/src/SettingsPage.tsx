@@ -67,6 +67,10 @@ export default function SettingsPage({ onSaved }: Props) {
         render: settings.render,
         refine: settings.refine,
         timeline_qa: settings.timeline_qa,
+        resources: {
+          cpu_threads: resources.cpu_threads,
+          enable_gpu: resources.enable_gpu,
+        },
       });
       setSettings(saved);
       setApiKey("");
@@ -122,6 +126,17 @@ export default function SettingsPage({ onSaved }: Props) {
       </section>
     );
   }
+
+  const resources = settings.resources || {
+    cpu_threads: 0,
+    enable_gpu: true,
+    logical_cpus: 1,
+    quota: 1,
+    cpu_percent: 0,
+    worker_threads: 1,
+    gpu_available: false,
+    gpu_enabled: false,
+  };
 
   return (
     <form className="panel settings-panel" onSubmit={onSave} data-testid="settings-page">
@@ -216,7 +231,47 @@ export default function SettingsPage({ onSaved }: Props) {
         {status}
       </p>
 
+      <h3>運算資源</h3>
+      <p className="placeholder" data-testid="settings-resources">
+        偵測到 {resources.logical_cpus} 個邏輯核心，目前負載 {resources.cpu_percent}% ，這次會用{" "}
+        {resources.worker_threads} 條處理緒。
+        {resources.gpu_available
+          ? resources.gpu_enabled
+            ? " GPU 運算已開啟。"
+            : " GPU 可用，但目前改用 CPU。"
+          : " 目前沒有可用的 GPU。"}
+      </p>
+      <div className="settings-grid">
+        <label className="field">
+          <span>CPU 核心數，0 為自動</span>
+          <input
+            data-testid="settings-cpu-threads"
+            type="number"
+            min={0}
+            max={64}
+            value={resources.cpu_threads}
+            onChange={(event) =>
+              update("resources", {
+                cpu_threads: numberValue(event.target.value, resources.cpu_threads),
+              })
+            }
+          />
+        </label>
+      </div>
+      <div className="toggle-block">
+        <label className="toggle">
+          <input
+            data-testid="settings-enable-gpu"
+            type="checkbox"
+            checked={resources.enable_gpu}
+            onChange={(event) => update("resources", { enable_gpu: event.target.checked })}
+          />
+          <span>啟用 GPU 運算</span>
+        </label>
+      </div>
+
       <h3>剪輯參數</h3>
+      <p className="meta">工作台會先套用所選風格。秒數只是範圍，實際切點會依該首歌的 BPM 取最接近的整拍。</p>
       <div className="settings-grid">
         <label className="field">
           <span>最短停留（秒）</span>

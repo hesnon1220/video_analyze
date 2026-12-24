@@ -13,7 +13,11 @@ export type JobRecord = {
   };
   result: null | {
     output: string;
+    export_dir?: string;
     bpm?: number;
+    hold_beats?: number;
+    insert_beats?: number;
+    hold_target_sec?: number;
     clip_count?: number;
     duration?: number;
     lyric_count?: number;
@@ -80,6 +84,16 @@ export type PlatformSettings = {
     beat_tolerance_sec: number;
   };
   tools?: string[];
+  resources: {
+    cpu_threads: number;
+    enable_gpu: boolean;
+    logical_cpus: number;
+    quota: number;
+    cpu_percent: number;
+    worker_threads: number;
+    gpu_available: boolean;
+    gpu_enabled: boolean;
+  };
 };
 
 export type LlmTestResult = {
@@ -113,6 +127,15 @@ export type HealthPayload = {
     max_batch_upload_mb?: number;
     max_batch_duration_sec?: number;
     max_job_upload_mb?: number;
+  };
+  resources?: {
+    logical_cpus?: number;
+    quota?: number;
+    worker_threads?: number;
+    cpu_percent?: number;
+    enable_gpu?: boolean;
+    gpu_available?: boolean;
+    gpu_enabled?: boolean;
   };
 };
 
@@ -342,11 +365,19 @@ export async function startJob(jobId: string): Promise<JobRecord> {
 }
 
 export async function fetchJob(jobId: string): Promise<JobRecord> {
-  const response = await apiFetch(`/api/jobs/${jobId}`);
-  if (!response.ok) {
-    throw new Error("讀取工作狀態失敗");
+  let lastError: Error | null = null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const response = await apiFetch(`/api/jobs/${jobId}`);
+    if (response.ok) {
+      return response.json();
+    }
+    lastError = new Error(await readError(response, "讀取工作狀態失敗"));
+    if (response.status !== 500 && response.status !== 503) {
+      throw lastError;
+    }
+    await new Promise((resolve) => window.setTimeout(resolve, 120 * (attempt + 1)));
   }
-  return response.json();
+  throw lastError ?? new Error("讀取工作狀態失敗");
 }
 
 export async function fetchAnalysis(jobId: string): Promise<AnalysisPayload> {

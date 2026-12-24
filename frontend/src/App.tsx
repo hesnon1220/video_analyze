@@ -163,14 +163,21 @@ export default function App() {
         const caps = payload.capabilities || {};
         const yolo = caps.yolo ? "YOLO 可用" : "YOLO 未安裝，改用畫面中心特徵";
         const demucs = caps.demucs ? "Demucs 可用" : "Demucs 未安裝，改用語音頻帶";
-        const device = caps.cuda ? "GPU 可用" : "目前使用 CPU";
+        const device = payload.resources?.gpu_enabled
+          ? "GPU 運算開啟"
+          : caps.cuda
+            ? "GPU 可用，目前用 CPU"
+            : "目前使用 CPU";
+        const workers = payload.resources?.worker_threads
+          ? `${payload.resources.worker_threads} 緒`
+          : "處理緒自動";
         if (caps.demucs) setUseVocals(true);
         const shots = caps.transnet ? "TransNetV2 可用" : "鏡頭切割改用直方圖加幀差";
         const beats = caps.beat_this ? "Beat This! 可用" : "拍點改用 librosa";
         const structure = caps.songformer ? "SongFormer 可用" : "段落改用能量與人聲曲線";
-        setCapabilityNote(`${yolo} · ${demucs} · ${device} · ${shots} · ${beats} · ${structure}`);
+        setCapabilityNote(`${yolo} · ${demucs} · ${device} · ${workers} · ${shots} · ${beats} · ${structure}`);
       })
-      .catch(() => setHealth("後端未連線"));
+      .catch(() => setHealth("後端重新連線中"));
     fetchSession()
       .then((payload) => {
         setAuthRequired(payload.auth_required);
@@ -192,11 +199,23 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    const timer = window.setInterval(() => {
+      fetchHealth()
+        .then((payload) => {
+          setHealth(payload.ffmpeg ? "後端與 FFmpeg 已就緒" : "後端已啟動，但找不到 FFmpeg");
+        })
+        .catch(() => setHealth("後端重新連線中"));
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
     if (!job || job.status === "succeeded" || job.status === "failed") return;
     const timer = window.setInterval(async () => {
       try {
         const next = await fetchJob(job.id);
         setJob(next);
+        setError((current) => (current.includes("重新連線") ? "" : current));
         if (next.status === "succeeded" || next.status === "failed") {
           setBusy(false);
           refreshHistory();
@@ -204,9 +223,9 @@ export default function App() {
             loadAnalysis(next.id);
           }
         }
-      } catch (err) {
-        setError(explainError(err instanceof Error ? err.message : "輪詢失敗"));
-        setBusy(false);
+      } catch {
+        setHealth("後端重新連線中");
+        setError("後端暫時中斷，正在重新連線。恢復後會繼續這次工作。");
       }
     }, 1200);
     return () => window.clearInterval(timer);
@@ -316,13 +335,6 @@ export default function App() {
           JSON.stringify({
             rhythm: { beats_per_cut: beatsPerCut },
             editing: {
-              hold_min_sec: platform.editing.hold_min_sec,
-              hold_target_sec: platform.editing.hold_target_sec,
-              hold_max_sec: platform.editing.hold_max_sec,
-              max_clip_length: platform.editing.max_clip_length,
-              insert_beats: platform.editing.insert_beats,
-              insert_group: platform.editing.insert_group,
-              insert_mode: platform.editing.insert_mode,
               allow_reuse: platform.editing.allow_reuse,
             },
             oped: platform.oped,
@@ -552,7 +564,7 @@ export default function App() {
 
           {platform ? (
             <div className="param-summary" data-testid="studio-params">
-              <span>本次停留 {platform.editing.hold_min_sec.toFixed(1)}–{platform.editing.hold_max_sec.toFixed(1)} 秒</span>
+              <span>停留會依這首歌的 BPM 對齊整拍</span>
               <span>疊化 {platform.render.crossfade_sec.toFixed(1)} 秒</span>
               <span>{platform.llm.director_mode === "llm_mcp" ? "LLM MCP 導演" : "規則導演"}</span>
               <span>{platform.llm.api_key_set ? "LLM 已設定" : "LLM 未設定，使用規則"}</span>
@@ -628,7 +640,10 @@ export default function App() {
               </ol>
               {job.result ? (
                 <p className="meta">
-                  BPM {job.result.bpm ?? "-"} · {job.result.clip_count ?? 0} 個片段
+                  BPM {job.result.bpm ?? "-"}
+                  {job.result.hold_beats ? ` · 停留 ${job.result.hold_beats} 拍` : ""}
+                  {job.result.insert_beats ? ` · 穿插 ${job.result.insert_beats} 拍` : ""}
+                  {` · ${job.result.clip_count ?? 0} 個片段`}
                   {job.result.lyric_count ? ` · ${job.result.lyric_count} 句歌詞` : ""}
                   {job.result.analysis_source === "vocals" ? " · 人聲節奏" : ""}
                   {job.result.lyric_alignment === "vocal" ? " · 歌詞已依人聲對齊" : ""}
@@ -718,6 +733,11 @@ export default function App() {
                   <a className="download" href={previewUrl}>
                     下載成片
                   </a>
+                  {job.status === "succeeded" ? (
+                    <p className="meta" data-testid="export-path">
+                      成片位置 output/exports/{job.id}/film.mp4
+                    </p>
+                  ) : null}
                   {job.result?.lyric_count ? (
                     <div className="subtitle-block">
                       <a className="download secondary-link" href={subtitleUrl(job.id)}>
