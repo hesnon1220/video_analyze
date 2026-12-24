@@ -5,7 +5,8 @@ import json
 from pathlib import Path
 
 from auto_amv.core.logging import setup_logging
-from auto_amv.core.runtime_config import apply_pipeline_overlay, effective_llm, load_overlay
+from auto_amv.core.resources import apply_thread_limits
+from auto_amv.core.runtime_config import apply_pipeline_overlay, effective_llm, effective_resources, load_overlay
 from auto_amv.core.settings import get_settings
 from auto_amv.pipeline.runner import PipelineRunner
 from auto_amv.pipeline.styles import apply_style, normalize_style
@@ -34,7 +35,11 @@ def main() -> None:
     audio_path = Path(args.audio).resolve()
     output_path = Path(args.output).resolve()
     lyrics_path = Path(args.lyrics).resolve() if args.lyrics else None
-    work_dir = Path(args.work_dir).resolve() if args.work_dir else output_path.parent / "cli_work"
+    work_dir = (
+        Path(args.work_dir).resolve()
+        if args.work_dir
+        else (settings.output_dir / "cli" / output_path.stem / "work")
+    )
     for path in [*video_paths, audio_path]:
         if not path.exists():
             raise SystemExit(f"找不到檔案: {path}")
@@ -49,6 +54,8 @@ def main() -> None:
     beats = args.beats_per_cut if args.beats_per_cut > 0 else None
     overlay = load_overlay(settings)
     llm = effective_llm(settings, overlay)
+    resources = effective_resources(settings, overlay, sample=True)
+    apply_thread_limits(int(resources["worker_threads"]))
     config = apply_style(apply_pipeline_overlay(settings.pipeline_config(), overlay), style, beats)
     features = config.get("features") or {}
     config["runtime"] = {
@@ -64,6 +71,9 @@ def main() -> None:
         "llm_model": llm["model"],
         "llm_director": llm["director_mode"],
         "llm_max_tool_steps": llm["max_tool_steps"],
+        "enable_gpu": bool(resources["enable_gpu"]),
+        "cpu_threads": int(resources["cpu_threads"]),
+        "worker_threads": int(resources["worker_threads"]),
     }
     if not args.character:
         config["editing"]["character_weight"] = 0.0

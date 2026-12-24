@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 from typing import Optional
 
@@ -24,11 +25,13 @@ from auto_amv.api.uploads import save_upload
 from auto_amv.core.public_errors import public_upload_error
 from auto_amv.core.logging import setup_logging
 from auto_amv.core.media_types import AUDIO_EXTENSIONS, LYRICS_EXTENSIONS, VIDEO_EXTENSIONS
+from auto_amv.core.exports import chart_path, export_dir, film_path, organize_output, publish_job_export, subtitle_path
 from auto_amv.core.paths import PathSandboxError
 from auto_amv.core.runtime_config import (
     SettingsError,
     apply_settings_update,
     effective_llm,
+    effective_resources,
     public_settings,
     reset_settings,
     validate_job_params,
@@ -104,11 +107,14 @@ def _assert_job_capacity(settings: Settings, videos: list[str], video_meta: list
 def create_app() -> FastAPI:
     settings = get_settings()
     settings.jobs_dir.mkdir(parents=True, exist_ok=True)
+    settings.exports_dir.mkdir(parents=True, exist_ok=True)
     settings.logs_dir.mkdir(parents=True, exist_ok=True)
+    organize_output(settings.output_dir, settings.jobs_dir, settings.exports_dir)
     setup_logging(settings.logs_dir, settings.log_level)
 
     store = JobStore(settings.jobs_dir)
     worker = JobWorker(settings, store)
+    worker.start()
     docs_url = "/docs" if settings.enable_docs and not settings.is_production else None
     app = FastAPI(
         title="自動剪歌姬",
@@ -153,6 +159,7 @@ def create_app() -> FastAPI:
                 "max_batch_duration_sec": settings.max_batch_duration_sec,
                 "max_job_upload_mb": settings.max_job_upload_mb,
             },
+            "resources": effective_resources(settings, sample=False),
         }
 
     @app.get("/api/session")
@@ -381,6 +388,8 @@ def create_app() -> FastAPI:
             return store.get(job_id)
         except (FileNotFoundError, PathSandboxError) as exc:
             raise HTTPException(status_code=404, detail="找不到工作") from exc
+        except json.JSONDecodeError as exc:
+            raise HTTPException(status_code=503, detail="工作狀態正在更新，請稍後再試") from exc
 
     @app.post("/api/jobs/{job_id}/retry")
     def retry_job(job_id: str) -> dict[str, object]:
@@ -422,7 +431,11 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=404, detail="找不到工作") from exc
         if record.get("status") != "succeeded":
             raise HTTPException(status_code=409, detail="成片尚未完成")
-        chart = directory / "work" / "timeline_qa" / chart_name
+        try:
+            export_directory = export_dir(settings.exports_dir, job_id)
+        except PathSandboxError as exc:
+            raise HTTPException(status_code=404, detail="找不到工作") from exc
+        chart = chart_path(directory, export_directory, chart_name)
         if not chart.exists():
             raise HTTPException(status_code=404, detail="找不到檢查圖")
         return FileResponse(chart, media_type="image/png", filename=chart_name)
@@ -436,7 +449,11 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=404, detail="找不到工作") from exc
         if record.get("status") != "succeeded":
             raise HTTPException(status_code=409, detail="成片尚未完成")
-        result = directory / "result.mp4"
+        try:
+            export_directory = export_dir(settings.exports_dir, job_id)
+        except PathSandboxError as exc:
+            raise HTTPException(status_code=404, detail="找不到工作") from exc
+        result = film_path(directory, export_directory)
         if not result.exists():
             raise HTTPException(status_code=404, detail="找不到成片")
         return FileResponse(result, media_type="video/mp4", filename=f"auto-amv-{job_id[:8]}.mp4")
@@ -450,7 +467,11 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=404, detail="找不到工作") from exc
         if record.get("status") != "succeeded":
             raise HTTPException(status_code=409, detail="字幕尚未完成")
-        sidecar = directory / "result.ass"
+        try:
+            export_directory = export_dir(settings.exports_dir, job_id)
+        except PathSandboxError as exc:
+            raise HTTPException(status_code=404, detail="找不到工作") from exc
+        sidecar = subtitle_path(directory, export_directory)
         if not sidecar.exists():
             raise HTTPException(status_code=404, detail="找不到字幕檔")
         return FileResponse(sidecar, media_type="text/plain", filename=f"auto-amv-{job_id[:8]}.ass")
@@ -472,9 +493,14 @@ def create_app() -> FastAPI:
         lyrics = json.loads(lyrics_path.read_text(encoding="utf-8"))
         audio_name = record["inputs"]["audio"]
         try:
+            export_directory = export_dir(settings.exports_dir, job_id)
+            export_directory.mkdir(parents=True, exist_ok=True)
+            output_path = film_path(directory, export_directory)
+            if not output_path.exists():
+                raise FileNotFoundError("找不到成片")
             rewrite_subtitles(
                 work_dir=directory / "work" / "render",
-                output_path=directory / "result.mp4",
+                output_path=output_path,
                 audio_path=directory / "input" / audio_name,
                 lyrics=lyrics,
                 config=settings.pipeline_config(),
@@ -482,6 +508,7 @@ def create_app() -> FastAPI:
                 margin=payload.margin,
                 burn=payload.burn,
             )
+            publish_job_export(directory, export_directory, record.get("result") or {})
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         result = dict(record.get("result") or {})

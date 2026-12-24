@@ -1,11 +1,20 @@
 from __future__ import annotations
 
 import logging
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from auto_amv.core.exports import export_dir, publish_job_export
 from auto_amv.core.public_errors import public_job_error
-from auto_amv.core.runtime_config import apply_job_params, apply_pipeline_overlay, effective_llm, load_overlay
+from auto_amv.core.resources import apply_thread_limits
+from auto_amv.core.runtime_config import (
+    apply_job_params,
+    apply_pipeline_overlay,
+    effective_llm,
+    effective_resources,
+    load_overlay,
+)
 from auto_amv.core.settings import Settings
 from auto_amv.jobs.store import JobStore
 from auto_amv.pipeline.runner import PipelineRunner
@@ -20,9 +29,75 @@ class JobWorker:
         self.store = store
         self.base_config = settings.pipeline_config()
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="amv-job")
+        self._active: set[str] = set()
+        self._lock = threading.Lock()
+        self._watch_stop = threading.Event()
+        self._watch_thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if self.settings.recover_jobs:
+            self.recover(startup=True)
+            if self._watch_thread is None:
+                self._watch_thread = threading.Thread(target=self._watch, name="amv-job-watch", daemon=True)
+                self._watch_thread.start()
+
+    def recover(self, startup: bool = False) -> None:
+        if not self.settings.recover_jobs:
+            return
+        for record in self.store.list_jobs(limit=200):
+            status = record.get("status")
+            job_id = str(record.get("id") or "")
+            if not job_id:
+                continue
+            with self._lock:
+                active = job_id in self._active
+            if active:
+                continue
+            if startup and status == "uploading":
+                self.store.update(
+                    job_id,
+                    status="failed",
+                    message="上傳中斷",
+                    error="後端重新啟動時素材還沒送完，請重新選擇後再送出。",
+                )
+            elif status in {"queued", "running"}:
+                self.store.update(job_id, status="queued", message="後端重新連線，繼續處理", error=None)
+                self.submit(job_id)
 
     def submit(self, job_id: str) -> None:
-        self.executor.submit(self._run, job_id)
+        with self._lock:
+            if job_id in self._active:
+                return
+            self._active.add(job_id)
+        self.executor.submit(self._run_guard, job_id)
+
+    def _watch(self) -> None:
+        while not self._watch_stop.wait(15):
+            try:
+                self.recover()
+            except Exception:
+                logger.exception("job recovery watch failed")
+
+    def _run_guard(self, job_id: str) -> None:
+        stop = threading.Event()
+        heartbeat = threading.Thread(target=self._heartbeat, args=(job_id, stop), daemon=True)
+        heartbeat.start()
+        try:
+            self._run(job_id)
+        finally:
+            stop.set()
+            with self._lock:
+                self._active.discard(job_id)
+
+    def _heartbeat(self, job_id: str, stop: threading.Event) -> None:
+        while not stop.wait(5):
+            try:
+                record = self.store.get(job_id)
+            except FileNotFoundError:
+                return
+            if record.get("status") != "running":
+                return
+            self.store.touch(job_id)
 
     def _run(self, job_id: str) -> None:
         directory = self.store.directory(job_id)
@@ -31,7 +106,9 @@ class JobWorker:
         audio = directory / "input" / record["inputs"]["audio"]
         lyrics_name = record["inputs"].get("lyrics")
         lyrics_path = directory / "input" / lyrics_name if lyrics_name else None
-        output_path = directory / "result.mp4"
+        export_directory = export_dir(self.settings.exports_dir, job_id)
+        export_directory.mkdir(parents=True, exist_ok=True)
+        output_path = export_directory / "film.mp4"
 
         def progress(percent: int, message: str) -> None:
             self.store.update(job_id, status="running", progress=percent, message=message)
@@ -45,6 +122,8 @@ class JobWorker:
             config = apply_style(apply_pipeline_overlay(self.settings.pipeline_config(), overlay), style, beats_per_cut)
             config = apply_job_params(config, record["inputs"].get("params") or {})
             llm = effective_llm(self.settings, overlay)
+            resources = effective_resources(self.settings, overlay, sample=True)
+            apply_thread_limits(int(resources["worker_threads"]))
             use_character = bool(record["inputs"].get("use_character", True))
             use_vocals = bool(record["inputs"].get("use_vocals", False))
             features = config.get("features") or {}
@@ -64,6 +143,9 @@ class JobWorker:
                 "max_videos_per_batch": self.settings.max_videos_per_batch,
                 "max_batch_upload_bytes": self.settings.max_batch_upload_bytes,
                 "max_batch_duration_sec": self.settings.max_batch_duration_sec,
+                "enable_gpu": bool(resources["enable_gpu"]),
+                "cpu_threads": int(resources["cpu_threads"]),
+                "worker_threads": int(resources["worker_threads"]),
             }
             if not use_character:
                 config["editing"]["character_weight"] = 0.0
@@ -73,22 +155,38 @@ class JobWorker:
                 audio_path=audio,
                 work_dir=directory / "work",
                 output_path=output_path,
-                allowed_roots=[directory],
+                allowed_roots=[directory, export_directory],
                 progress=progress,
                 lyrics_path=Path(lyrics_path) if lyrics_path else None,
             )
+            published = publish_job_export(
+                directory,
+                export_directory,
+                {
+                    "bpm": result["rhythm"].get("bpm"),
+                    "style": style,
+                    "clip_count": result["plan"].get("clip_count"),
+                    "duration": result["rhythm"].get("duration"),
+                },
+            )
+            pace = result["rhythm"].get("edit_pace") or {}
             self.store.update(
                 job_id,
                 status="succeeded",
                 progress=100,
                 message="完成",
                 result={
-                    "output": "result.mp4",
+                    "output": "film.mp4",
+                    "export_dir": f"exports/{job_id}",
                     "bpm": result["rhythm"].get("bpm"),
+                    "hold_beats": pace.get("hold_beats"),
+                    "insert_beats": pace.get("insert_beats"),
+                    "hold_target_sec": pace.get("hold_target_sec"),
                     "clip_count": result["plan"].get("clip_count"),
                     "duration": result["rhythm"].get("duration"),
                     "lyric_count": len(result.get("lyrics") or []),
                     "style": style,
+                    "has_export": bool(published.get("film")),
                     "analysis_source": result["rhythm"].get("analysis_source"),
                     "vocals_isolated": result["rhythm"].get("vocals_isolated"),
                     "lyric_alignment": result["rhythm"].get("lyric_alignment") or "timed",
@@ -107,6 +205,10 @@ class JobWorker:
                 },
             )
         except Exception as exc:
+            if _interrupted_by_shutdown(exc):
+                logger.warning("job %s interrupted by backend shutdown", job_id)
+                self.store.update(job_id, status="running", message="後端重新啟動，等待繼續處理")
+                return
             logger.exception("job %s failed", job_id)
             self.store.update(
                 job_id,
@@ -115,3 +217,8 @@ class JobWorker:
                 error=public_job_error(exc),
             )
             (directory / "error.log").write_text(str(exc), encoding="utf-8")
+
+
+def _interrupted_by_shutdown(exc: BaseException) -> bool:
+    text = str(exc or "").lower()
+    return "interpreter shutdown" in text or "cannot schedule new futures" in text
