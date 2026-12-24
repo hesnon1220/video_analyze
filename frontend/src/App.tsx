@@ -447,7 +447,13 @@ export default function App() {
                 type="button"
                 data-testid={item.testId}
                 className={page === item.id ? "active" : ""}
-                onClick={() => setPage(item.id)}
+                onClick={() => {
+                  if (page === "review" && item.id !== "review") {
+                    const dirty = document.querySelector("[data-review-dirty='1']");
+                    if (dirty && !window.confirm("審核頁還有未保存的修改，確定離開？")) return;
+                  }
+                  setPage(item.id);
+                }}
               >
                 {item.label}
               </button>
@@ -492,6 +498,12 @@ export default function App() {
           onSelect={(item) => {
             setJob(item);
             loadAnalysis(item.id);
+          }}
+          onRenderStart={(next) => {
+            setJob(next);
+            setBusy(true);
+            setPage("jobs");
+            refreshHistory();
           }}
         />
       ) : page === "studio" ? (

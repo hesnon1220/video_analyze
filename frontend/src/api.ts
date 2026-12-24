@@ -152,6 +152,55 @@ export type SessionPayload = {
   authenticated: boolean;
 };
 
+export type ReviewMark = "keep" | "replace" | "timing" | "lyric" | "note";
+
+export type ReviewClip = {
+  index?: number;
+  timeline_start?: number;
+  timeline_end?: number;
+  video_id?: string;
+  scene_id?: number;
+  source_start?: number;
+  source_duration?: number;
+  transition?: string;
+  section?: string;
+  caption?: string;
+  lyric?: string;
+  hold_beats?: number | null;
+  marks?: ReviewMark[];
+  comment?: string;
+  locked?: boolean;
+};
+
+export type ReviewPayload = {
+  job_id: string;
+  bpm?: number;
+  duration?: number;
+  beat_interval?: number | null;
+  beat_times?: number[];
+  onset_times?: number[];
+  sections?: { start?: number; end?: number; label?: string }[];
+  clips?: ReviewClip[];
+  lyrics?: { start?: number; end?: number; text?: string }[];
+  marks_updated_at?: string | null;
+  unused_scene_count?: number;
+};
+
+export type ReviewCandidate = {
+  video_id: string;
+  scene_id: number;
+  duration: number;
+  caption?: string;
+  shot_scale?: string;
+};
+
+export type ReviewEdit = {
+  index: number;
+  timeline_end?: number;
+  video_id?: string;
+  scene_id?: number;
+};
+
 export type AnalysisPayload = {
   bpm?: number;
   duration?: number;
@@ -392,6 +441,64 @@ export async function fetchAnalysis(jobId: string): Promise<AnalysisPayload> {
   const response = await apiFetch(`/api/jobs/${jobId}/analysis`);
   if (!response.ok) {
     throw new Error("讀取分析結果失敗");
+  }
+  return response.json();
+}
+
+export async function fetchReview(jobId: string): Promise<ReviewPayload> {
+  const response = await apiFetch(`/api/jobs/${jobId}/review`);
+  if (!response.ok) {
+    throw new Error(await readError(response, "讀取審核資料失敗"));
+  }
+  return response.json();
+}
+
+export async function saveReviewMarks(
+  jobId: string,
+  clips: { index: number; marks: ReviewMark[]; comment: string; locked: boolean }[],
+): Promise<ReviewPayload> {
+  const response = await apiFetch(`/api/jobs/${jobId}/review`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ clips }),
+  });
+  if (!response.ok) {
+    throw new Error(await readError(response, "保存標記失敗"));
+  }
+  return response.json();
+}
+
+export async function fetchReviewCandidates(
+  jobId: string,
+  index: number,
+): Promise<{ index: number; need: number; candidates: ReviewCandidate[] }> {
+  const response = await apiFetch(`/api/jobs/${jobId}/review/candidates?index=${index}`);
+  if (!response.ok) {
+    throw new Error(await readError(response, "讀取可換鏡頭失敗"));
+  }
+  return response.json();
+}
+
+export async function previewReview(jobId: string, clips: ReviewEdit[]): Promise<{ ok: boolean; clips: ReviewClip[] }> {
+  const response = await apiFetch(`/api/jobs/${jobId}/review/preview`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ clips }),
+  });
+  if (!response.ok) {
+    throw new Error(await readError(response, "剪輯表驗證失敗"));
+  }
+  return response.json();
+}
+
+export async function renderReview(jobId: string, clips: ReviewEdit[]): Promise<JobRecord> {
+  const response = await apiFetch(`/api/jobs/${jobId}/review/render`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ clips }),
+  });
+  if (!response.ok) {
+    throw new Error(await readError(response, "重渲染失敗"));
   }
   return response.json();
 }

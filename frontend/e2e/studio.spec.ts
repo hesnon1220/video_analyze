@@ -125,4 +125,10 @@ test("review page lists finished films without crowding studio", async ({ page }
   await page.getByTestId("nav-review").click();
   await expect(page.getByTestId("review-page")).toBeVisible();
   await expect(page.getByRole("heading", { name: "人工審核" })).toBeVisible();
+  await expect(page.getByTestId("nav-studio")).toBeVisible();
+  const timeline = page.getByTestId("review-timeline");
+  if (await timeline.count()) {
+    await expect(timeline).toBeVisible();
+    await expect(page.getByTestId("review-inspector")).toBeVisible();
+  }
 });
