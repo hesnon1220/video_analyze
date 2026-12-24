@@ -20,3 +20,4 @@
 | [14 下一個版本](14-next-version.md) | 成片後人工調整頁 |
 | [15 運行瓶頸與設備負載](15-runtime-load-plan.md) | Beelzebub 工作的階段耗時、本機配置與 GCP 條件 |
 | [16 人工審核與類剪輯頁](16-manual-review-editor.md) | 審核頁、時間軸、標記與重渲染 |
+| [17 審核頁下一階段](17-review-editor-next.md) | 可收起側欄、狀態列表、來源裁切、手動拍點、轉場與變速 |

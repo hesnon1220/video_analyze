@@ -147,3 +147,5 @@ output/jobs/<job_id>/work/review.json
 - 在瀏覽器裡直接跑 FFmpeg
 - 未完成工作的即時改剪
 - 以 LLM 直接改主機檔案
+
+側欄收起、狀態列表、來源頭尾裁切、手動拍點、轉場橫欄與 85% 到 110% 變速，見 [17 審核頁下一階段](17-review-editor-next.md)。
