@@ -9,7 +9,7 @@ copy .env.example .env
 docker compose -f develop/docker-compose.yml up --build
 ```
 
-- 前端：`http://127.0.0.1:15173`
+- 前端：`http://127.0.0.1:15173`。側欄可切換工作室、工作進度、人工審核與設定
 - 後端只在 Compose 內網提供服務
 - 修改 `main/` 與 `frontend/` 會在容器內重載
 

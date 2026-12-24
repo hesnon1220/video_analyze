@@ -57,12 +57,22 @@ const LLM_TEMPLATES = [
   { id: "gpt-4o", label: "GPT-4o", base_url: "https://api.openai.com/v1", model: "gpt-4o" },
 ];
 
+const SETTINGS_TABS = [
+  { id: "llm", label: "模型" },
+  { id: "runtime", label: "運算" },
+  { id: "output", label: "輸出" },
+  { id: "edit", label: "剪輯" },
+] as const;
+
+type SettingsTab = (typeof SETTINGS_TABS)[number]["id"];
+
 export default function SettingsPage({ onSaved }: Props) {
   const [settings, setSettings] = useState<PlatformSettings | null>(null);
   const [apiKey, setApiKey] = useState("");
   const [status, setStatus] = useState("讀取設定中…");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [tab, setTab] = useState<SettingsTab>("llm");
 
   useEffect(() => {
     fetchSettings()
@@ -181,8 +191,23 @@ export default function SettingsPage({ onSaved }: Props) {
     <form className="panel settings-panel" onSubmit={onSave} data-testid="settings-page">
       <h2>平台設定</h2>
       <p className="placeholder">LLM Key 只存在後端。畫面只會顯示是否已設定，不會回傳密鑰。</p>
-      <p className="placeholder">Grok Key 請貼到 API Key。先選模板帶入位址與模型，再儲存並測試連線。</p>
-
+      <div className="settings-layout">
+        <nav className="subnav" aria-label="設定分類">
+          {SETTINGS_TABS.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              data-testid={`settings-tab-${item.id}`}
+              className={tab === item.id ? "active" : ""}
+              onClick={() => setTab(item.id)}
+            >
+              {item.label}
+            </button>
+          ))}
+        </nav>
+        <div>
+      {tab === "llm" ? (
+        <>
       <div className="style-block">
         <span>常用模型模板</span>
         <div className="style-row llm-template-row">
@@ -257,19 +282,12 @@ export default function SettingsPage({ onSaved }: Props) {
           />
         </label>
       </div>
+      <p className="meta">可用工具：{(settings.tools || []).join("、") || "尚未載入"}</p>
+        </>
+      ) : null}
 
-      <div className="settings-actions">
-        <button type="button" className="secondary" data-testid="settings-test" disabled={busy} onClick={onTest}>
-          測試連線
-        </button>
-        <button type="submit" data-testid="settings-save" disabled={busy}>
-          儲存設定
-        </button>
-      </div>
-      <p className="meta" data-testid="settings-status">
-        {status}
-      </p>
-
+      {tab === "runtime" ? (
+        <>
       <h3>運算資源</h3>
       <p className="placeholder" data-testid="settings-resources">
         偵測到 {resources.logical_cpus} 個邏輯核心，目前負載 {resources.cpu_percent}% ，這次會用{" "}
@@ -308,7 +326,11 @@ export default function SettingsPage({ onSaved }: Props) {
           <span>啟用 GPU 運算</span>
         </label>
       </div>
+        </>
+      ) : null}
 
+      {tab === "output" ? (
+        <>
       <h3>影片輸出</h3>
       <p className="meta" data-testid="output-default-note">
         預設是 1280×720、跟隨來源幀率、H.264、AAC、MP4、壓縮率 18。
@@ -418,7 +440,11 @@ export default function SettingsPage({ onSaved }: Props) {
       >
         套用輸出預設
       </button>
+        </>
+      ) : null}
 
+      {tab === "edit" ? (
+        <>
       <h3>剪輯參數</h3>
       <p className="meta">工作台會先套用所選風格。秒數只是範圍，實際切點會依該首歌的 BPM 取最接近的整拍。</p>
       <div className="settings-grid">
@@ -594,8 +620,22 @@ export default function SettingsPage({ onSaved }: Props) {
           <span>允許重複使用畫面</span>
         </label>
       </div>
+        </>
+      ) : null}
+        </div>
+      </div>
 
-      <p className="meta">可用工具：{(settings.tools || []).join("、") || "尚未載入"}</p>
+      <div className="settings-actions">
+        <button type="button" className="secondary" data-testid="settings-test" disabled={busy} onClick={onTest}>
+          測試連線
+        </button>
+        <button type="submit" data-testid="settings-save" disabled={busy}>
+          儲存設定
+        </button>
+      </div>
+      <p className="meta" data-testid="settings-status">
+        {status}
+      </p>
       <button type="button" className="secondary" data-testid="settings-reset" disabled={busy} onClick={onReset}>
         恢復預設
       </button>

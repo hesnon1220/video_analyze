@@ -1,4 +1,5 @@
 import { FormEvent, useEffect, useMemo, useState } from "react";
+import ReviewPage from "./ReviewPage";
 import SettingsPage from "./SettingsPage";
 import { formatDuration, planBatches, readVideoDuration } from "./batches";
 import {
@@ -110,7 +111,7 @@ export default function App() {
   const [subtitleSize, setSubtitleSize] = useState(56);
   const [subtitleMargin, setSubtitleMargin] = useState(48);
   const [burnSubtitles, setBurnSubtitles] = useState(false);
-  const [page, setPage] = useState<"studio" | "settings">("studio");
+  const [page, setPage] = useState<"studio" | "jobs" | "review" | "settings">("studio");
   const [platform, setPlatform] = useState<PlatformSettings | null>(null);
   const [maxVideos, setMaxVideos] = useState(48);
   const [maxUploadMb, setMaxUploadMb] = useState(2048);
@@ -140,6 +141,7 @@ export default function App() {
     if (!active) return;
     setJob(active);
     setBusy(true);
+    setPage("jobs");
   }
 
   async function loadAnalysis(jobId: string) {
@@ -388,6 +390,7 @@ export default function App() {
       }
       setUploadPercent(null);
       setJob(created);
+      setPage("jobs");
       refreshHistory();
     } catch (err) {
       setBusy(false);
@@ -413,6 +416,7 @@ export default function App() {
   async function openHistory(item: JobRecord) {
     setError("");
     setJob(item);
+    setPage("jobs");
     setBusy(item.status === "uploading" || item.status === "queued" || item.status === "running");
     if (item.status === "succeeded") {
       loadAnalysis(item.id);
@@ -421,36 +425,41 @@ export default function App() {
     }
   }
 
-  return (
-    <div className="page">
-      <header className="hero">
-        <p className="eyebrow">AUTO AMV STUDIO</p>
-        <h1>自動剪歌姬</h1>
-        <p className="lead">放入音樂與影片，系統會依拍點挑選畫面，並輸出可改字級的字幕檔。</p>
-        <div className="status-pill">{health}</div>
-        <p className="capability">{capabilityNote}</p>
-        {authenticated ? (
-          <div className="nav-row">
-            <button
-              type="button"
-              data-testid="nav-studio"
-              className={page === "studio" ? "style-chip active" : "style-chip"}
-              onClick={() => setPage("studio")}
-            >
-              工作室
-            </button>
-            <button
-              type="button"
-              data-testid="nav-settings"
-              className={page === "settings" ? "style-chip active" : "style-chip"}
-              onClick={() => setPage("settings")}
-            >
-              設定
-            </button>
-          </div>
-        ) : null}
-      </header>
+  const navItems = [
+    { id: "studio" as const, label: "工作室", testId: "nav-studio" },
+    { id: "jobs" as const, label: "工作進度", testId: "nav-jobs" },
+    { id: "review" as const, label: "人工審核", testId: "nav-review" },
+    { id: "settings" as const, label: "設定", testId: "nav-settings" },
+  ];
 
+  return (
+    <div className="shell">
+      <aside className="sidebar">
+        <div className="sidebar-brand">
+          <p className="eyebrow">AUTO AMV STUDIO</p>
+          <h1>自動剪歌姬</h1>
+        </div>
+        {authenticated ? (
+          <nav className="sidebar-nav" aria-label="主要分頁">
+            {navItems.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                data-testid={item.testId}
+                className={page === item.id ? "active" : ""}
+                onClick={() => setPage(item.id)}
+              >
+                {item.label}
+              </button>
+            ))}
+          </nav>
+        ) : null}
+        <div className="sidebar-foot">
+          <div className="status-pill">{health}</div>
+          <p className="capability">{capabilityNote}</p>
+        </div>
+      </aside>
+      <div className="page">
       {authRequired && !authenticated ? (
         <form className="panel login-panel" onSubmit={onLogin}>
           <h2>需要存取權杖</h2>
@@ -476,9 +485,19 @@ export default function App() {
             setBeatsPerCut(payload.rhythm.beats_per_cut);
           }}
         />
-      ) : (
-      <main className="layout">
+      ) : page === "review" ? (
+        <ReviewPage
+          jobs={history}
+          selectedId={job?.status === "succeeded" ? job.id : undefined}
+          onSelect={(item) => {
+            setJob(item);
+            loadAnalysis(item.id);
+          }}
+        />
+      ) : page === "studio" ? (
         <form className="panel" onSubmit={onSubmit}>
+          <h2 className="page-title">工作室</h2>
+          <p className="lead">放入音樂與影片，系統會依拍點挑選畫面，並輸出可改字級的字幕檔。</p>
           <label className="drop">
             <span>影片素材</span>
             <strong>{fileLabel(videos)}</strong>
@@ -607,7 +626,7 @@ export default function App() {
           </button>
           {error ? <p className="error">{error}</p> : null}
         </form>
-
+      ) : (
         <section className="panel preview">
           <h2>工作進度</h2>
           <div className="process-panel" data-testid="job-progress">
@@ -824,7 +843,7 @@ export default function App() {
           <div className="history">
             <h3>最近工作</h3>
             {history.length ? (
-              history.slice(0, 6).map((item) => (
+              history.slice(0, 12).map((item) => (
                 <button key={item.id} type="button" className="history-item" onClick={() => openHistory(item)}>
                   <span>{item.id.slice(0, 8)}</span>
                   <span>{statusLabel(item.status)}</span>
@@ -836,8 +855,8 @@ export default function App() {
             )}
           </div>
         </section>
-      </main>
       )}
+      </div>
     </div>
   );
 }

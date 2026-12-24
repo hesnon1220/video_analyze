@@ -10,7 +10,9 @@ test("studio shows parameter summary and settings navigation", async ({ page }) 
   await expect(page.getByRole("heading", { name: "自動剪歌姬" })).toBeVisible();
   await expect(page.getByTestId("studio-params")).toBeVisible();
   await expect(page.getByTestId("nav-settings")).toBeVisible();
+  await expect(page.getByTestId("nav-review")).toBeVisible();
   await expect(page.getByRole("button", { name: "開始自動剪輯" })).toBeVisible();
+  await page.getByTestId("nav-jobs").click();
   await expect(page.getByTestId("job-progress")).toBeVisible();
   await expect(page.getByText("目前沒有處理中的工作")).toBeVisible();
 });
@@ -36,6 +38,7 @@ test("settings page shows output defaults and saves them", async ({ page }) => {
   await expect(page.getByTestId("studio-params")).toBeVisible();
   await expect(page.getByTestId("studio-output")).toContainText("1280×720");
   await page.getByTestId("nav-settings").click();
+  await page.getByTestId("settings-tab-output").click();
   await expect(page.getByTestId("param-resolution")).toHaveValue("1280x720");
   await expect(page.getByTestId("param-fps")).toHaveValue("source");
   await expect(page.getByTestId("param-container")).toHaveValue("mp4");
@@ -59,6 +62,7 @@ test("settings page saves editing parameters without exposing a key", async ({ p
   await expect(keyInput).toHaveAttribute("type", "password");
   await expect(keyInput).toHaveValue("");
 
+  await page.getByTestId("settings-tab-edit").click();
   const hold = page.getByTestId("param-hold-target");
   const original = await hold.inputValue();
   await hold.fill("4.2");
@@ -69,11 +73,14 @@ test("settings page saves editing parameters without exposing a key", async ({ p
   await expect(page.getByTestId("studio-params")).toBeVisible();
   await page.getByTestId("nav-settings").click();
   await expect(page.getByTestId("settings-api-key")).toBeVisible();
+  await page.getByTestId("settings-tab-edit").click();
   await expect(page.getByTestId("param-hold-target")).toHaveValue("4.2");
+  await page.getByTestId("settings-tab-llm").click();
   await expect(page.getByTestId("settings-api-key")).toHaveValue("");
   const body = await page.locator("body").innerText();
   expect(body).not.toContain("secret-test-key");
 
+  await page.getByTestId("settings-tab-edit").click();
   await page.getByTestId("param-hold-target").fill(original || "4");
   await page.getByTestId("settings-save").click();
   await expect(page.getByTestId("settings-status")).toContainText("設定已儲存");
@@ -108,5 +115,14 @@ test("settings layout remains usable on a narrow screen", async ({ page }) => {
   await page.getByTestId("nav-settings").click();
   await expect(page.getByTestId("settings-base-url")).toBeVisible();
   await expect(page.getByTestId("settings-test")).toBeVisible();
+  await page.getByTestId("settings-tab-edit").click();
   await expect(page.getByTestId("param-hold-min")).toBeVisible();
+});
+
+test("review page lists finished films without crowding studio", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.getByTestId("studio-params")).toBeVisible();
+  await page.getByTestId("nav-review").click();
+  await expect(page.getByTestId("review-page")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "人工審核" })).toBeVisible();
 });
