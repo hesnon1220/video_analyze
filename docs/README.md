@@ -19,3 +19,4 @@
 | [13 LLM、設定與前端驗收](13-llm-settings-frontend.md) | 設定頁、LLM 連線測試、MCP 工具剪輯與 E2E |
 | [14 下一個版本](14-next-version.md) | 成片後人工調整頁 |
 | [15 運行瓶頸與設備負載](15-runtime-load-plan.md) | Beelzebub 工作的階段耗時、本機配置與 GCP 條件 |
+| [16 人工審核與類剪輯頁](16-manual-review-editor.md) | 下一階段審核頁、時間軸、標記與重渲染的開發說明 |
