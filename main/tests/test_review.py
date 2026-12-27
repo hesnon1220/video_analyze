@@ -295,3 +295,177 @@ def test_candidates_omit_used_and_short_scenes(tmp_path: Path, monkeypatch) -> N
     assert ("video_00", 3) in ids
     assert ("video_00", 0) not in ids
     assert ("video_00", 1) not in ids
+
+
+def test_review_scene_trim_persists_and_hides_paths(tmp_path: Path, monkeypatch) -> None:
+    client = _client(tmp_path, monkeypatch)
+    job_id, directory = _write_job(tmp_path)
+    saved = client.put(
+        f"/api/jobs/{job_id}/review/scenes",
+        json={"clips": [{"index": 0, "source_start": 0.2, "source_end": 2.0}]},
+    )
+    assert saved.status_code == 200
+    payload = saved.json()
+    dumped = json.dumps(payload)
+    assert "F:/secret" not in dumped
+    assert "video_path" not in dumped
+    clip = payload["clips"][0]
+    assert clip["source_start"] == 0.2
+    again = client.get(f"/api/jobs/{job_id}/review").json()
+    assert again["clips"][0]["source_start"] == 0.2
+    overrides = json.loads((directory / "work" / "scene_overrides.json").read_text(encoding="utf-8"))
+    assert overrides["scenes"][0]["start_time"] == 0.2
+    assert 0.85 <= again["clips"][0]["playback_rate"] <= 1.10
+
+
+def test_review_speed_fit_and_reject(tmp_path: Path, monkeypatch) -> None:
+    client = _client(tmp_path, monkeypatch)
+    job_id, _directory = _write_job(tmp_path)
+    fitted = client.post(
+        f"/api/jobs/{job_id}/review/preview",
+        json={"clips": [{"index": 0, "source_start": 0.0, "source_duration": 1.8}]},
+    )
+    assert fitted.status_code == 200
+    rate = fitted.json()["clips"][0]["playback_rate"]
+    assert 0.85 <= rate <= 1.10
+    rejected = client.post(
+        f"/api/jobs/{job_id}/review/preview",
+        json={"clips": [{"index": 0, "source_start": 0.0, "source_duration": 1.4}]},
+    )
+    assert rejected.status_code == 400
+    assert "換畫面" in rejected.json()["detail"] or "變速" in rejected.json()["detail"]
+
+
+def test_review_transition_preview(tmp_path: Path, monkeypatch) -> None:
+    client = _client(tmp_path, monkeypatch)
+    job_id, _directory = _write_job(tmp_path)
+    response = client.post(
+        f"/api/jobs/{job_id}/review/preview",
+        json={"clips": [{"index": 1, "transition": "fade"}]},
+    )
+    assert response.status_code == 200
+    assert response.json()["clips"][1]["transition"] == "fade"
+    assert response.json()["clips"][0]["transition"] == "cut"
+
+
+def test_review_manual_beats_persist(tmp_path: Path, monkeypatch) -> None:
+    client = _client(tmp_path, monkeypatch)
+    job_id, directory = _write_job(tmp_path)
+    saved = client.put(
+        f"/api/jobs/{job_id}/review/beats",
+        json={"manual_beat_times": [1.25, 6.25]},
+    )
+    assert saved.status_code == 200
+    payload = saved.json()
+    assert 1.25 in payload["manual_beat_times"]
+    assert 1.25 in payload["beat_times"]
+    stored = json.loads((directory / "work" / "beat_overrides.json").read_text(encoding="utf-8"))
+    assert stored["manual_beat_times"] == [1.25, 6.25]
+    again = client.get(f"/api/jobs/{job_id}/review").json()
+    assert 6.25 in again["manual_beat_times"]
+
+
+def test_review_can_delete_auto_and_manual_beats(tmp_path: Path, monkeypatch) -> None:
+    client = _client(tmp_path, monkeypatch)
+    job_id, directory = _write_job(tmp_path)
+    original = client.get(f"/api/jobs/{job_id}/review").json()
+    assert 1.0 in original["beat_times"]
+    kept = [item for item in original["beat_times"] if item != 1.0] + [1.25]
+    saved = client.put(f"/api/jobs/{job_id}/review/beats", json={"beat_times": kept})
+    assert saved.status_code == 200
+    payload = saved.json()
+    assert 1.0 not in payload["beat_times"]
+    assert 1.25 in payload["beat_times"]
+    assert 1.25 in payload["manual_beat_times"]
+    assert 1.0 in payload["removed_beat_times"]
+    stored = json.loads((directory / "work" / "beat_overrides.json").read_text(encoding="utf-8"))
+    assert 1.0 in stored["removed_beat_times"]
+    again = client.get(f"/api/jobs/{job_id}/review").json()
+    assert 1.0 not in again["beat_times"]
+    dumped = json.dumps(again)
+    assert "F:/secret" not in dumped
+
+
+def test_review_can_move_beat_time(tmp_path: Path, monkeypatch) -> None:
+    client = _client(tmp_path, monkeypatch)
+    job_id, _directory = _write_job(tmp_path)
+    original = client.get(f"/api/jobs/{job_id}/review").json()
+    moved = [1.08 if item == 1.0 else item for item in original["beat_times"]]
+    saved = client.put(f"/api/jobs/{job_id}/review/beats", json={"beat_times": moved})
+    assert saved.status_code == 200
+    payload = saved.json()
+    assert 1.0 not in payload["beat_times"]
+    assert 1.08 in payload["beat_times"]
+    again = client.get(f"/api/jobs/{job_id}/review").json()
+    assert 1.08 in again["beat_times"]
+    dumped = json.dumps(again)
+    assert "F:/secret" not in dumped
+
+
+def test_review_section_overrides_persist_and_hide_paths(tmp_path: Path, monkeypatch) -> None:
+    client = _client(tmp_path, monkeypatch)
+    job_id, directory = _write_job(tmp_path)
+    saved = client.put(
+        f"/api/jobs/{job_id}/review/sections",
+        json={
+            "sections": [
+                {"start": 0, "end": 3.2, "label": "intro"},
+                {"start": 3.2, "end": 8, "label": "chorus"},
+            ]
+        },
+    )
+    assert saved.status_code == 200
+    payload = saved.json()
+    assert payload["sections"][0]["label"] == "intro"
+    assert payload["sections"][1]["label"] == "chorus"
+    assert payload["clips"][0]["section"] == "intro"
+    stored = json.loads((directory / "work" / "section_overrides.json").read_text(encoding="utf-8"))
+    assert stored["sections"][1]["label"] == "chorus"
+    again = client.get(f"/api/jobs/{job_id}/review").json()
+    assert again["sections"][0]["end"] == 3.2
+    dumped = json.dumps(again)
+    assert "F:/secret" not in dumped
+    assert ":\\" not in dumped
+
+
+def test_review_lyric_overrides_persist_and_hide_paths(tmp_path: Path, monkeypatch) -> None:
+    client = _client(tmp_path, monkeypatch)
+    job_id, directory = _write_job(tmp_path)
+    saved = client.put(
+        f"/api/jobs/{job_id}/review/lyrics",
+        json={"lyrics": [{"start": 0.4, "end": 2.2, "text": "第一句"}]},
+    )
+    assert saved.status_code == 200
+    payload = saved.json()
+    assert payload["lyrics"][0]["start"] == 0.4
+    assert payload["lyrics"][0]["end"] == 2.2
+    stored = json.loads((directory / "work" / "lyric_overrides.json").read_text(encoding="utf-8"))
+    assert stored["lyrics"][0]["end"] == 2.2
+    original = json.loads((directory / "work" / "lyrics.json").read_text(encoding="utf-8"))
+    assert original[0]["end"] == 1.4
+    again = client.get(f"/api/jobs/{job_id}/review").json()
+    assert again["lyrics"][0]["start"] == 0.4
+    dumped = json.dumps(again)
+    assert "F:/secret" not in dumped
+
+
+def test_review_replan_uses_cached_analysis(tmp_path: Path, monkeypatch) -> None:
+    from auto_amv.api.review import replan_review
+    from auto_amv.core.settings import get_settings
+    from auto_amv.jobs.store import JobStore
+
+    client = _client(tmp_path, monkeypatch)
+    job_id, directory = _write_job(tmp_path)
+    client.put(f"/api/jobs/{job_id}/review/beats", json={"manual_beat_times": [1.25]})
+    settings = get_settings()
+    store = JobStore(settings.jobs_dir)
+    record = store.get(job_id)
+    planned = replan_review(directory, config=settings.pipeline_config())
+    assert planned["clips"]
+    assert (directory / "work" / "scenes.json").exists()
+    assert (directory / "work" / "rhythm.json").exists()
+    public = client.get(f"/api/jobs/{job_id}/review")
+    assert public.status_code == 200
+    dumped = json.dumps(public.json())
+    assert "F:/secret" not in dumped
+    assert record["status"] == "succeeded"

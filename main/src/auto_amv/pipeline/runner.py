@@ -18,6 +18,7 @@ from auto_amv.pipeline.features import score_scenes
 from auto_amv.pipeline.refine import refine_edit
 from auto_amv.pipeline.lyrics import parse_lyrics, plain_lyric_alignment_mode
 from auto_amv.pipeline.oped import clip_scenes_to_window, detect_content_windows
+from auto_amv.pipeline.overrides import apply_job_overrides, apply_lyric_overrides, load_lyric_overrides
 from auto_amv.pipeline.probe import probe_media
 from auto_amv.pipeline.rhythm import analyze_rhythm
 from auto_amv.pipeline.scene_detector import detect_scenes
@@ -265,6 +266,7 @@ class PipelineRunner:
         runtime["audio_path"] = str(audio_path)
         self.config["runtime"] = runtime
         self._attach_review(work_dir)
+        videos, rhythm = apply_job_overrides(videos, rhythm, work_dir)
         with meter.measure("director"):
             plan = direct_edit(videos, rhythm, self.config, lyrics=lyrics)
         agent_trace = plan.pop("agent_trace", None)
@@ -364,9 +366,11 @@ class PipelineRunner:
             raise RuntimeError("review render is missing analysis cache")
         rhythm = json.loads(rhythm_path.read_text(encoding="utf-8"))
         videos = json.loads(scenes_path.read_text(encoding="utf-8"))
+        videos, rhythm = apply_job_overrides(videos, rhythm, work_dir)
         plan = json.loads(plan_path.read_text(encoding="utf-8"))
         lyrics_path = work_dir / "lyrics.json"
         lyrics = json.loads(lyrics_path.read_text(encoding="utf-8")) if lyrics_path.exists() else []
+        lyrics = apply_lyric_overrides(lyrics if isinstance(lyrics, list) else [], load_lyric_overrides(work_dir))
         plan = validate_edit(plan, videos, float(rhythm.get("duration") or plan.get("audio_duration") or 0.0))
         report(74, "依審核剪輯表重出成片")
         render_edit(

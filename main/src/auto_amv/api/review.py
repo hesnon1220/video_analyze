@@ -7,11 +7,28 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from auto_amv.pipeline.edit_schema import EditSchemaError, public_plan, validate_edit
+from auto_amv.pipeline.director import direct_edit
+from auto_amv.pipeline.edit_schema import ALLOWED_TRANSITIONS, EditSchemaError, public_plan, validate_edit
+from auto_amv.pipeline.overrides import (
+    ALLOWED_SECTION_LABELS,
+    apply_beat_overrides,
+    apply_lyric_overrides,
+    apply_scene_overrides,
+    apply_section_overrides,
+    fit_clip_speed,
+    fit_plan_speeds,
+    load_beat_overrides,
+    load_lyric_overrides,
+    load_scene_overrides,
+    load_section_overrides,
+    scene_catalog,
+)
 from auto_amv.pipeline.refine import filled_beat_times, replace_clip, resize_clip
+from auto_amv.pipeline.structure import section_at
 
 ALLOWED_MARKS = {"keep", "replace", "timing", "lyric", "note"}
 LONG_SECTIONS = {"intro", "outro", "inst", "bridge"}
+MIN_SECTION_SEC = 0.4
 _WRITE_LOCK = threading.Lock()
 
 
@@ -60,19 +77,25 @@ def load_rhythm(job_dir: Path) -> dict[str, Any]:
     rhythm = _read_json(work_dir(job_dir) / "rhythm.json")
     if not isinstance(rhythm, dict):
         raise ReviewError("找不到節奏分析，請先完成自動剪輯")
-    return rhythm
+    updated = apply_beat_overrides(rhythm, load_beat_overrides(work_dir(job_dir)))
+    return apply_section_overrides(updated, load_section_overrides(work_dir(job_dir)))
 
 
-def load_videos(job_dir: Path) -> list[dict[str, Any]]:
+def load_raw_videos(job_dir: Path) -> list[dict[str, Any]]:
     scenes = _read_json(work_dir(job_dir) / "scenes.json")
     if not isinstance(scenes, list) or not scenes:
         raise ReviewError("找不到鏡頭分析，請先完成自動剪輯")
     return scenes
 
 
+def load_videos(job_dir: Path) -> list[dict[str, Any]]:
+    return apply_scene_overrides(load_raw_videos(job_dir), load_scene_overrides(work_dir(job_dir)))
+
+
 def load_lyrics(job_dir: Path) -> list[dict[str, Any]]:
     lyrics = _read_json(work_dir(job_dir) / "lyrics.json")
-    return lyrics if isinstance(lyrics, list) else []
+    raw = lyrics if isinstance(lyrics, list) else []
+    return apply_lyric_overrides(raw, load_lyric_overrides(work_dir(job_dir)))
 
 
 def load_review_marks(job_dir: Path, job_id: str) -> dict[str, Any]:
@@ -118,21 +141,41 @@ def save_review_marks(job_dir: Path, job_id: str, incoming: dict[str, Any], clip
 
 def load_public_review(job_dir: Path, job_id: str) -> dict[str, Any]:
     plan = load_plan(job_dir)
+    raw_rhythm = _read_json(work_dir(job_dir) / "rhythm.json") or {}
     rhythm = load_rhythm(job_dir)
+    raw_videos = load_raw_videos(job_dir)
     videos = load_videos(job_dir)
     lyrics = load_lyrics(job_dir)
     marks = load_review_marks(job_dir, job_id)
+    beat_overrides = load_beat_overrides(work_dir(job_dir))
     duration = float(rhythm.get("duration") or plan.get("audio_duration") or 0.0)
     beat_interval = float(rhythm.get("beat_interval") or 0.0)
     if beat_interval <= 0 and rhythm.get("bpm"):
         beat_interval = 60.0 / float(rhythm["bpm"])
     mark_map = {int(item["index"]): item for item in marks.get("clips") or []}
+    raw_catalog = _scene_bounds(raw_videos)
+    catalog = _scene_bounds(videos)
+    auto_beats = filled_beat_times(raw_rhythm if isinstance(raw_rhythm, dict) else rhythm, duration)
+    manual_beats = [round(float(item), 3) for item in beat_overrides.get("manual_beat_times") or []]
+    removed_beats = [round(float(item), 3) for item in beat_overrides.get("removed_beat_times") or []]
+    override_beats = [round(float(item), 3) for item in beat_overrides.get("beat_times") or []]
+    if override_beats:
+        beat_times = override_beats
+    else:
+        kept_auto = [item for item in auto_beats if all(abs(item - gone) > 0.04 for gone in removed_beats)]
+        beat_times = sorted(set(kept_auto + manual_beats))
+    if not beat_times:
+        beat_times = auto_beats
     clips = []
     for clip in public_plan(plan).get("clips") or []:
         index = int(clip.get("index") or 0)
         start = float(clip.get("timeline_start") or 0.0)
         end = float(clip.get("timeline_end") or start)
         mark = mark_map.get(index) or {}
+        key = (str(clip.get("video_id") or ""), int(clip.get("scene_id") or 0))
+        bounds = catalog.get(key) or {}
+        origin = raw_catalog.get(key) or bounds
+        section = section_at(rhythm.get("sections") or [], start) or {}
         clips.append(
             {
                 **clip,
@@ -140,6 +183,11 @@ def load_public_review(job_dir: Path, job_id: str) -> dict[str, Any]:
                 "marks": mark.get("marks") or [],
                 "comment": mark.get("comment") or "",
                 "locked": bool(mark.get("locked")),
+                "section": section.get("label") or clip.get("section"),
+                "scene_start": bounds.get("start_time"),
+                "scene_end": bounds.get("end_time"),
+                "origin_scene_start": origin.get("start_time"),
+                "origin_scene_end": origin.get("end_time"),
             }
         )
     payload = {
@@ -147,7 +195,10 @@ def load_public_review(job_dir: Path, job_id: str) -> dict[str, Any]:
         "bpm": rhythm.get("bpm") or plan.get("bpm"),
         "duration": duration,
         "beat_interval": round(beat_interval, 3) if beat_interval else None,
-        "beat_times": filled_beat_times(rhythm, duration),
+        "beat_times": beat_times,
+        "auto_beat_times": auto_beats,
+        "manual_beat_times": manual_beats,
+        "removed_beat_times": removed_beats,
         "onset_times": [round(float(item), 3) for item in rhythm.get("onset_times") or []],
         "sections": [
             {"start": item.get("start"), "end": item.get("end"), "label": item.get("label")}
@@ -160,6 +211,7 @@ def load_public_review(job_dir: Path, job_id: str) -> dict[str, Any]:
         ],
         "marks_updated_at": marks.get("updated_at"),
         "unused_scene_count": len(_unused_scenes(plan, videos)),
+        "scene_overrides": load_scene_overrides(work_dir(job_dir)),
     }
     dumped = json.dumps(payload)
     if "video_path" in dumped or ":\\" in dumped or "/app/" in dumped:
@@ -182,7 +234,7 @@ def list_candidates(job_dir: Path, index: int) -> dict[str, Any]:
         key = (scene["video_id"], int(scene["scene_id"]))
         if key in used and key != current_key:
             continue
-        if scene["duration"] + 0.05 < need:
+        if scene["duration"] + 0.05 < need * 0.85:
             continue
         items.append(
             {
@@ -273,6 +325,7 @@ def apply_review_edits(
         raise ReviewError("剪輯修改格式無效")
     frozen = locked or set()
     clip_count = len(updated.get("clips") or [])
+    preferred: set[int] = set()
     try:
         for item in edits:
             if not isinstance(item, dict) or item.get("index") is None:
@@ -295,7 +348,34 @@ def apply_review_edits(
                     str(item["video_id"]),
                     int(item["scene_id"]),
                 )
+            clips = [dict(clip) for clip in updated.get("clips") or []]
+            if index < 0 or index >= len(clips):
+                raise ReviewError("片段超出範圍")
+            clip = dict(clips[index])
+            trimmed = False
+            if item.get("source_start") is not None:
+                clip["source_start"] = float(item["source_start"])
+                trimmed = True
+            if item.get("source_duration") is not None:
+                clip["source_duration"] = float(item["source_duration"])
+                trimmed = True
+            elif item.get("source_end") is not None:
+                clip["source_duration"] = float(item["source_end"]) - float(clip.get("source_start") or 0.0)
+                trimmed = True
+            if item.get("transition") is not None:
+                transition = str(item.get("transition") or "cut").strip().lower() or "cut"
+                if transition not in ALLOWED_TRANSITIONS:
+                    raise ReviewError("不支援的轉場")
+                clip["transition"] = transition
+            clips[index] = clip
+            updated["clips"] = clips
+            if trimmed:
+                preferred.add(index)
         duration = float(rhythm.get("duration") or updated.get("audio_duration") or 0.0)
+        try:
+            updated = fit_plan_speeds(updated, videos, config=config, prefer_indexes=preferred)
+        except ValueError as exc:
+            raise ReviewError(_public_schema_error(str(exc))) from exc
         validated = validate_edit(updated, videos, duration)
         _assert_hold_ranges(validated, config)
         _assert_continuous(validated, duration)
@@ -400,8 +480,342 @@ def _public_schema_error(text: str) -> str:
         ("on-screen text", "畫面文字太多，不適合當正片"),
         ("static scene", "這個鏡頭動作太小"),
         ("out of range", "片段超出範圍"),
+        ("playback rate", "變速超出 85% 到 110%"),
+        ("speed range", "來源長度不夠，請換畫面"),
     )
     for needle, message in mapping:
         if needle in lowered:
             return message
     return "剪輯表未通過驗證"
+
+
+def _scene_bounds(videos: list[dict[str, Any]]) -> dict[tuple[str, int], dict[str, float]]:
+    catalog: dict[tuple[str, int], dict[str, float]] = {}
+    for video in videos:
+        video_id = str(video.get("id") or "")
+        for scene in video.get("scenes") or []:
+            start = float(scene.get("start_time") or 0.0)
+            end = float(scene.get("end_time") or start)
+            catalog[(video_id, int(scene.get("id") or 0))] = {"start_time": start, "end_time": end}
+    return catalog
+
+
+def _write_plan(job_dir: Path, updated: dict[str, Any]) -> None:
+    work = work_dir(job_dir)
+    current_path = work / "edit_decision.json"
+    backup_path = work / "edit_decision.review.bak.json"
+    if current_path.exists() and not backup_path.exists():
+        backup_path.write_text(current_path.read_text(encoding="utf-8"), encoding="utf-8")
+    _write_json(current_path, updated)
+
+
+def save_review_scenes(job_dir: Path, job_id: str, incoming: dict[str, Any], config: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    plan = load_plan(job_dir)
+    raw_videos = load_raw_videos(job_dir)
+    origin = _scene_bounds(raw_videos)
+    current_overrides = {
+        (item["video_id"], int(item["scene_id"])): dict(item) for item in load_scene_overrides(work_dir(job_dir))
+    }
+    clips = [dict(item) for item in plan.get("clips") or []]
+    preferred: set[int] = set()
+    for item in incoming.get("scenes") or []:
+        if not isinstance(item, dict):
+            raise ReviewError("場景裁切格式無效")
+        key = (str(item.get("video_id") or ""), int(item.get("scene_id") or 0))
+        bounds = origin.get(key)
+        if bounds is None:
+            raise ReviewError("找不到這個來源鏡頭")
+        start = max(bounds["start_time"], float(item.get("start_time") or bounds["start_time"]))
+        end = min(bounds["end_time"], float(item.get("end_time") or bounds["end_time"]))
+        if end - start < 0.4:
+            raise ReviewError("裁切後的鏡頭太短")
+        current_overrides[key] = {
+            "video_id": key[0],
+            "scene_id": key[1],
+            "start_time": round(start, 3),
+            "end_time": round(end, 3),
+        }
+    for item in incoming.get("clips") or []:
+        if not isinstance(item, dict) or item.get("index") is None:
+            raise ReviewError("來源裁切缺少片段編號")
+        index = int(item["index"])
+        if index < 0 or index >= len(clips):
+            raise ReviewError("片段超出範圍")
+        clip = clips[index]
+        key = (str(clip.get("video_id") or ""), int(clip.get("scene_id") or 0))
+        bounds = origin.get(key)
+        if bounds is None:
+            raise ReviewError("找不到這個來源鏡頭")
+        source_start = float(item.get("source_start") if item.get("source_start") is not None else clip.get("source_start") or 0.0)
+        if item.get("source_end") is not None:
+            source_end = float(item["source_end"])
+        elif item.get("source_duration") is not None:
+            source_end = source_start + float(item["source_duration"])
+        else:
+            source_end = source_start + float(clip.get("source_duration") or 0.0)
+        source_start = max(bounds["start_time"], source_start)
+        source_end = min(bounds["end_time"], source_end)
+        if source_end - source_start < 0.2:
+            raise ReviewError("裁切後的來源太短")
+        previous_start = float(clip["source_start"]) if clip.get("source_start") is not None else source_start
+        previous_end = previous_start + float(clip.get("source_duration") or 0.0)
+        override = current_overrides.get(key) or {
+            "video_id": key[0],
+            "scene_id": key[1],
+            "start_time": bounds["start_time"],
+            "end_time": bounds["end_time"],
+        }
+        if source_start > previous_start + 0.02:
+            override["start_time"] = round(max(float(override["start_time"]), source_start), 3)
+        if source_end < previous_end - 0.02:
+            override["end_time"] = round(min(float(override["end_time"]), source_end), 3)
+        if float(override["end_time"]) - float(override["start_time"]) < 0.4:
+            raise ReviewError("裁切後的鏡頭太短")
+        current_overrides[key] = override
+        clip["source_start"] = round(source_start, 3)
+        clip["source_duration"] = round(source_end - source_start, 3)
+        clips[index] = clip
+        preferred.add(index)
+    payload = {
+        "job_id": job_id,
+        "scenes": sorted(current_overrides.values(), key=lambda item: (item["video_id"], int(item["scene_id"]))),
+    }
+    _write_json(work_dir(job_dir) / "scene_overrides.json", payload)
+    videos = apply_scene_overrides(raw_videos, payload["scenes"])
+    updated = dict(plan)
+    updated["clips"] = clips
+    rhythm = load_rhythm(job_dir)
+    duration = float(rhythm.get("duration") or updated.get("audio_duration") or 0.0)
+    try:
+        updated = fit_plan_speeds(updated, videos, config=config, prefer_indexes=preferred)
+        validated = validate_edit(updated, videos, duration)
+        _assert_hold_ranges(validated, config)
+        _assert_continuous(validated, duration)
+    except (EditSchemaError, ValueError) as exc:
+        raise ReviewError(_public_schema_error(str(exc)) if not any("\u4e00" <= char <= "\u9fff" for char in str(exc)) else str(exc)) from exc
+    _write_plan(job_dir, validated)
+    return validated
+
+
+def _clean_beat_stamps(stamps: Any, duration: float) -> list[float]:
+    if not isinstance(stamps, list):
+        raise ReviewError("拍點格式無效")
+    cleaned: list[float] = []
+    for item in stamps:
+        stamp = round(float(item), 3)
+        if stamp <= 0.04 or (duration and stamp >= duration - 0.04):
+            continue
+        if duration and (stamp < 0 or stamp > duration):
+            raise ReviewError("拍點超出歌曲長度")
+        if all(abs(stamp - existing) > 0.04 for existing in cleaned):
+            cleaned.append(stamp)
+    cleaned.sort()
+    return cleaned
+
+
+def _near_any(stamp: float, values: list[float], gap: float = 0.04) -> bool:
+    return any(abs(stamp - item) <= gap for item in values)
+
+
+def save_review_beats(job_dir: Path, job_id: str, incoming: dict[str, Any]) -> dict[str, Any]:
+    raw_rhythm = _read_json(work_dir(job_dir) / "rhythm.json")
+    if not isinstance(raw_rhythm, dict):
+        raise ReviewError("找不到節奏分析，請先完成自動剪輯")
+    duration = float(raw_rhythm.get("duration") or 0.0)
+    auto_beats = filled_beat_times(raw_rhythm, duration)
+    previous = load_beat_overrides(work_dir(job_dir))
+    provided = incoming.get("beat_times") or []
+    manuals = incoming.get("manual_beat_times")
+    if provided:
+        beat_times = _clean_beat_stamps(provided, duration)
+        manual = [item for item in beat_times if not _near_any(item, auto_beats)]
+        removed = [item for item in auto_beats if not _near_any(item, beat_times)]
+    else:
+        if manuals is None:
+            manuals = []
+        manual = _clean_beat_stamps(manuals, duration)
+        manual = [item for item in manual if not _near_any(item, auto_beats)]
+        removed = [round(float(item), 3) for item in previous.get("removed_beat_times") or []]
+        kept_auto = [item for item in auto_beats if not _near_any(item, removed)]
+        beat_times = sorted(set(kept_auto + manual))
+    payload = {
+        "job_id": job_id,
+        "auto_beat_times": auto_beats,
+        "manual_beat_times": manual,
+        "removed_beat_times": removed,
+        "beat_times": beat_times,
+    }
+    _write_json(work_dir(job_dir) / "beat_overrides.json", payload)
+    return payload
+
+
+def _normalize_sections(sections: Any, duration: float) -> list[dict[str, Any]]:
+    if not isinstance(sections, list) or not sections:
+        raise ReviewError("段落格式無效")
+    cleaned = []
+    for item in sections:
+        if not isinstance(item, dict):
+            raise ReviewError("段落格式無效")
+        label = str(item.get("label") or "verse")
+        if label not in ALLOWED_SECTION_LABELS:
+            raise ReviewError("段落類型無效")
+        start = max(0.0, float(item.get("start") or 0.0))
+        end = float(item.get("end") or start)
+        if duration:
+            start = min(start, duration)
+            end = min(max(end, start), duration)
+        if end - start < MIN_SECTION_SEC:
+            raise ReviewError("段落太短")
+        cleaned.append({"start": start, "end": end, "label": label})
+    cleaned.sort(key=lambda item: item["start"])
+    cleaned[0]["start"] = 0.0
+    if duration:
+        cleaned[-1]["end"] = duration
+    for index in range(1, len(cleaned)):
+        previous = cleaned[index - 1]
+        current = cleaned[index]
+        boundary = round((previous["end"] + current["start"]) / 2, 3)
+        if boundary - previous["start"] < MIN_SECTION_SEC or current["end"] - boundary < MIN_SECTION_SEC:
+            raise ReviewError("段落範圍重疊或留空")
+        previous["end"] = boundary
+        current["start"] = boundary
+    for item in cleaned:
+        item["start"] = round(float(item["start"]), 3)
+        item["end"] = round(float(item["end"]), 3)
+    return cleaned
+
+
+def save_review_lyrics(job_dir: Path, job_id: str, incoming: dict[str, Any]) -> dict[str, Any]:
+    raw = _read_json(work_dir(job_dir) / "lyrics.json")
+    original = raw if isinstance(raw, list) else []
+    incoming_lyrics = incoming.get("lyrics")
+    if not isinstance(incoming_lyrics, list):
+        raise ReviewError("歌詞格式無效")
+    duration = 0.0
+    raw_rhythm = _read_json(work_dir(job_dir) / "rhythm.json")
+    if isinstance(raw_rhythm, dict):
+        duration = float(raw_rhythm.get("duration") or 0.0)
+    cleaned = []
+    for index, item in enumerate(incoming_lyrics):
+        if not isinstance(item, dict):
+            raise ReviewError("歌詞格式無效")
+        start = max(0.0, float(item.get("start") or 0.0))
+        end = float(item.get("end") or start)
+        if duration:
+            start = min(start, duration)
+            end = min(max(end, start + 0.2), duration)
+        if end - start < 0.2:
+            raise ReviewError("歌詞太短")
+        text = str(item.get("text") or "")
+        if not text and index < len(original) and isinstance(original[index], dict):
+            text = str(original[index].get("text") or "")
+        cleaned.append({"start": round(start, 3), "end": round(end, 3), "text": text})
+    payload = {"job_id": job_id, "lyrics": cleaned}
+    _write_json(work_dir(job_dir) / "lyric_overrides.json", payload)
+    return payload
+
+
+def save_review_sections(job_dir: Path, job_id: str, incoming: dict[str, Any]) -> dict[str, Any]:
+    raw_rhythm = _read_json(work_dir(job_dir) / "rhythm.json")
+    if not isinstance(raw_rhythm, dict):
+        raise ReviewError("找不到節奏分析，請先完成自動剪輯")
+    duration = float(raw_rhythm.get("duration") or 0.0)
+    sections = _normalize_sections(incoming.get("sections") or [], duration)
+    payload = {"job_id": job_id, "sections": sections}
+    _write_json(work_dir(job_dir) / "section_overrides.json", payload)
+    return payload
+
+
+def replan_review(job_dir: Path, config: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    previous = load_plan(job_dir)
+    videos = load_videos(job_dir)
+    rhythm = load_rhythm(job_dir)
+    lyrics = load_lyrics(job_dir)
+    locked = locked_indexes(job_dir)
+    runtime_config = dict(config or {})
+    runtime_config["review"] = {
+        "clips": load_review_marks(job_dir, job_dir.name).get("clips") or [],
+        "locked": sorted(locked),
+    }
+    try:
+        planned = direct_edit(videos, rhythm, runtime_config, lyrics=lyrics, allow_llm=False)
+    except (EditSchemaError, ValueError) as exc:
+        raise ReviewError(_public_schema_error(str(exc))) from exc
+    clips = [dict(item) for item in planned.get("clips") or []]
+    previous_clips = previous.get("clips") or []
+    if locked and len(clips) != len(previous_clips):
+        raise ReviewError("鎖定片段與新拍點衝突，請先解鎖")
+    for index in locked:
+        if index < 0 or index >= len(previous_clips) or index >= len(clips):
+            raise ReviewError("鎖定片段與新拍點衝突，請先解鎖")
+        clips[index] = dict(previous_clips[index])
+    planned["clips"] = clips
+    planned = _replace_unfit_clips(planned, videos, runtime_config, locked)
+    duration = float(rhythm.get("duration") or planned.get("audio_duration") or 0.0)
+    try:
+        planned = fit_plan_speeds(planned, videos, config=runtime_config)
+        validated = validate_edit(planned, videos, duration)
+        _assert_hold_ranges(validated, runtime_config)
+        _assert_continuous(validated, duration)
+    except (EditSchemaError, ValueError, ReviewError) as exc:
+        if isinstance(exc, ReviewError):
+            raise
+        raise ReviewError(_public_schema_error(str(exc))) from exc
+    _write_plan(job_dir, validated)
+    return validated
+
+
+def _replace_unfit_clips(
+    plan: dict[str, Any],
+    videos: list[dict[str, Any]],
+    config: Optional[dict[str, Any]],
+    locked: set[int],
+) -> dict[str, Any]:
+    updated = dict(plan)
+    clips = [dict(item) for item in updated.get("clips") or []]
+    catalog = scene_catalog(videos)
+    used = {(str(clip.get("video_id")), int(clip.get("scene_id") or 0)) for clip in clips}
+    unused = _unused_scenes({"clips": clips}, videos)
+    unused.sort(key=lambda item: -float(item["duration"]))
+    for index, clip in enumerate(clips):
+        key = (str(clip.get("video_id")), int(clip.get("scene_id") or 0))
+        scene = catalog.get(key)
+        try:
+            if scene is None:
+                raise ValueError("unknown scene")
+            fit_clip_speed(clip, clips, index, scene, config=config)
+            continue
+        except ValueError:
+            pass
+        if index in locked:
+            raise ReviewError("鎖定片段來源長度不夠，請先解鎖")
+        need = float(clip["timeline_end"]) - float(clip["timeline_start"])
+        replacement = None
+        for candidate in unused:
+            candidate_key = (candidate["video_id"], int(candidate["scene_id"]))
+            if candidate_key in used:
+                continue
+            if float(candidate["duration"]) + 0.05 < need * 0.85:
+                continue
+            replacement = candidate
+            break
+        if replacement is None:
+            raise ReviewError("來源長度不夠，請換畫面")
+        used.discard(key)
+        used.add((replacement["video_id"], int(replacement["scene_id"])))
+        replaced = replace_clip(
+            {**updated, "clips": clips},
+            videos,
+            index,
+            replacement["video_id"],
+            int(replacement["scene_id"]),
+        )
+        clips = [dict(item) for item in replaced.get("clips") or []]
+        unused = [
+            item
+            for item in unused
+            if not (item["video_id"] == replacement["video_id"] and int(item["scene_id"]) == int(replacement["scene_id"]))
+        ]
+    updated["clips"] = clips
+    return updated
+

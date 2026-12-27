@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
+from auto_amv.pipeline.overrides import SPEED_MAX, SPEED_MIN
 from auto_amv.pipeline.similarity import scenes_are_duplicate
 
 ALLOWED_TRANSITIONS = {"cut", "fade", "flash", "dissolve"}
@@ -95,6 +96,10 @@ def validate_edit(
         if transition not in ALLOWED_TRANSITIONS:
             raise EditSchemaError("unsupported transition")
 
+        playback_rate = float(clip.get("playback_rate") or 1.0)
+        if playback_rate < SPEED_MIN - 0.001 or playback_rate > SPEED_MAX + 0.001:
+            raise EditSchemaError("playback rate is outside the allowed range")
+
         cleaned.append(
             {
                 **clip,
@@ -106,6 +111,7 @@ def validate_edit(
                 "scene_id": scene_id,
                 "source_start": round(max(source_start, 0.0), 3),
                 "source_duration": round(source_duration, 3),
+                "playback_rate": round(playback_rate, 4),
                 "transition": transition,
                 "section": str(clip.get("section") or ""),
                 "caption": str(clip.get("caption") or ""),
@@ -134,6 +140,7 @@ def public_plan(plan: dict[str, Any]) -> dict[str, Any]:
                 "scene_id": clip.get("scene_id"),
                 "source_start": clip.get("source_start"),
                 "source_duration": clip.get("source_duration"),
+                "playback_rate": clip.get("playback_rate") or 1.0,
                 "transition": clip.get("transition") or "cut",
                 "section": clip.get("section") or "",
                 "caption": clip.get("caption") or "",

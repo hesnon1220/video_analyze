@@ -20,7 +20,12 @@ from auto_amv.api.review import (
     load_public_review,
     preview_review_plan,
     public_review_error,
+    replan_review,
+    save_review_beats,
+    save_review_lyrics,
+    save_review_sections,
     save_review_marks,
+    save_review_scenes,
 )
 from auto_amv.api.security import (
     AccessControlMiddleware,
@@ -102,10 +107,55 @@ class ReviewEditItem(BaseModel):
     timeline_end: Optional[float] = None
     video_id: Optional[str] = Field(default=None, max_length=40)
     scene_id: Optional[int] = None
+    source_start: Optional[float] = None
+    source_duration: Optional[float] = None
+    source_end: Optional[float] = None
+    transition: Optional[str] = Field(default=None, max_length=20)
 
 
 class ReviewEditRequest(BaseModel):
     clips: list[ReviewEditItem] = Field(default_factory=list)
+
+
+class ReviewSceneItem(BaseModel):
+    video_id: Optional[str] = Field(default=None, max_length=40)
+    scene_id: Optional[int] = None
+    start_time: Optional[float] = None
+    end_time: Optional[float] = None
+    index: Optional[int] = None
+    source_start: Optional[float] = None
+    source_duration: Optional[float] = None
+    source_end: Optional[float] = None
+
+
+class ReviewScenesRequest(BaseModel):
+    scenes: list[ReviewSceneItem] = Field(default_factory=list)
+    clips: list[ReviewSceneItem] = Field(default_factory=list)
+
+
+class ReviewBeatsRequest(BaseModel):
+    beat_times: list[float] = Field(default_factory=list)
+    manual_beat_times: list[float] = Field(default_factory=list)
+
+
+class ReviewSongSectionItem(BaseModel):
+    start: float
+    end: float
+    label: str = Field(default="verse", max_length=20)
+
+
+class ReviewSongSectionsRequest(BaseModel):
+    sections: list[ReviewSongSectionItem] = Field(default_factory=list)
+
+
+class ReviewLyricItem(BaseModel):
+    start: float
+    end: float
+    text: str = Field(default="", max_length=200)
+
+
+class ReviewLyricsRequest(BaseModel):
+    lyrics: list[ReviewLyricItem] = Field(default_factory=list)
 
 
 def _video_meta(path) -> dict[str, object]:
@@ -638,6 +688,62 @@ def create_app() -> FastAPI:
             status="queued",
             progress=0,
             message="審核重渲染已排隊",
+            error=None,
+            inputs=inputs,
+        )
+        worker.submit(job_id)
+        return store.get(job_id)
+
+    @app.put("/api/jobs/{job_id}/review/scenes")
+    def put_review_scenes(job_id: str, payload: ReviewScenesRequest) -> dict[str, object]:
+        record, directory = _review_record(job_id)
+        try:
+            save_review_scenes(directory, job_id, payload.model_dump(), config=_review_config(record))
+            return load_public_review(directory, job_id)
+        except ReviewError as exc:
+            raise HTTPException(status_code=400, detail=public_review_error(exc)) from exc
+
+    @app.put("/api/jobs/{job_id}/review/beats")
+    def put_review_beats(job_id: str, payload: ReviewBeatsRequest) -> dict[str, object]:
+        _record, directory = _review_record(job_id)
+        try:
+            save_review_beats(directory, job_id, payload.model_dump())
+            return load_public_review(directory, job_id)
+        except ReviewError as exc:
+            raise HTTPException(status_code=400, detail=public_review_error(exc)) from exc
+
+    @app.put("/api/jobs/{job_id}/review/lyrics")
+    def put_review_lyrics(job_id: str, payload: ReviewLyricsRequest) -> dict[str, object]:
+        _record, directory = _review_record(job_id)
+        try:
+            save_review_lyrics(directory, job_id, payload.model_dump())
+            return load_public_review(directory, job_id)
+        except ReviewError as exc:
+            raise HTTPException(status_code=400, detail=public_review_error(exc)) from exc
+
+    @app.put("/api/jobs/{job_id}/review/sections")
+    def put_review_sections(job_id: str, payload: ReviewSongSectionsRequest) -> dict[str, object]:
+        _record, directory = _review_record(job_id)
+        try:
+            save_review_sections(directory, job_id, payload.model_dump())
+            return load_public_review(directory, job_id)
+        except ReviewError as exc:
+            raise HTTPException(status_code=400, detail=public_review_error(exc)) from exc
+
+    @app.post("/api/jobs/{job_id}/review/replan")
+    def post_review_replan(job_id: str) -> dict[str, object]:
+        record, directory = _review_record(job_id)
+        try:
+            replan_review(directory, config=_review_config(record))
+        except ReviewError as exc:
+            raise HTTPException(status_code=400, detail=public_review_error(exc)) from exc
+        inputs = dict(record.get("inputs") or {})
+        inputs["review_render"] = True
+        store.update(
+            job_id,
+            status="queued",
+            progress=0,
+            message="審核重排已排隊",
             error=None,
             inputs=inputs,
         )

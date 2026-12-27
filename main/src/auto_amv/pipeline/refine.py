@@ -354,7 +354,7 @@ def _best_replacement(
             continue
         if key == (str(current["video_id"]), int(current["scene_id"])):
             continue
-        if scene["scene_duration"] + 0.05 < need:
+        if scene["scene_duration"] + 0.05 < need * 0.85:
             continue
         if _repeats(scene, clips, index, config):
             continue
@@ -387,12 +387,15 @@ def _clip_from_scene(clip: dict[str, Any], scene: dict[str, Any]) -> dict[str, A
     window_end = float(scene.get("window_end") or scene["end_time"])
     if source_start + need > window_end:
         source_start = max(float(scene.get("window_start") or 0.0), window_end - need)
+    available = max(0.2, min(float(scene["end_time"]), window_end) - source_start)
+    source_duration = need if available + 0.04 >= need else available
     updated = dict(clip)
     updated["video_id"] = scene["video_id"]
     updated["video_path"] = scene["video_path"]
     updated["scene_id"] = int(scene["scene_id"])
     updated["source_start"] = round(max(source_start, 0.0), 3)
-    updated["source_duration"] = round(need, 3)
+    updated["source_duration"] = round(source_duration, 3)
+    updated["playback_rate"] = 1.0 if source_duration + 0.04 >= need else round(source_duration / need, 4)
     updated["window_start"] = scene.get("window_start")
     updated["window_end"] = scene.get("window_end")
     updated["caption"] = scene.get("caption") or ""

@@ -332,11 +332,15 @@ def _render_clip(
 ) -> None:
     body_duration = body_frames / float(fps)
     head_sec = head_frames / float(fps)
+    tail_sec = tail_frames / float(fps)
     extract_start = max(0.0, float(clip["source_start"]) - head_sec)
     frame_count = head_frames + body_frames + tail_frames
-    output_duration = frame_count / float(fps)
     clip_vf = _clip_filter(vf, clip, body_duration)
-    source_take = output_duration + (3.0 / float(fps))
+    playback_rate = float(clip.get("playback_rate") or 1.0)
+    source_body = float(clip.get("source_duration") or body_duration)
+    if abs(playback_rate - 1.0) > 0.001:
+        clip_vf = f"{clip_vf},setpts=PTS/{playback_rate:.4f},fps={_fps_text(fps)}"
+    source_take = head_sec + source_body + tail_sec + (3.0 / float(fps))
     run_command(
         [
             "ffmpeg",
