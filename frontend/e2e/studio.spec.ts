@@ -130,5 +130,32 @@ test("review page lists finished films without crowding studio", async ({ page }
   if (await timeline.count()) {
     await expect(timeline).toBeVisible();
     await expect(page.getByTestId("review-inspector")).toBeVisible();
+    await expect(page.getByTestId("review-beats")).toBeVisible();
+    await expect(page.getByTestId("review-transitions")).toBeVisible();
+    await expect(page.getByTestId("review-beat-edit")).toBeVisible();
+    await expect(page.getByTestId("review-zoom")).toBeVisible();
+    await expect(page.getByTestId("review-timeline")).toContainText("段落");
+    await expect(page.getByTestId("review-timeline")).toContainText("拍點");
+    await expect(page.getByTestId("review-timeline")).toContainText("轉場");
+    await expect(page.getByTestId("review-timeline")).toContainText("歌詞");
+    await expect(page.getByTestId("review-lyrics")).toBeVisible();
+    await expect(page.getByTestId("review-ops")).toBeVisible();
+    await expect(page.getByTestId("review-followup")).toBeVisible();
+    await expect(page.getByTestId("review-finish")).toBeVisible();
+    await expect(page.getByTestId("review-save-lyrics")).toBeVisible();
   }
+});
+
+test("sidebar can collapse and shows a status list", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.getByTestId("status-list")).toBeVisible();
+  await expect(page.getByTestId("status-list")).toContainText("後端");
+  await expect(page.getByTestId("status-list")).toContainText("FFmpeg");
+  await page.getByTestId("sidebar-toggle").click();
+  await expect(page.getByTestId("status-summary")).toBeVisible();
+  await expect(page.getByTestId("nav-studio")).toHaveText("工");
+  await page.reload();
+  await expect(page.getByTestId("status-summary")).toBeVisible();
+  await page.getByTestId("sidebar-toggle").click();
+  await expect(page.getByTestId("status-list")).toBeVisible();
 });

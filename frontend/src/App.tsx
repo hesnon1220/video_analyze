@@ -21,6 +21,7 @@ import {
   fetchJobs,
   fetchSession,
   fetchStyles,
+  HealthPayload,
   login,
   retryJob,
 } from "./api";
@@ -103,8 +104,9 @@ export default function App() {
   const [history, setHistory] = useState<JobRecord[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [health, setHealth] = useState("檢查後端中…");
-  const [capabilityNote, setCapabilityNote] = useState("角色選鏡可用畫面中心特徵；人聲分析預設用語音頻帶。");
+  const [healthPayload, setHealthPayload] = useState<HealthPayload | null>(null);
+  const [backendState, setBackendState] = useState("檢查中");
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => window.localStorage.getItem("amv.sidebar.collapsed") === "1");
   const [authRequired, setAuthRequired] = useState(false);
   const [authenticated, setAuthenticated] = useState(true);
   const [tokenInput, setTokenInput] = useState("");
@@ -155,31 +157,20 @@ export default function App() {
   useEffect(() => {
     fetchHealth()
       .then((payload) => {
-        setHealth(payload.ffmpeg ? "後端與 FFmpeg 已就緒" : "後端已啟動，但找不到 FFmpeg");
+        setHealthPayload(payload);
+        setBackendState("已就緒");
         setAuthRequired(Boolean(payload.auth_required));
         setMaxVideos(payload.limits?.max_videos || 48);
         setMaxUploadMb(payload.limits?.max_upload_mb || 2048);
         setMaxBatchVideos(payload.limits?.max_videos_per_batch || 4);
         setMaxBatchMb(payload.limits?.max_batch_upload_mb || 800);
         setMaxBatchDuration(payload.limits?.max_batch_duration_sec || 3000);
-        const caps = payload.capabilities || {};
-        const yolo = caps.yolo ? "YOLO 可用" : "YOLO 未安裝，改用畫面中心特徵";
-        const demucs = caps.demucs ? "Demucs 可用" : "Demucs 未安裝，改用語音頻帶";
-        const device = payload.resources?.gpu_enabled
-          ? "GPU 運算開啟"
-          : caps.cuda
-            ? "GPU 可用，目前用 CPU"
-            : "目前使用 CPU";
-        const workers = payload.resources?.worker_threads
-          ? `${payload.resources.worker_threads} 緒`
-          : "處理緒自動";
-        if (caps.demucs) setUseVocals(true);
-        const shots = caps.transnet ? "TransNetV2 可用" : "鏡頭切割改用直方圖加幀差";
-        const beats = caps.beat_this ? "Beat This! 可用" : "拍點改用 librosa";
-        const structure = caps.songformer ? "SongFormer 可用" : "段落改用能量與人聲曲線";
-        setCapabilityNote(`${yolo} · ${demucs} · ${device} · ${workers} · ${shots} · ${beats} · ${structure}`);
+        if (payload.capabilities?.demucs) setUseVocals(true);
       })
-      .catch(() => setHealth("後端重新連線中"));
+      .catch(() => {
+        setHealthPayload(null);
+        setBackendState("重新連線中");
+      });
     fetchSession()
       .then((payload) => {
         setAuthRequired(payload.auth_required);
@@ -204,9 +195,13 @@ export default function App() {
     const timer = window.setInterval(() => {
       fetchHealth()
         .then((payload) => {
-          setHealth(payload.ffmpeg ? "後端與 FFmpeg 已就緒" : "後端已啟動，但找不到 FFmpeg");
+          setHealthPayload(payload);
+          setBackendState("已就緒");
         })
-        .catch(() => setHealth("後端重新連線中"));
+        .catch(() => {
+          setHealthPayload(null);
+          setBackendState("重新連線中");
+        });
     }, 3000);
     return () => window.clearInterval(timer);
   }, []);
@@ -226,7 +221,7 @@ export default function App() {
           }
         }
       } catch {
-        setHealth("後端重新連線中");
+        setBackendState("重新連線中");
         setError("後端暫時中斷，正在重新連線。恢復後會繼續這次工作。");
       }
     }, 1200);
@@ -426,18 +421,45 @@ export default function App() {
   }
 
   const navItems = [
-    { id: "studio" as const, label: "工作室", testId: "nav-studio" },
-    { id: "jobs" as const, label: "工作進度", testId: "nav-jobs" },
-    { id: "review" as const, label: "人工審核", testId: "nav-review" },
-    { id: "settings" as const, label: "設定", testId: "nav-settings" },
+    { id: "studio" as const, label: "工作室", short: "工", testId: "nav-studio" },
+    { id: "jobs" as const, label: "工作進度", short: "進", testId: "nav-jobs" },
+    { id: "review" as const, label: "人工審核", short: "審", testId: "nav-review" },
+    { id: "settings" as const, label: "設定", short: "設", testId: "nav-settings" },
+  ];
+  const caps = healthPayload?.capabilities || {};
+  const resources = healthPayload?.resources || {};
+  const statusRows = [
+    { label: "後端", value: backendState },
+    { label: "FFmpeg", value: healthPayload ? (healthPayload.ffmpeg ? "可用" : "找不到") : "—" },
+    { label: "YOLO", value: caps.yolo ? "可用" : "改用畫面中心" },
+    { label: "Demucs", value: caps.demucs ? "可用" : "改用語音頻帶" },
+    {
+      label: "GPU",
+      value: resources.gpu_enabled ? "運算開啟" : caps.cuda ? "可用未開" : "無 CUDA",
+    },
+    { label: "處理緒", value: resources.worker_threads ? `${resources.worker_threads} 緒` : "自動" },
+    { label: "鏡頭切割", value: caps.transnet ? "TransNetV2" : "直方圖加幀差" },
+    { label: "拍點", value: caps.beat_this ? "Beat This!" : "librosa" },
+    { label: "段落", value: caps.songformer ? "SongFormer" : "能量與人聲曲線" },
   ];
 
+  function toggleSidebar() {
+    setSidebarCollapsed((current) => {
+      const next = !current;
+      window.localStorage.setItem("amv.sidebar.collapsed", next ? "1" : "0");
+      return next;
+    });
+  }
+
   return (
-    <div className="shell">
-      <aside className="sidebar">
+    <div className={sidebarCollapsed ? "shell collapsed" : "shell"}>
+      <aside className={sidebarCollapsed ? "sidebar collapsed" : "sidebar"}>
         <div className="sidebar-brand">
           <p className="eyebrow">AUTO AMV STUDIO</p>
           <h1>自動剪歌姬</h1>
+          <button type="button" className="sidebar-toggle" data-testid="sidebar-toggle" onClick={toggleSidebar}>
+            {sidebarCollapsed ? "展開" : "收起"}
+          </button>
         </div>
         {authenticated ? (
           <nav className="sidebar-nav" aria-label="主要分頁">
@@ -447,6 +469,7 @@ export default function App() {
                 type="button"
                 data-testid={item.testId}
                 className={page === item.id ? "active" : ""}
+                title={item.label}
                 onClick={() => {
                   if (page === "review" && item.id !== "review") {
                     const dirty = document.querySelector("[data-review-dirty='1']");
@@ -455,14 +478,26 @@ export default function App() {
                   setPage(item.id);
                 }}
               >
-                {item.label}
+                {sidebarCollapsed ? item.short : item.label}
               </button>
             ))}
           </nav>
         ) : null}
         <div className="sidebar-foot">
-          <div className="status-pill">{health}</div>
-          <p className="capability">{capabilityNote}</p>
+          {sidebarCollapsed ? (
+            <div className="status-pill" data-testid="status-summary">
+              {backendState}
+            </div>
+          ) : (
+            <ul className="status-list" data-testid="status-list">
+              {statusRows.map((item) => (
+                <li key={item.label}>
+                  <span>{item.label}</span>
+                  <strong>{item.value}</strong>
+                </li>
+              ))}
+            </ul>
+          )}
         </div>
       </aside>
       <div className="page">
