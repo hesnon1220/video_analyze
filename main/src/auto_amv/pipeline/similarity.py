@@ -113,7 +113,10 @@ def assign_scene_groups(
         if previous is None:
             item["scene_group"] = group_id
         else:
-            gap = float(item.get("start_time") or 0.0) - float(previous.get("end_time") or 0.0)
+            previous_end = previous.get("detected_end_time")
+            if previous_end is None:
+                previous_end = previous.get("end_time") or 0.0
+            gap = float(item.get("start_time") or 0.0) - float(previous_end)
             if gap <= gap_limit and _same_scene_group(previous, item, hist_limit, color_limit):
                 item["scene_group"] = int(previous.get("scene_group") or group_id)
             else:

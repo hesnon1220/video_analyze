@@ -25,7 +25,16 @@ def test_histogram_scenes_include_method(tmp_path: Path) -> None:
     assert all(scene["scene_method"] == "histogram" for scene in scenes)
     assert scenes[0]["start_time"] == 0.0
     assert scenes[-1]["end_time"] > 3.0
-    assert abs(scenes[0]["end_time"] - 2.0) <= 0.15
+    assert abs(scenes[0]["detected_end_time"] - 2.0) <= 0.15
+    for scene in scenes:
+        assert scene["end_time"] == round(scene["detected_end_time"] - 0.5, 3)
+    assert scenes[1]["start_time"] == scenes[0]["detected_end_time"]
+
+    untrimmed = detect_scenes(
+        video_path,
+        {"scene_detection": {"sample_fps": 8, "min_scene_length": 0.8, "tail_trim_sec": 0}},
+    )
+    assert abs(untrimmed[0]["end_time"] - 2.0) <= 0.15
 
 
 def test_describe_scenes_writes_caption_fields(tmp_path: Path) -> None:

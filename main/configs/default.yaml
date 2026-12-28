@@ -7,6 +7,7 @@ scene_detection:
   resize_width: 160
   threshold: 0.35
   min_scene_length: 1.2
+  tail_trim_sec: 0.5
 
 oped:
   enabled: true
