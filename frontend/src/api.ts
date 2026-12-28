@@ -189,7 +189,7 @@ export type ReviewPayload = {
   onset_times?: number[];
   sections?: { start?: number; end?: number; label?: string }[];
   clips?: ReviewClip[];
-  lyrics?: { start?: number; end?: number; text?: string }[];
+  lyrics?: { start?: number; end?: number; text?: string; x?: number; y?: number }[];
   marks_updated_at?: string | null;
   unused_scene_count?: number;
   scene_overrides?: { video_id: string; scene_id: number; start_time: number; end_time: number }[];
@@ -276,6 +276,10 @@ export type AnalysisPayload = {
 
 function detailMessage(detail: unknown, fallback: string): string {
   if (typeof detail === "string" && detail.trim()) return detail;
+  if (detail && typeof detail === "object" && !Array.isArray(detail)) {
+    const message = (detail as { message?: unknown }).message;
+    if (typeof message === "string" && message.trim()) return message;
+  }
   if (Array.isArray(detail)) {
     const parts = detail
       .map((item) => (item && typeof item === "object" && "msg" in item ? String(item.msg) : ""))
@@ -533,7 +537,7 @@ export async function saveReviewBeats(jobId: string, beatTimes: number[]): Promi
 
 export async function saveReviewLyrics(
   jobId: string,
-  lyrics: { start: number; end: number; text: string }[],
+  lyrics: { start: number; end: number; text: string; x?: number; y?: number }[],
 ): Promise<ReviewPayload> {
   const response = await apiFetch(`/api/jobs/${jobId}/review/lyrics`, {
     method: "PUT",
