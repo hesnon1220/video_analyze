@@ -40,6 +40,7 @@ class Settings(BaseSettings):
     cookie_secure: bool = False
     enable_docs: bool = False
     rate_limit_per_minute: int = 60
+    media_rate_limit_per_minute: int = 3000
     login_limit_per_minute: int = 8
     log_level: str = "INFO"
     enable_yolo: bool = False

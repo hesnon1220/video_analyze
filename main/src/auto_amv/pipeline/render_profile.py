@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-CONTAINERS = {"mp4", "mkv", "webm"}
+CONTAINERS = {"mp4", "mov", "mkv", "webm"}
 VIDEO_CODECS = {"libx264", "libx265", "libvpx-vp9"}
 AUDIO_CODECS = {"aac", "libopus"}
 PRESETS = {"ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow"}
@@ -26,16 +26,19 @@ DEFAULT_RENDER = {
 
 CONTAINER_CODECS = {
     "mp4": {"libx264", "libx265"},
+    "mov": {"libx264", "libx265"},
     "mkv": {"libx264", "libx265", "libvpx-vp9"},
     "webm": {"libvpx-vp9"},
 }
 CONTAINER_AUDIO = {
     "mp4": {"aac"},
+    "mov": {"aac"},
     "mkv": {"aac", "libopus"},
     "webm": {"libopus"},
 }
 MIME_TYPES = {
     "mp4": "video/mp4",
+    "mov": "video/quicktime",
     "mkv": "video/x-matroska",
     "webm": "video/webm",
 }
@@ -71,7 +74,7 @@ def normalize_render(render: dict[str, Any] | None = None) -> dict[str, Any]:
         except (TypeError, ValueError):
             fps_text = "source"
         else:
-            fps_text = "source" if numeric <= 0 else str(numeric)
+            fps_text = "source" if numeric <= 0 else f"{numeric:g}"
     try:
         crf = int(source.get("crf", 18))
     except (TypeError, ValueError):
@@ -81,7 +84,7 @@ def normalize_render(render: dict[str, Any] | None = None) -> dict[str, Any]:
     width = even(int(source.get("width") or 1280))
     height = even(int(source.get("height") or 720))
     width = min(3840, max(2, width))
-    height = min(2160, max(2, height))
+    height = min(3840, max(2, height))
     return {
         "width": width,
         "height": height,

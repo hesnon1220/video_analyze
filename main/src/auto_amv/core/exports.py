@@ -20,9 +20,10 @@ TIMELINE_CHARTS = (
     "spectrogram.png",
     "color_spectrum_compare.png",
 )
-FILM_EXTS = ("mp4", "mkv", "webm")
+FILM_EXTS = ("mp4", "mov", "mkv", "webm")
 FILM_MIME = {
     ".mp4": "video/mp4",
+    ".mov": "video/quicktime",
     ".mkv": "video/x-matroska",
     ".webm": "video/webm",
 }

@@ -398,8 +398,25 @@ def _merge_section(section: str, current: dict[str, Any], incoming: dict[str, An
                 "container",
                 "crf",
                 "preset",
+                "fit_mode",
+                "video_bitrate",
+                "audio_bitrate",
             },
         )
+        if "fit_mode" in incoming:
+            if incoming["fit_mode"] not in {"pad", "crop", "blur"}:
+                raise SettingsError("不支援的畫面適配方式")
+            merged["fit_mode"] = incoming["fit_mode"]
+        if "video_bitrate" in incoming:
+            bitrate = _require_int(incoming["video_bitrate"], 0, 100000, "影像位元率")
+            if bitrate and bitrate < 200:
+                raise SettingsError("影像位元率需介於 200 到 100000 kbps")
+            merged["video_bitrate"] = bitrate
+        if "audio_bitrate" in incoming:
+            bitrate = _require_int(incoming["audio_bitrate"], 0, 320, "音訊位元率")
+            if bitrate and bitrate < 64:
+                raise SettingsError("音訊位元率需介於 64 到 320 kbps")
+            merged["audio_bitrate"] = bitrate
         if "crossfade_sec" in incoming:
             merged["crossfade_sec"] = _require_float(incoming.get("crossfade_sec"), 0.0, 1.5, "疊化秒數")
         if "crossfade_handle_sec" in incoming:
@@ -418,19 +435,24 @@ def _merge_section(section: str, current: dict[str, Any], incoming: dict[str, An
         if "subtitle_margin" in incoming:
             merged["subtitle_margin"] = _require_int(incoming.get("subtitle_margin"), 12, 160, "字幕邊距")
         if "width" in incoming:
-            merged["width"] = _require_int(incoming.get("width"), 640, 3840, "寬度")
+            merged["width"] = _require_int(incoming.get("width"), 360, 3840, "寬度")
         if "height" in incoming:
-            merged["height"] = _require_int(incoming.get("height"), 360, 2160, "高度")
+            merged["height"] = _require_int(incoming.get("height"), 360, 3840, "高度")
         if "width" in incoming or "height" in incoming:
-            resolution = f"{int(merged.get('width') or 1280)}x{int(merged.get('height') or 720)}"
-            if resolution not in RESOLUTIONS and not (
-                640 <= int(merged.get("width") or 0) <= 3840 and 360 <= int(merged.get("height") or 0) <= 2160
-            ):
-                raise SettingsError("不支援的解析度")
+            width = int(merged.get("width") or 1280)
+            height = int(merged.get("height") or 720)
+            if width * height > 3840 * 2160:
+                raise SettingsError("輸出解析度不可超過 4K 的像素總數")
         if "fps" in incoming:
             fps = str(incoming.get("fps") or "source").strip().lower()
             if fps not in FPS_CHOICES:
-                raise SettingsError("不支援的幀率")
+                try:
+                    numeric_fps = float(fps)
+                except ValueError:
+                    raise SettingsError("不支援的幀率") from None
+                if not 1 <= numeric_fps <= 120:
+                    raise SettingsError("幀率需介於 1 到 120 fps")
+                fps = f"{numeric_fps:g}"
             merged["fps"] = fps
         if "container" in incoming:
             container = str(incoming.get("container") or "").strip().lower()

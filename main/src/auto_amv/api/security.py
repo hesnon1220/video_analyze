@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hmac
+import re
 import time
 from collections import defaultdict, deque
 from typing import Callable, Deque, Optional
@@ -10,6 +11,13 @@ from fastapi.responses import JSONResponse, Response
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from auto_amv.core.settings import Settings
+
+MEDIA_PATH = re.compile(
+    r"^/api/(?:"
+    r"projects/[a-f0-9]{32}/(?:media/[^/]+|materials/[^/]+/[^/]+/thumbnail|cover|film|waveform)"
+    r"|jobs/[a-f0-9]{32}/(?:download|timeline/[^/]+)"
+    r")$"
+)
 
 SESSION_COOKIE = "amv_session"
 PUBLIC_API_PATHS = {"/api/health", "/api/login", "/api/session"}
@@ -73,8 +81,17 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         path = request.url.path
         if not path.startswith("/api/"):
             return await call_next(request)
-        limit = self.settings.login_limit_per_minute if path == "/api/login" else self.settings.rate_limit_per_minute
-        key = f"{_client_ip(request)}:{'login' if path == '/api/login' else 'api'}"
+        media = request.method in {"GET", "HEAD"} and MEDIA_PATH.fullmatch(path) is not None
+        if path == "/api/login":
+            limit = self.settings.login_limit_per_minute
+            category = "login"
+        elif media:
+            limit = self.settings.media_rate_limit_per_minute
+            category = "media"
+        else:
+            limit = self.settings.rate_limit_per_minute
+            category = "api"
+        key = f"{_client_ip(request)}:{category}"
         now = time.time()
         bucket = self._hits[key]
         while bucket and now - bucket[0] > 60:

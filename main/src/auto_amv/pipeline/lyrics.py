@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any, Optional
@@ -31,6 +32,20 @@ def parse_lyrics(
     return _normalize(items, duration)
 
 
+def lyric_position(item: dict[str, Any]) -> dict[str, float]:
+    """Return the normalized center of a repositioned lyric, if one was saved."""
+    x, y = item.get("x"), item.get("y")
+    if x is None or y is None:
+        return {}
+    try:
+        fx, fy = float(x), float(y)
+    except (TypeError, ValueError):
+        return {}
+    if not (math.isfinite(fx) and math.isfinite(fy)):
+        return {}
+    return {"x": round(max(0.0, min(1.0, fx)), 4), "y": round(max(0.0, min(1.0, fy)), 4)}
+
+
 def write_ass(
     lines: list[dict[str, Any]],
     output_path: Path,
@@ -57,11 +72,17 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     events = []
     for item in lines:
+        position = lyric_position(item)
+        prefix = ""
+        if position:
+            x = round(position["x"] * width)
+            y = round(position["y"] * height)
+            prefix = "{\\an5\\pos(" + str(x) + "," + str(y) + ")}"
         events.append(
             "Dialogue: 0,{start},{end},Default,,0,0,0,,{text}".format(
                 start=_ass_time(float(item["start"])),
                 end=_ass_time(float(item["end"])),
-                text=_ass_text(str(item["text"])),
+                text=prefix + _ass_text(str(item["text"])),
             )
         )
     output_path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")

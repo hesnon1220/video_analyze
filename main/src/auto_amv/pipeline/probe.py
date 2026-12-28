@@ -15,6 +15,11 @@ def run_command(
     timeout: int,
     cwd: Optional[str] = None,
 ) -> subprocess.CompletedProcess[str]:
+    from auto_amv.core.cancellation import _cancel_file, check_cancelled
+
+    check_cancelled()
+    if _cancel_file.get() is not None:
+        return _run_cancellable(args, timeout, cwd)
     try:
         completed = subprocess.run(
             args,
@@ -33,6 +38,49 @@ def run_command(
         detail = (completed.stderr or completed.stdout or "").strip()
         raise MediaProbeError(detail or f"{args[0]} failed with code {completed.returncode}")
     return completed
+
+
+def _run_cancellable(
+    args: list[str],
+    timeout: int,
+    cwd: Optional[str] = None,
+) -> subprocess.CompletedProcess[str]:
+    import time
+
+    from auto_amv.core.cancellation import check_cancelled
+
+    try:
+        process = subprocess.Popen(
+            args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            shell=False,
+            cwd=cwd,
+        )
+    except FileNotFoundError as exc:
+        raise MediaProbeError(f"command not found: {args[0]}") from exc
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            check_cancelled()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise MediaProbeError(f"command timed out: {args[0]}")
+            try:
+                stdout, stderr = process.communicate(timeout=min(0.5, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                continue
+    except BaseException:
+        if process.poll() is None:
+            process.kill()
+        process.communicate()
+        raise
+    if process.returncode != 0:
+        detail = (stderr or stdout or "").strip()
+        raise MediaProbeError(detail or f"{args[0]} failed with code {process.returncode}")
+    return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
 
 
 def probe_media(path: Path, timeout: int = 30) -> dict[str, Any]:

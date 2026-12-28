@@ -6,6 +6,8 @@ from typing import Any, Optional
 import json
 import logging
 import shutil
+from contextvars import ContextVar
+from functools import wraps
 
 from auto_amv.core.paths import ensure_within
 from auto_amv.pipeline.lyrics import detect_subtitle_font, write_ass
@@ -13,6 +15,23 @@ from auto_amv.pipeline.probe import MediaProbeError, run_command
 from auto_amv.pipeline.render_profile import audio_encode_args, normalize_render, video_encode_args
 
 logger = logging.getLogger(__name__)
+_OUTPUT_ENCODING: ContextVar[dict[str, Any]] = ContextVar("output_encoding", default={})
+
+
+def _with_output_encoding(function):
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        import inspect
+
+        bound = inspect.signature(function).bind(*args, **kwargs)
+        config = bound.arguments.get("config") or {}
+        token = _OUTPUT_ENCODING.set(dict(config.get("render") or {}))
+        try:
+            return function(*args, **kwargs)
+        finally:
+            _OUTPUT_ENCODING.reset(token)
+
+    return wrapped
 
 
 def _concat_line(path: Path) -> str:
@@ -20,6 +39,7 @@ def _concat_line(path: Path) -> str:
     return f"file '{posix}'"
 
 
+@_with_output_encoding
 def render_edit(
     plan: dict[str, Any],
     audio_path: Path,
@@ -49,10 +69,23 @@ def render_edit(
     margin = int(render.get("subtitle_margin", 48))
 
     work_dir.mkdir(parents=True, exist_ok=True)
+    fit_mode = str(render.get("fit_mode") or "pad")
     vf = (
         f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
         f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,fps={_fps_text(fps)},setsar=1"
     )
+    if fit_mode == "crop":
+        vf = (
+            f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+            f"crop={width}:{height},fps={_fps_text(fps)},setsar=1"
+        )
+    if fit_mode == "blur":
+        vf = (
+            f"split=2[bg][fg];"
+            f"[bg]scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},boxblur=20:2[blurred];"
+            f"[fg]scale={width}:{height}:force_original_aspect_ratio=decrease[front];"
+            f"[blurred][front]overlay=(W-w)/2:(H-h)/2,fps={_fps_text(fps)},setsar=1"
+        )
     clips = list(plan["clips"])
     rendered: list[dict[str, Any]] = []
     for index, clip in enumerate(clips):
@@ -75,6 +108,16 @@ def render_edit(
             preset=intermediate_preset,
             crf=intermediate_crf,
             timeout=timeout,
+        )
+        _ensure_frames(
+            clip_path,
+            head_frames + body_frames + tail_frames,
+            fps,
+            video_codec,
+            intermediate_preset,
+            intermediate_crf,
+            timeout,
+            f"clip {index}",
         )
         rendered.append(
             {
@@ -188,14 +231,14 @@ def render_edit(
             str(mux_audio),
             "-c:v",
             "copy",
-            *audio_encode_args(audio_codec),
+            *_audio_flags(audio_codec),
             "-map",
             "0:v:0",
             "-map",
             "1:a:0",
             "-t",
             f"{output_duration:.3f}",
-            *(["-movflags", "+faststart"] if output_path.suffix.lower() == ".mp4" else []),
+            *(["-movflags", "+faststart"] if output_path.suffix.lower() in {".mp4", ".mov"} else []),
             str(output_path),
         ],
         timeout=timeout,
@@ -232,6 +275,7 @@ def cleanup_render_intermediates(work_dir: Path) -> int:
     return removed
 
 
+@_with_output_encoding
 def rewrite_subtitles(
     work_dir: Path,
     output_path: Path,
@@ -301,14 +345,14 @@ def rewrite_subtitles(
             str(mux_audio),
             "-c:v",
             "copy",
-            *audio_encode_args(audio_codec),
+            *_audio_flags(audio_codec),
             "-map",
             "0:v:0",
             "-map",
             "1:a:0",
             "-t",
             f"{output_duration:.3f}",
-            *(["-movflags", "+faststart"] if output_path.suffix.lower() == ".mp4" else []),
+            *(["-movflags", "+faststart"] if output_path.suffix.lower() in {".mp4", ".mov"} else []),
             str(output_path),
         ],
         timeout=timeout,
@@ -336,6 +380,7 @@ def _render_clip(
     extract_start = max(0.0, float(clip["source_start"]) - head_sec)
     frame_count = head_frames + body_frames + tail_frames
     clip_vf = _clip_filter(vf, clip, body_duration)
+    use_complex = "split=2" in vf
     playback_rate = float(clip.get("playback_rate") or 1.0)
     source_body = float(clip.get("source_duration") or body_duration)
     if abs(playback_rate - 1.0) > 0.001:
@@ -351,12 +396,9 @@ def _render_clip(
             str(source),
             "-t",
             f"{source_take:.3f}",
-            "-map",
-            "0:v:0",
             "-an",
             "-dn",
-            "-vf",
-            clip_vf,
+            *(["-filter_complex", f"[0:v:0]{clip_vf}[out]", "-map", "[out]"] if use_complex else ["-map", "0:v:0", "-vf", clip_vf]),
             *_encode_flags(video_codec, preset, crf, intra=True),
             "-frames:v",
             str(frame_count),
@@ -389,102 +431,112 @@ def _assemble_clips(
             else:
                 trimmed.append(item["path"])
         _concat_clips(trimmed, silent_video, work_dir, fps, video_codec, preset, crf, timeout, total_frames)
+        _ensure_frames(silent_video, total_frames, fps, video_codec, preset, crf, timeout, "assembled video")
         return
 
-    current = _clip_piece(
-        rendered[0],
-        work_dir / "piece_0000.mp4",
-        start_frame=rendered[0]["head_frames"],
-        frame_count=rendered[0]["body_frames"] + rendered[0]["tail_frames"],
-        fps=fps,
-        video_codec=video_codec,
-        preset=preset,
-        crf=crf,
+    # Build small body and transition pieces, then join them once.
+    # Re-encoding the accumulated video for every clip grows quadratically.
+    pieces: list[Path] = []
+
+    def overlap_at(index: int) -> int:
+        if index <= 0 or index >= len(rendered):
+            return 0
+        item = rendered[index]
+        previous = rendered[index - 1]
+        if item["transition"] == "dissolve" and item["head_frames"] > 0 and previous["tail_frames"] > 0:
+            return int(previous["tail_frames"] + item["head_frames"])
+        return 0
+
+    for index, item in enumerate(rendered):
+        length = int(item["head_frames"] + item["body_frames"] + item["tail_frames"])
+        incoming = overlap_at(index)
+        outgoing = overlap_at(index + 1)
+        if incoming:
+            previous = rendered[index - 1]
+            previous_length = int(previous["head_frames"] + previous["body_frames"] + previous["tail_frames"])
+            left = work_dir / f"piece_{index:04d}_left.mp4"
+            right = work_dir / f"piece_{index:04d}_right.mp4"
+            _trim_frames(previous["path"], left, previous_length - incoming, incoming, fps, video_codec, preset, crf, timeout)
+            _trim_frames(item["path"], right, 0, incoming, fps, video_codec, preset, crf, timeout)
+            _ensure_frames(left, incoming, fps, video_codec, preset, crf, timeout, f"transition {index}")
+            _ensure_frames(right, incoming, fps, video_codec, preset, crf, timeout, f"transition {index}")
+            transition = work_dir / f"xfade_{index:04d}.mp4"
+            _xfade_pair(left, right, transition, incoming, incoming, fps, video_codec, preset, crf, timeout, incoming)
+            _ensure_frames(transition, incoming, fps, video_codec, preset, crf, timeout, f"assembled clip {index}")
+            pieces.append(transition)
+
+        start = incoming if incoming else int(item["head_frames"])
+        end = length - outgoing if outgoing else int(item["head_frames"] + item["body_frames"])
+        count = end - start
+        if count < 0:
+            raise MediaProbeError(f"assembled clip {index} has overlapping transitions")
+        if count == 0:
+            continue
+        piece = _clip_piece(
+            item,
+            work_dir / f"piece_{index:04d}.mp4",
+            start_frame=start,
+            frame_count=count,
+            fps=fps,
+            video_codec=video_codec,
+            preset=preset,
+            crf=crf,
+            timeout=timeout,
+        )
+        if piece == item["path"] and _video_frames(piece, fps) != count:
+            copied = work_dir / f"piece_{index:04d}.mp4"
+            shutil.copyfile(piece, copied)
+            piece = copied
+        _ensure_frames(piece, count, fps, video_codec, preset, crf, timeout, f"assembled clip {index}")
+        pieces.append(piece)
+
+    _concat_clips(pieces, silent_video, work_dir, fps, video_codec, preset, crf, timeout, total_frames)
+    _ensure_frames(silent_video, total_frames, fps, video_codec, preset, crf, timeout, "assembled video")
+
+
+def _ensure_frames(
+    path: Path,
+    expected: int,
+    fps: float,
+    video_codec: str,
+    preset: str,
+    crf: int,
+    timeout: int,
+    label: str,
+) -> None:
+    actual = _video_frames(path, fps)
+    if actual == expected:
+        return
+    tolerance = max(3, int(round(fps)))
+    if actual <= 0 or abs(actual - expected) > tolerance:
+        raise MediaProbeError(f"{label} has {actual} frames, expected {expected}")
+    logger.warning("%s has %s frames, correcting to %s", label, actual, expected)
+    repaired = path.with_name(f"held_repair_{path.name}")
+    missing = max(0, expected - actual)
+    run_command(
+        [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(path),
+            "-map",
+            "0:v:0",
+            "-vf",
+            f"tpad=stop_mode=clone:stop={missing},settb=AVTB,"
+            f"setpts=N/{_fps_pts(fps)}/TB,trim=end_frame={expected}",
+            "-an",
+            *_encode_flags(video_codec, preset, crf, intra=True),
+            "-frames:v",
+            str(expected),
+            str(repaired),
+        ],
         timeout=timeout,
     )
-    current_frames = rendered[0]["body_frames"] + rendered[0]["tail_frames"]
-    held_tail = rendered[0]["tail_frames"]
-    for index, item in enumerate(rendered[1:], start=1):
-        next_path = work_dir / f"xfade_{index:04d}.mp4"
-        wants_dissolve = item["transition"] == "dissolve" and item["head_frames"] > 0 and held_tail > 0
-        if wants_dissolve:
-            overlap = held_tail + item["head_frames"]
-            right = _clip_piece(
-                item,
-                work_dir / f"piece_{index:04d}.mp4",
-                start_frame=0,
-                frame_count=item["head_frames"] + item["body_frames"] + item["tail_frames"],
-                fps=fps,
-                video_codec=video_codec,
-                preset=preset,
-                crf=crf,
-                timeout=timeout,
-            )
-            expected_frames = current_frames + item["head_frames"] + item["body_frames"] + item["tail_frames"] - overlap
-            _xfade_pair(
-                current,
-                right,
-                next_path,
-                current_frames,
-                overlap,
-                fps,
-                video_codec,
-                preset,
-                crf,
-                timeout,
-                expected_frames,
-            )
-            current_frames = expected_frames
-            held_tail = item["tail_frames"]
-        else:
-            if held_tail:
-                trimmed = work_dir / f"held_{index:04d}.mp4"
-                body_frames = current_frames - held_tail
-                _trim_frames(current, trimmed, 0, body_frames, fps, video_codec, preset, crf, timeout)
-                current = trimmed
-                current_frames = body_frames
-            right = _clip_piece(
-                item,
-                work_dir / f"piece_{index:04d}.mp4",
-                start_frame=item["head_frames"],
-                frame_count=item["body_frames"] + item["tail_frames"],
-                fps=fps,
-                video_codec=video_codec,
-                preset=preset,
-                crf=crf,
-                timeout=timeout,
-            )
-            right_frames = item["body_frames"] + item["tail_frames"]
-            expected_frames = current_frames + right_frames
-            _concat_clips(
-                [current, right],
-                next_path,
-                work_dir,
-                fps,
-                video_codec,
-                preset,
-                crf,
-                timeout,
-                expected_frames,
-            )
-            current_frames = expected_frames
-            held_tail = item["tail_frames"]
-        current = next_path
-        actual_frames = _video_frames(current, fps)
-        if actual_frames != current_frames:
-            raise MediaProbeError(
-                f"assembled clip {index} has {actual_frames} frames, expected {current_frames}"
-            )
-    if held_tail:
-        trimmed = work_dir / "held_end.mp4"
-        _trim_frames(current, trimmed, 0, current_frames - held_tail, fps, video_codec, preset, crf, timeout)
-        current = trimmed
-        current_frames -= held_tail
-    if current_frames != total_frames or _video_frames(current, fps) != total_frames:
-        raise MediaProbeError(
-            f"assembled video has {_video_frames(current, fps)} frames, expected {total_frames}"
-        )
-    shutil.copyfile(current, silent_video)
+    fixed = _video_frames(repaired, fps)
+    if fixed != expected:
+        repaired.unlink(missing_ok=True)
+        raise MediaProbeError(f"{label} has {fixed} frames, expected {expected}")
+    repaired.replace(path)
 
 
 def _concat_clips(
@@ -724,8 +776,27 @@ def _clip_filter(base_vf: str, clip: dict[str, Any], duration: float) -> str:
 
 def _encode_flags(video_codec: str, preset: str, crf: int, intra: bool = False) -> list[str]:
     args = video_encode_args(video_codec, preset, crf)
+    bitrate = int(_OUTPUT_ENCODING.get().get("video_bitrate") or 0)
+    if bitrate > 0 and not intra:
+        cleaned: list[str] = []
+        index = 0
+        while index < len(args):
+            if args[index] in {"-crf", "-b:v"}:
+                index += 2
+                continue
+            cleaned.append(args[index])
+            index += 1
+        args = cleaned + ["-b:v", f"{bitrate}k", "-maxrate", f"{bitrate}k", "-bufsize", f"{bitrate * 2}k"]
     if intra and video_codec in {"libx264", "libx265"}:
         args.extend(_intra_args(crf))
+    return args
+
+
+def _audio_flags(audio_codec: str) -> list[str]:
+    args = audio_encode_args(audio_codec)
+    bitrate = int(_OUTPUT_ENCODING.get().get("audio_bitrate") or 0)
+    if bitrate > 0:
+        args[args.index("-b:a") + 1] = f"{bitrate}k"
     return args
 
 
