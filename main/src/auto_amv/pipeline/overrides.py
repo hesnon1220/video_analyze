@@ -29,14 +29,16 @@ def load_scene_overrides(work_dir: Path) -> list[dict[str, Any]]:
             continue
         if item.get("video_id") is None or item.get("scene_id") is None:
             continue
-        items.append(
-            {
-                "video_id": str(item["video_id"]),
-                "scene_id": int(item["scene_id"]),
-                "start_time": float(item.get("start_time") or 0.0),
-                "end_time": float(item.get("end_time") or 0.0),
-            }
-        )
+        cleaned = {
+            "video_id": str(item["video_id"]),
+            "scene_id": int(item["scene_id"]),
+            "start_time": float(item.get("start_time") or 0.0),
+            "end_time": float(item.get("end_time") or 0.0),
+        }
+        for field in ("status", "parts", "note"):
+            if field in item:
+                cleaned[field] = deepcopy(item[field])
+        items.append(cleaned)
     return items
 
 
@@ -63,28 +65,36 @@ def load_lyric_overrides(work_dir: Path) -> list[dict[str, Any]]:
     for item in payload.get("lyrics") or []:
         if not isinstance(item, dict):
             continue
-        items.append(
-            {
-                "start": round(float(item.get("start") or 0.0), 3),
-                "end": round(float(item.get("end") or 0.0), 3),
-                "text": str(item.get("text") or ""),
-            }
-        )
+        from auto_amv.pipeline.lyrics import lyric_position
+
+        saved = {
+            "start": round(float(item.get("start") or 0.0), 3),
+            "end": round(float(item.get("end") or 0.0), 3),
+            "text": str(item.get("text") or ""),
+        }
+        saved.update(lyric_position(item))
+        items.append(saved)
     return items
 
 
 def apply_lyric_overrides(lyrics: list[dict[str, Any]], overrides: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if not overrides:
         return lyrics
-    return [
-        {
+    from auto_amv.pipeline.lyrics import lyric_position
+
+    result = []
+    for index, item in enumerate(overrides):
+        merged = {
             **(lyrics[index] if index < len(lyrics) and isinstance(lyrics[index], dict) else {}),
             "start": round(float(item.get("start") or 0.0), 3),
             "end": round(float(item.get("end") or 0.0), 3),
             "text": str(item.get("text") or (lyrics[index].get("text") if index < len(lyrics) else "") or ""),
         }
-        for index, item in enumerate(overrides)
-    ]
+        merged.pop("x", None)
+        merged.pop("y", None)
+        merged.update(lyric_position(item))
+        result.append(merged)
+    return result
 
 
 def load_section_overrides(work_dir: Path) -> list[dict[str, Any]]:
@@ -121,11 +131,34 @@ def apply_scene_overrides(videos: list[dict[str, Any]], overrides: list[dict[str
             original_end = float(scene.get("end_time") or original_start)
             start = max(original_start, float(item["start_time"]))
             end = min(original_end, float(item["end_time"]))
+            if "status" in item:
+                scene["material_status"] = item["status"]
+            if "parts" in item:
+                scene["material_parts"] = deepcopy(item["parts"])
             if end - start < MIN_SCENE_SEC:
                 continue
             scene["start_time"] = round(start, 3)
             scene["end_time"] = round(end, 3)
             scene["duration"] = round(end - start, 3)
+    for video in updated:
+        for scene in video.get("scenes") or []:
+            detected = scene.get("detected_parts")
+            if not detected:
+                continue
+            base = scene.get("material_parts") or [
+                {"start_time": float(scene["start_time"]), "end_time": float(scene["end_time"])}
+            ]
+            parts = []
+            for left in base:
+                for right in detected:
+                    start = max(float(left["start_time"]), float(right["start_time"]), float(scene["start_time"]))
+                    end = min(float(left["end_time"]), float(right["end_time"]), float(scene["end_time"]))
+                    if end - start >= 0.2:
+                        parts.append({"start_time": round(start, 3), "end_time": round(end, 3)})
+            if parts:
+                scene["material_parts"] = parts
+            else:
+                scene["material_status"] = "excluded"
     return updated
 
 
@@ -258,6 +291,12 @@ def fit_clip_speed(
     return updated
 
 
+class ClipFitError(ValueError):
+    def __init__(self, errors: list[dict[str, Any]]):
+        super().__init__(str(errors[0]["message"]))
+        self.errors = errors
+
+
 def fit_plan_speeds(
     plan: dict[str, Any],
     videos: list[dict[str, Any]],
@@ -268,21 +307,27 @@ def fit_plan_speeds(
     clips = [dict(item) for item in plan.get("clips") or []]
     fitted = []
     preferred = prefer_indexes or set()
+    errors: list[dict[str, Any]] = []
     for index, clip in enumerate(clips):
         key = (str(clip.get("video_id")), int(clip.get("scene_id") or 0))
         scene = catalog.get(key)
-        if scene is None:
-            raise ValueError("clip refers to an unknown scene")
-        fitted.append(
-            fit_clip_speed(
-                clip,
-                clips,
-                index,
-                scene,
-                config=config,
-                prefer_window=index in preferred,
+        try:
+            if scene is None:
+                raise ValueError("clip refers to an unknown scene")
+            fitted.append(
+                fit_clip_speed(
+                    clip,
+                    clips,
+                    index,
+                    scene,
+                    config=config,
+                    prefer_window=index in preferred,
+                )
             )
-        )
+        except ValueError as exc:
+            errors.append({"index": index, "clip": clip, "message": str(exc)})
+    if errors:
+        raise ClipFitError(errors)
     updated = dict(plan)
     updated["clips"] = fitted
     return updated

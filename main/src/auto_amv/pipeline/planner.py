@@ -128,8 +128,26 @@ def plan_edit(
         window = video.get("content_window") or {}
         window_start = float(window.get("start") or 0.0)
         window_end = float(window.get("end") or video_duration or 0.0)
-        for scene in scenes:
-            if scene.get("interstitial") or scene.get("has_text") or scene.get("static"):
+        split_scenes: list[dict[str, Any]] = []
+        for original_scene in scenes:
+            parts = original_scene.get("material_parts") or []
+            if parts:
+                for part in parts:
+                    start = max(float(original_scene["start_time"]), float(part["start_time"]))
+                    end = min(float(original_scene["end_time"]), float(part["end_time"]))
+                    if end > start:
+                        split_scenes.append(
+                            {**original_scene, "start_time": start, "end_time": end, "duration": end - start}
+                        )
+            else:
+                split_scenes.append(original_scene)
+        for scene in split_scenes:
+            if (
+                scene.get("interstitial")
+                or scene.get("has_text")
+                or scene.get("static")
+                or scene.get("material_status") == "excluded"
+            ):
                 continue
             pool.append(
                 {
@@ -149,8 +167,12 @@ def plan_edit(
                     "signature": scene.get("signature"),
                     "scene_group": scene.get("scene_group"),
                     "vector": scene.get("vector"),
-                    "window_start": window_start,
-                    "window_end": window_end if window_end > 0 else video_duration,
+                    **({"preferred": True} if scene.get("material_status") == "preferred" else {}),
+                    "window_start": max(window_start, float(scene["start_time"])),
+                    "window_end": min(
+                        window_end if window_end > 0 else float(scene["end_time"]),
+                        float(scene["end_time"]),
+                    ),
                     "id": scene["id"],
                 }
             )
@@ -240,6 +262,8 @@ def plan_edit(
                     + candidate["character_score"] * character_weight
                     - used * reuse_penalty
                 )
+                if candidate.get("preferred"):
+                    score += 2.0
                 score += _spread_bonus(candidate, used_starts, config)
                 score += _section_scene_bonus(section_label, candidate)
                 score += _lyric_scene_bonus(lyric_text, candidate)
@@ -264,7 +288,7 @@ def plan_edit(
                 source_start = scene_start
             if source_start + need > window_end:
                 source_start = max(scene_start, window_end - need)
-            if source_start + need > scene_end + 0.02 or source_start + need > video_duration + 0.02:
+            if source_start + need > scene_end + 0.0005 or source_start + need > video_duration + 0.0005:
                 fitted = _fit_segment_to_scene(
                     segments,
                     index,

@@ -44,6 +44,10 @@ def public_upload_error(raw: str) -> str:
 def public_job_error(exc: BaseException) -> str:
     text = str(exc or "").strip()
     lowered = text.lower()
+    from auto_amv.pipeline.project_edit import EditConflict
+
+    if isinstance(exc, EditConflict) and exc.conflicts and not _PATHISH.search(text):
+        return text
     for needle, message in _JOB_RULES:
         if needle in lowered:
             return message

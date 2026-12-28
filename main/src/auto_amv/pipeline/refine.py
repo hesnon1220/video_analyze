@@ -384,10 +384,12 @@ def _clip_from_scene(clip: dict[str, Any], scene: dict[str, Any]) -> dict[str, A
     source_start = float(scene["start_time"])
     if float(scene["scene_duration"]) > need:
         source_start = float(scene["start_time"]) + (float(scene["scene_duration"]) - need) / 2
-    window_end = float(scene.get("window_end") or scene["end_time"])
+    window_start = max(float(scene.get("window_start") or 0.0), float(scene["start_time"]))
+    window_end = min(float(scene.get("window_end") or scene["end_time"]), float(scene["end_time"]))
     if source_start + need > window_end:
-        source_start = max(float(scene.get("window_start") or 0.0), window_end - need)
-    available = max(0.2, min(float(scene["end_time"]), window_end) - source_start)
+        source_start = max(window_start, window_end - need)
+    source_start = max(source_start, float(scene["start_time"]))
+    available = max(0.0, min(float(scene["end_time"]), window_end) - source_start)
     source_duration = need if available + 0.04 >= need else available
     updated = dict(clip)
     updated["video_id"] = scene["video_id"]
@@ -396,8 +398,8 @@ def _clip_from_scene(clip: dict[str, Any], scene: dict[str, Any]) -> dict[str, A
     updated["source_start"] = round(max(source_start, 0.0), 3)
     updated["source_duration"] = round(source_duration, 3)
     updated["playback_rate"] = 1.0 if source_duration + 0.04 >= need else round(source_duration / need, 4)
-    updated["window_start"] = scene.get("window_start")
-    updated["window_end"] = scene.get("window_end")
+    updated["window_start"] = window_start
+    updated["window_end"] = window_end
     updated["caption"] = scene.get("caption") or ""
     updated["vector"] = scene.get("vector")
     return updated
@@ -408,8 +410,26 @@ def _candidate_scenes(videos: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for video in videos:
         window = video.get("content_window") or {}
         video_duration = float((video.get("info") or {}).get("duration") or 0.0)
-        for scene in video.get("scenes") or []:
-            if scene.get("interstitial") or scene.get("has_text") or scene.get("static"):
+        split_scenes: list[dict[str, Any]] = []
+        for original_scene in video.get("scenes") or []:
+            parts = original_scene.get("material_parts") or []
+            if parts:
+                for part in parts:
+                    start = max(float(original_scene["start_time"]), float(part["start_time"]))
+                    end = min(float(original_scene["end_time"]), float(part["end_time"]))
+                    if end > start:
+                        split_scenes.append(
+                            {**original_scene, "start_time": start, "end_time": end, "duration": end - start}
+                        )
+            else:
+                split_scenes.append(original_scene)
+        for scene in split_scenes:
+            if (
+                scene.get("interstitial")
+                or scene.get("has_text")
+                or scene.get("static")
+                or scene.get("material_status") == "excluded"
+            ):
                 continue
             pool.append(
                 {
@@ -424,8 +444,11 @@ def _candidate_scenes(videos: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     "signature": scene.get("signature"),
                     "scene_group": scene.get("scene_group"),
                     "vector": scene.get("vector"),
-                    "window_start": float(window.get("start") or 0.0),
-                    "window_end": float(window.get("end") or video_duration or scene["end_time"]),
+                    "window_start": max(float(window.get("start") or 0.0), float(scene["start_time"])),
+                    "window_end": min(
+                        float(window.get("end") or video_duration or scene["end_time"]),
+                        float(scene["end_time"]),
+                    ),
                     "id": int(scene["id"]),
                 }
             )
