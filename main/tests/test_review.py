@@ -333,7 +333,10 @@ def test_review_speed_fit_and_reject(tmp_path: Path, monkeypatch) -> None:
         json={"clips": [{"index": 0, "source_start": 0.0, "source_duration": 1.4}]},
     )
     assert rejected.status_code == 400
-    assert "換畫面" in rejected.json()["detail"] or "變速" in rejected.json()["detail"]
+    detail = rejected.json()["detail"]
+    message = detail["message"] if isinstance(detail, dict) else detail
+    assert "換畫面" in message or "變速" in message
+    assert "第 1 段" in message
 
 
 def test_review_transition_preview(tmp_path: Path, monkeypatch) -> None:

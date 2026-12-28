@@ -97,7 +97,8 @@ def _analyze_video(payload: dict[str, Any]) -> list[dict[str, Any]]:
         if "motion" in scene:
             scene["static"] = float(scene.get("motion") or 0.0) < threshold
     scenes = assign_scene_groups(scenes, config)
-    return attach_scene_vectors(scenes, 0, 1, window)
+    scenes = attach_scene_vectors(scenes, 0, 1, window)
+    return scenes
 
 
 def _propose_edit(payload: dict[str, Any]) -> dict[str, Any]:

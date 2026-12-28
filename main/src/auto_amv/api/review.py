@@ -23,6 +23,7 @@ from auto_amv.pipeline.overrides import (
     load_section_overrides,
     scene_catalog,
 )
+from auto_amv.pipeline.lyrics import lyric_position
 from auto_amv.pipeline.refine import filled_beat_times, replace_clip, resize_clip
 from auto_amv.pipeline.structure import section_at
 
@@ -33,7 +34,9 @@ _WRITE_LOCK = threading.Lock()
 
 
 class ReviewError(ValueError):
-    pass
+    def __init__(self, message: str = "", conflicts: Optional[list[dict[str, Any]]] = None):
+        super().__init__(message)
+        self.conflicts = conflicts or []
 
 
 def _now() -> str:
@@ -119,7 +122,13 @@ def locked_indexes(job_dir: Path) -> set[int]:
     return {int(item["index"]) for item in marks.get("clips") or [] if item.get("locked")}
 
 
-def save_review_marks(job_dir: Path, job_id: str, incoming: dict[str, Any], clip_count: int) -> dict[str, Any]:
+def save_review_marks(
+    job_dir: Path,
+    job_id: str,
+    incoming: dict[str, Any],
+    clip_count: int,
+    sync_cuts: bool = True,
+) -> dict[str, Any]:
     clips = []
     seen: set[int] = set()
     for item in incoming.get("clips") or []:
@@ -136,6 +145,21 @@ def save_review_marks(job_dir: Path, job_id: str, incoming: dict[str, Any], clip
             clips.append(cleaned)
     payload = {"job_id": job_id, "updated_at": _now(), "clips": clips}
     _write_json(work_dir(job_dir) / "review.json", payload)
+    plan_path = work_dir(job_dir) / "edit_decision.json"
+    plan = _read_json(plan_path)
+    if isinstance(plan, dict):
+        requested = {int(item["index"]) for item in clips if "replace" in item["marks"]}
+        changed = False
+        for index, clip in enumerate(plan.get("clips") or []):
+            if clip.get("review_replacement_done") and index not in requested:
+                clip.pop("review_replacement_done", None)
+                changed = True
+        if changed:
+            _write_json(plan_path, plan)
+    if sync_cuts:
+        from auto_amv.pipeline.project_edit import sync_marks_to_cuts
+
+        sync_marks_to_cuts(job_dir)
     return payload
 
 
@@ -206,7 +230,7 @@ def load_public_review(job_dir: Path, job_id: str) -> dict[str, Any]:
         ],
         "clips": clips,
         "lyrics": [
-            {"start": item.get("start"), "end": item.get("end"), "text": item.get("text")}
+            {"start": item.get("start"), "end": item.get("end"), "text": item.get("text"), **lyric_position(item)}
             for item in lyrics
         ],
         "marks_updated_at": marks.get("updated_at"),
@@ -253,10 +277,28 @@ def preview_review_plan(
     job_dir: Path,
     incoming: dict[str, Any],
     config: Optional[dict[str, Any]] = None,
+    draft: bool = False,
 ) -> dict[str, Any]:
     plan = load_plan(job_dir)
     rhythm = load_rhythm(job_dir)
     videos = load_videos(job_dir)
+    if draft:
+        from auto_amv.pipeline.draft_edit import apply_draft_edits
+
+        updated = apply_draft_edits(
+            plan,
+            videos,
+            rhythm,
+            incoming.get("clips") or [],
+            locked=locked_indexes(job_dir),
+            raw_videos=load_raw_videos(job_dir),
+        )
+        return {
+            "ok": True,
+            "draft": True,
+            "clip_count": len(updated.get("clips") or []),
+            "clips": public_plan(updated).get("clips") or [],
+        }
     updated = apply_review_edits(
         plan,
         videos,
@@ -372,8 +414,30 @@ def apply_review_edits(
             if trimmed:
                 preferred.add(index)
         duration = float(rhythm.get("duration") or updated.get("audio_duration") or 0.0)
+        from auto_amv.pipeline.draft_edit import conflict, conflict_message, location
+        from auto_amv.pipeline.overrides import ClipFitError, handle_seconds
+
         try:
             updated = fit_plan_speeds(updated, videos, config=config, prefer_indexes=preferred)
+        except ClipFitError as exc:
+            conflicts = []
+            current_clips = updated.get("clips") or []
+            catalog = scene_catalog(videos)
+            for error in exc.errors:
+                index = int(error["index"])
+                clip = error["clip"]
+                message = _public_schema_error(str(error["message"]))
+                scene = catalog.get((str(clip.get("video_id")), int(clip.get("scene_id") or 0)))
+                if scene is not None:
+                    head, tail = handle_seconds(current_clips, index, config)
+                    need = float(clip["timeline_end"]) - float(clip["timeline_start"])
+                    available = float(scene["end_time"]) - float(scene["start_time"])
+                    message += f"（片段 {need:.2f} 秒"
+                    if head or tail:
+                        message += f"，轉場另需 {head + tail:.2f} 秒"
+                    message += f"，素材共 {available:.2f} 秒）"
+                conflicts.append(conflict(index, clip, message))
+            raise ReviewError(conflict_message(conflicts, "部分片段無法套用"), conflicts) from exc
         except ValueError as exc:
             raise ReviewError(_public_schema_error(str(exc))) from exc
         validated = validate_edit(updated, videos, duration)
@@ -381,7 +445,15 @@ def apply_review_edits(
         _assert_continuous(validated, duration)
         return validated
     except EditSchemaError as exc:
-        raise ReviewError(_public_schema_error(str(exc))) from exc
+        from auto_amv.pipeline.draft_edit import conflict, location
+
+        message = _public_schema_error(str(exc))
+        index = getattr(exc, "index", None)
+        current_clips = updated.get("clips") or []
+        if isinstance(index, int) and 0 <= index < len(current_clips):
+            clip = current_clips[index]
+            raise ReviewError(f"{location(index, clip)}：{message}", [conflict(index, clip, message)]) from exc
+        raise ReviewError(message) from exc
 
 
 def public_review_error(exc: Exception) -> str:
@@ -422,7 +494,12 @@ def _unused_scenes(plan: dict[str, Any], videos: list[dict[str, Any]]) -> list[d
     for video in videos:
         video_id = str(video.get("id") or "")
         for scene in video.get("scenes") or []:
-            if scene.get("interstitial") or scene.get("has_text") or scene.get("static"):
+            if (
+                scene.get("interstitial")
+                or scene.get("has_text")
+                or scene.get("static")
+                or scene.get("material_status") == "excluded"
+            ):
                 continue
             key = (video_id, int(scene.get("id") or 0))
             if key in used:
@@ -457,13 +534,17 @@ def _assert_continuous(plan: dict[str, Any], duration: float) -> None:
 def _assert_hold_ranges(plan: dict[str, Any], config: Optional[dict[str, Any]]) -> None:
     editing = (config or {}).get("editing") or {}
     max_hold = max(8.0, float(editing.get("hold_max_sec") or 8.0))
-    for clip in plan.get("clips") or []:
+    from auto_amv.pipeline.draft_edit import conflict, location
+
+    for index, clip in enumerate(plan.get("clips") or []):
         length = float(clip["timeline_end"]) - float(clip["timeline_start"])
         if length < 0.8:
-            raise ReviewError("片段短於 0.8 秒")
+            message = "片段短於 0.8 秒"
+            raise ReviewError(f"{location(index, clip)}：{message}", [conflict(index, clip, message)])
         section = str(clip.get("section") or "")
         if section not in LONG_SECTIONS and length > max_hold + 0.05:
-            raise ReviewError("一般鏡頭不能超過停留上限")
+            message = "一般鏡頭不能超過停留上限"
+            raise ReviewError(f"{location(index, clip)}：{message}", [conflict(index, clip, message)])
 
 
 def _public_schema_error(text: str) -> str:
@@ -529,7 +610,13 @@ def save_review_scenes(job_dir: Path, job_id: str, incoming: dict[str, Any], con
         end = min(bounds["end_time"], float(item.get("end_time") or bounds["end_time"]))
         if end - start < 0.4:
             raise ReviewError("裁切後的鏡頭太短")
+        retained = {
+            field: value
+            for field, value in (current_overrides.get(key) or {}).items()
+            if field in {"status", "note"}
+        }
         current_overrides[key] = {
+            **retained,
             "video_id": key[0],
             "scene_id": key[1],
             "start_time": round(start, 3),
@@ -594,6 +681,8 @@ def save_review_scenes(job_dir: Path, job_id: str, incoming: dict[str, Any], con
     except (EditSchemaError, ValueError) as exc:
         raise ReviewError(_public_schema_error(str(exc)) if not any("\u4e00" <= char <= "\u9fff" for char in str(exc)) else str(exc)) from exc
     _write_plan(job_dir, validated)
+    if (work_dir(job_dir) / "project_materials.json").exists():
+        _write_json(work_dir(job_dir) / "project_materials.json", {"applied": payload["scenes"]})
     return validated
 
 
@@ -709,7 +798,15 @@ def save_review_lyrics(job_dir: Path, job_id: str, incoming: dict[str, Any]) -> 
         text = str(item.get("text") or "")
         if not text and index < len(original) and isinstance(original[index], dict):
             text = str(original[index].get("text") or "")
-        cleaned.append({"start": round(start, 3), "end": round(end, 3), "text": text})
+        line: dict[str, Any] = {"start": round(start, 3), "end": round(end, 3), "text": text}
+        if "x" in item or "y" in item:
+            x, y = item.get("x"), item.get("y")
+            if x is not None or y is not None:
+                position = lyric_position(item)
+                if not position or not (0 <= float(x) <= 1 and 0 <= float(y) <= 1):
+                    raise ReviewError(f"第 {index + 1} 句歌詞的畫面位置無效")
+                line.update(position)
+        cleaned.append(line)
     payload = {"job_id": job_id, "lyrics": cleaned}
     _write_json(work_dir(job_dir) / "lyric_overrides.json", payload)
     return payload

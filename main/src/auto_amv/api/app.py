@@ -152,6 +152,8 @@ class ReviewLyricItem(BaseModel):
     start: float
     end: float
     text: str = Field(default="", max_length=200)
+    x: Optional[float] = Field(default=None, ge=0, le=1)
+    y: Optional[float] = Field(default=None, ge=0, le=1)
 
 
 class ReviewLyricsRequest(BaseModel):
@@ -207,6 +209,13 @@ def create_app() -> FastAPI:
 
     store = JobStore(settings.jobs_dir)
     worker = JobWorker(settings, store)
+    from auto_amv.jobs.projects import ProjectService
+
+    projects = ProjectService(settings, store, worker)
+    try:
+        projects.migrate()
+    except Exception:
+        logger.exception("legacy project migration failed")
     worker.start()
     docs_url = "/docs" if settings.enable_docs and not settings.is_production else None
     app = FastAPI(
@@ -223,8 +232,9 @@ def create_app() -> FastAPI:
         CORSMiddleware,
         allow_origins=settings.cors_origin_list,
         allow_credentials=True,
-        allow_methods=["GET", "POST", "PUT"],
-        allow_headers=["Authorization", "Content-Type", "X-Access-Token"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "X-Access-Token", "Range"],
+        expose_headers=["Content-Range", "Accept-Ranges", "Content-Length"],
     )
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.allowed_host_list)
 
@@ -490,8 +500,42 @@ def create_app() -> FastAPI:
             record = store.get(job_id)
         except (FileNotFoundError, PathSandboxError) as exc:
             raise HTTPException(status_code=404, detail="找不到工作") from exc
-        if record.get("status") not in {"failed", "succeeded"}:
+        allowed_retry = {"failed", "succeeded"}
+        if record.get("project_id"):
+            allowed_retry.add("cancelled")
+        if record.get("status") not in allowed_retry:
             raise HTTPException(status_code=409, detail="工作仍在處理中")
+        if record.get("project_id"):
+            directory = store.directory(job_id)
+            (directory / "cancel.requested").unlink(missing_ok=True)
+            store.update(job_id, cancelled=False, cancel_requested=False)
+            plan_path = directory / "work" / "edit_decision.json"
+            if not record.get("analysis_only") and plan_path.exists():
+                from auto_amv.core.project_io import read_json
+
+                plan = read_json(plan_path, {}) or {}
+                if plan.get("clips"):
+                    inputs = dict(record.get("inputs") or {})
+                    inputs["review_render"] = True
+                    owner = projects.get(str(record["project_id"]))
+                    if owner.get("active_job_id") == job_id:
+                        from auto_amv.pipeline import project_edit
+
+                        cuts = project_edit.get_cuts(directory, persist=False)
+                        if cuts.get("pending") or project_edit.materials_pending(directory):
+                            raise HTTPException(status_code=409, detail="還有未套用的調整，請從輸出設定或人工審核重新渲染")
+                        projects.refresh_job_settings(owner, store.get(job_id))
+                    store.update(
+                        job_id,
+                        status="queued",
+                        progress=0,
+                        message="依已保存的剪輯重新剪切並渲染",
+                        error=None,
+                        inputs=inputs,
+                        render_pending=True,
+                    )
+                    worker.submit(job_id)
+                    return store.get(job_id)
         store.update(job_id, status="queued", progress=0, message="重新排隊", error=None, result=None)
         worker.submit(job_id)
         return store.get(job_id)
@@ -587,7 +631,9 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=404, detail="這個工作沒有歌詞")
         import json
 
-        lyrics = json.loads(lyrics_path.read_text(encoding="utf-8"))
+        from auto_amv.api.review import load_lyrics
+
+        lyrics = load_lyrics(directory)
         audio_name = record["inputs"]["audio"]
         try:
             export_directory = export_dir(settings.exports_dir, job_id)
@@ -600,10 +646,7 @@ def create_app() -> FastAPI:
                 output_path=output_path,
                 audio_path=directory / "input" / audio_name,
                 lyrics=lyrics,
-                config=apply_job_params(
-                    apply_pipeline_overlay(settings.pipeline_config(), load_overlay(settings)),
-                    record.get("inputs", {}).get("params") or {},
-                ),
+                config=_review_config(record),
                 font_size=payload.size,
                 margin=payload.margin,
                 burn=payload.burn,
@@ -636,6 +679,13 @@ def create_app() -> FastAPI:
         return record, directory
 
     def _review_config(record: dict[str, object]) -> dict[str, object]:
+        if record.get("project_id"):
+            from auto_amv.core.project_settings import build_project_config, job_snapshot
+
+            snapshot = job_snapshot(store.directory(str(record["id"])))
+            if snapshot is not None:
+                inputs = record.get("inputs") or {}
+                return build_project_config(snapshot, str(inputs.get("style") or "balanced"), inputs)
         overlay = load_overlay(settings)
         config = apply_pipeline_overlay(settings.pipeline_config(), overlay)
         return apply_job_params(config, (record.get("inputs") or {}).get("params") or {})
@@ -670,9 +720,16 @@ def create_app() -> FastAPI:
     def preview_review(job_id: str, payload: ReviewEditRequest) -> dict[str, object]:
         record, directory = _review_record(job_id)
         try:
-            return preview_review_plan(directory, payload.model_dump(), config=_review_config(record))
+            return preview_review_plan(
+                directory,
+                payload.model_dump(),
+                config=_review_config(record),
+                draft=bool(record.get("project_id")),
+            )
         except ReviewError as exc:
-            raise HTTPException(status_code=400, detail=public_review_error(exc)) from exc
+            message = public_review_error(exc)
+            detail = {"message": message, "conflicts": exc.conflicts} if exc.conflicts else message
+            raise HTTPException(status_code=400, detail=detail) from exc
 
     @app.post("/api/jobs/{job_id}/review/render")
     def render_review(job_id: str, payload: ReviewEditRequest) -> dict[str, object]:
@@ -749,6 +806,48 @@ def create_app() -> FastAPI:
         )
         worker.submit(job_id)
         return store.get(job_id)
+
+    from auto_amv.api.projects import create_router
+
+    app.include_router(create_router(projects))
+    app.state.projects = projects
+
+    @app.middleware("http")
+    async def protect_project_jobs(request: Request, call_next):
+        import re
+
+        from fastapi.responses import JSONResponse
+
+        if request.method not in {"GET", "HEAD", "OPTIONS"}:
+            match = re.match(r"^/api/jobs/([a-f0-9]{32})(?:/|$)", request.url.path)
+            if match:
+                job_id = match.group(1)
+                try:
+                    job = store.get(job_id)
+                except (FileNotFoundError, PathSandboxError, json.JSONDecodeError):
+                    job = None
+                if job is not None:
+                    owner = job.get("project_id")
+                    candidates = []
+                    if owner:
+                        try:
+                            candidates = [projects.get(str(owner))]
+                        except HTTPException:
+                            candidates = []
+                    else:
+                        # Migrated legacy projects use the original job id when available.
+                        try:
+                            candidate = projects.get(job_id)
+                        except HTTPException:
+                            candidate = None
+                        if candidate and job_id in (candidate.get("job_ids") or []):
+                            candidates = [candidate]
+                    if any(project.get("status") in {"archived", "trashed"} for project in candidates):
+                        return JSONResponse(
+                            status_code=409,
+                            content={"detail": "專案已封存或移到回收桶，請先還原"},
+                        )
+        return await call_next(request)
 
     return app
 

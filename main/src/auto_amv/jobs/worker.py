@@ -103,7 +103,83 @@ class JobWorker:
                 return
             self.store.touch(job_id)
 
+    def cancel(self, job_id: str) -> dict:
+        directory = self.store.directory(job_id)
+        with self.store._lock:
+            record = self.store.get(job_id)
+            status = record.get("status")
+            if status not in {"queued", "running", "uploading"}:
+                return record
+            (directory / "cancel.requested").write_text("1", encoding="utf-8")
+            if status in {"queued", "uploading"}:
+                return self._finish_cancelled(job_id, record)
+            return self.store.update(job_id, cancel_requested=True, message="正在取消工作")
+
+    def _finish_cancelled(self, job_id: str, record: dict) -> dict:
+        directory = self.store.directory(job_id)
+        inputs = dict(self.store.get(job_id).get("inputs") or {})
+        previous = dict(record.get("result") or {})
+        if inputs.get("review_render"):
+            if record.get("project_id"):
+                clear_review_backup(directory)
+            else:
+                restore_review_backup(directory)
+            inputs["review_render"] = False
+        export_directory = export_dir(self.settings.exports_dir, job_id)
+        for temp in export_directory.glob("film.reviewing.*") if export_directory.exists() else []:
+            temp.unlink(missing_ok=True)
+        kept = film_path(directory, export_directory).exists()
+        analyzed = bool(record.get("analysis_completed"))
+        if kept and previous:
+            status = "succeeded"
+        elif analyzed and (directory / "work" / "scenes.json").exists():
+            status = "succeeded"
+        else:
+            status = "cancelled"
+        (directory / "cancel.requested").unlink(missing_ok=True)
+        return self.store.update(
+            job_id,
+            status=status,
+            message="工作已取消",
+            error=None,
+            cancelled=True,
+            cancel_requested=False,
+            inputs=inputs,
+            result=record.get("result") if status == "succeeded" else None,
+        )
+
     def _run(self, job_id: str) -> None:
+        from auto_amv.core.cancellation import JobCancelled, cancellation_scope
+
+        directory = self.store.directory(job_id)
+        try:
+            record = self.store.get(job_id)
+        except FileNotFoundError:
+            return
+        if not record.get("project_id"):
+            self._run_job(job_id)
+            return
+        if record.get("status") == "cancelled" or (
+            record.get("cancelled") and record.get("status") not in {"queued", "running"}
+        ):
+            return
+        with cancellation_scope(directory / "cancel.requested"):
+            try:
+                with self.store._lock:
+                    current = self.store.get(job_id)
+                    if current.get("status") not in {"queued", "running"}:
+                        return
+                    self.store.update(job_id, status="running")
+                self._run_job(job_id)
+            except JobCancelled:
+                self._finish_cancelled(job_id, record)
+
+    def _project_config(self, job_id: str) -> Optional[dict]:
+        from auto_amv.core.project_settings import job_snapshot
+
+        return job_snapshot(self.store.directory(job_id))
+
+    def _run_job(self, job_id: str) -> None:
         directory = self.store.directory(job_id)
         record = self.store.get(job_id)
         if (record.get("inputs") or {}).get("review_render"):
@@ -118,6 +194,9 @@ class JobWorker:
         output_path = export_directory / "film.mp4"
 
         def progress(percent: int, message: str) -> None:
+            from auto_amv.core.cancellation import check_cancelled
+
+            check_cancelled()
             self.store.update(job_id, status="running", progress=percent, message=message)
 
         try:
@@ -127,8 +206,14 @@ class JobWorker:
             beats_per_cut = 0 if raw_beats is None else int(raw_beats)
             style = record["inputs"].get("style") or "balanced"
             overlay = load_overlay(self.settings)
-            config = apply_style(apply_pipeline_overlay(self.settings.pipeline_config(), overlay), style, beats_per_cut)
-            config = apply_job_params(config, record["inputs"].get("params") or {})
+            snapshot = self._project_config(job_id) if record.get("project_id") else None
+            if snapshot is not None:
+                from auto_amv.core.project_settings import build_project_config
+
+                config = build_project_config(snapshot, style, record["inputs"])
+            else:
+                config = apply_style(apply_pipeline_overlay(self.settings.pipeline_config(), overlay), style, beats_per_cut)
+                config = apply_job_params(config, record["inputs"].get("params") or {})
             profile = normalize_render(config.get("render") or {})
             config.setdefault("render", {}).update(profile)
             film_name = f"film.{output_extension(profile)}"
@@ -161,6 +246,10 @@ class JobWorker:
             }
             if not use_character:
                 config["editing"]["character_weight"] = 0.0
+            if record.get("project_id"):
+                config["runtime"]["project_job"] = True
+                config["runtime"]["analysis_only"] = record.get("run_mode") == "analyze"
+                config["runtime"]["continue_project"] = record.get("run_mode") == "continue"
             runner = PipelineRunner(config)
             result = runner.run(
                 video_paths=videos,
@@ -171,6 +260,27 @@ class JobWorker:
                 progress=progress,
                 lyrics_path=Path(lyrics_path) if lyrics_path else None,
             )
+            if result.get("analysis_only"):
+                self.store.update(
+                    job_id,
+                    status="succeeded",
+                    progress=100,
+                    message="素材分析完成，請調整素材後繼續",
+                    error=None,
+                    analysis_only=True,
+                    analysis_completed=True,
+                    phase="analyzed",
+                    result={
+                        "analysis_only": True,
+                        "has_export": False,
+                        "bpm": result["rhythm"].get("bpm"),
+                        "duration": result["rhythm"].get("duration"),
+                        "style": style,
+                        "clip_count": 0,
+                        "lyric_count": len(result.get("lyrics") or []),
+                    },
+                )
+                return
             published = publish_job_export(
                 directory,
                 export_directory,
@@ -182,8 +292,17 @@ class JobWorker:
                 },
             )
             pace = result["rhythm"].get("edit_pace") or {}
+            extra = {}
+            if record.get("project_id"):
+                extra = {
+                    "analysis_only": False,
+                    "analysis_completed": True,
+                    "phase": "rendered",
+                    "render_pending": False,
+                }
             self.store.update(
                 job_id,
+                **extra,
                 status="succeeded",
                 progress=100,
                 message="完成",
@@ -235,8 +354,14 @@ class JobWorker:
         beats_per_cut = 0 if raw_beats is None else int(raw_beats)
         style = record["inputs"].get("style") or "balanced"
         overlay = load_overlay(self.settings)
-        config = apply_style(apply_pipeline_overlay(self.settings.pipeline_config(), overlay), style, beats_per_cut)
-        config = apply_job_params(config, record["inputs"].get("params") or {})
+        snapshot = self._project_config(str(record["id"])) if record.get("project_id") else None
+        if snapshot is not None:
+            from auto_amv.core.project_settings import build_project_config
+
+            config = build_project_config(snapshot, style, record["inputs"])
+        else:
+            config = apply_style(apply_pipeline_overlay(self.settings.pipeline_config(), overlay), style, beats_per_cut)
+            config = apply_job_params(config, record["inputs"].get("params") or {})
         profile = normalize_render(config.get("render") or {})
         config.setdefault("render", {}).update(profile)
         llm = effective_llm(self.settings, overlay)
@@ -285,17 +410,45 @@ class JobWorker:
         temp_path = None
 
         def progress(percent: int, message: str) -> None:
+            from auto_amv.core.cancellation import check_cancelled
+
+            check_cancelled()
             self.store.update(job_id, status="running", progress=percent, message=message)
 
         try:
-            self.store.update(job_id, status="running", progress=1, message="開始重渲染", error=None)
+            self.store.update(job_id, status="running", progress=1, message="依已保存的素材與畫面切點重新剪切", error=None)
             _ensure_free_disk(self.settings.output_dir, float(self.settings.min_free_gb))
             config, style = self._job_config(record)
+            if record.get("project_id"):
+                config["runtime"]["project_job"] = True
             film_name = f"film.{output_extension(normalize_render(config.get('render') or {}))}"
             output_path = export_directory / film_name
             temp_path = export_directory / f"film.reviewing.{output_extension(normalize_render(config.get('render') or {}))}"
             if temp_path.exists():
                 temp_path.unlink()
+            if record.get("project_id"):
+                from auto_amv.core.project_io import LOCK
+                from auto_amv.pipeline.draft_edit import save_resolved
+
+                with LOCK:
+                    save_resolved(directory, config)
+            from auto_amv.core.project_io import LOCK
+            from auto_amv.pipeline.draft_edit import save_resolved
+            from auto_amv.pipeline.rerender_edit import prepare_rerender
+            from auto_amv.pipeline.scene_refresh import refresh_used_scenes
+
+            if refresh_used_scenes(directory, config, progress=progress):
+                with LOCK:
+                    save_resolved(directory, config)
+            rerender_plan = prepare_rerender(directory, config, progress=progress)
+            for _ in range(3):
+                if not refresh_used_scenes(directory, config, progress=progress):
+                    break
+                with LOCK:
+                    save_resolved(directory, config)
+            from auto_amv.core.project_io import read_json
+
+            rerender_plan = read_json(directory / "work" / "edit_decision.json", {}) or rerender_plan
             runner = PipelineRunner(config)
             result = runner.render_existing(
                 audio_path=audio,
@@ -323,12 +476,23 @@ class JobWorker:
                     "duration": result["rhythm"].get("duration"),
                 },
             )
+            from auto_amv.pipeline.rerender_edit import finish_rerender
+
+            finish_rerender(directory, job_id)
             pace = result["rhythm"].get("edit_pace") or {}
             inputs = dict(record.get("inputs") or {})
             inputs["review_render"] = False
             clear_review_backup(directory)
+            extra = {}
+            if record.get("project_id"):
+                extra = {
+                    "analysis_only": False,
+                    "phase": "rendered",
+                    "render_pending": False,
+                }
             self.store.update(
                 job_id,
+                **extra,
                 status="succeeded",
                 progress=100,
                 message="重渲染完成",
@@ -348,6 +512,8 @@ class JobWorker:
                     "style": style,
                     "has_export": bool(published.get("film")),
                     "has_subtitles": bool(result.get("subtitle_path")),
+                    "burn_subtitles": bool((config.get("render") or {}).get("burn_subtitles", False)),
+                    "director_source": rerender_plan.get("director_source") or previous_result.get("director_source") or "rules",
                     "flash_count": ((result.get("timeline_qa") or {}).get("flash_count")),
                     "offbeat_planned": ((result.get("timeline_qa") or {}).get("offbeat_planned")),
                     "missed_cuts": ((result.get("timeline_qa") or {}).get("missed_cuts")),
@@ -360,7 +526,11 @@ class JobWorker:
                 self.store.update(job_id, status="running", message="後端重新啟動，等待繼續處理")
                 return
             logger.exception("review render %s failed", job_id)
-            restore_review_backup(directory)
+            if record.get("project_id"):
+                # The previous film remains available; keep the user's edits for another render.
+                clear_review_backup(directory)
+            else:
+                restore_review_backup(directory)
             if temp_path is not None and temp_path.exists():
                 temp_path.unlink(missing_ok=True)
             inputs = dict(record.get("inputs") or {})
@@ -374,6 +544,7 @@ class JobWorker:
                 error=public_job_error(exc),
                 inputs=inputs,
                 result=previous_result if kept else None,
+                **({"render_pending": True} if record.get("project_id") else {}),
             )
             (directory / "error.log").write_text(str(exc), encoding="utf-8")
 

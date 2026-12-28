@@ -261,12 +261,85 @@ class PipelineRunner:
                 json.dumps(rhythm, ensure_ascii=False, indent=2), encoding="utf-8"
             )
 
+        project_job = bool((self.config.get("runtime") or {}).get("project_job"))
+        if project_job:
+            from auto_amv.core.project_io import write_json
+
+            write_json(
+                work_dir / "analysis_config.json",
+                {
+                    key: self.config[key]
+                    for key in ("editing", "rhythm", "render", "refine", "oped", "timeline_qa")
+                    if key in self.config
+                },
+            )
+        if project_job and self.config["runtime"].get("analysis_only"):
+            from auto_amv.pipeline.project_edit import get_cuts
+
+            report(60, "素材分析完成")
+            get_cuts(work_dir.parent)
+            return {
+                "rhythm": rhythm,
+                "videos": videos,
+                "plan": {},
+                "lyrics": lyrics,
+                "analysis_only": True,
+            }
+
         report(62, "產生對拍剪輯表")
         runtime = dict(self.config.get("runtime") or {})
         runtime["audio_path"] = str(audio_path)
         self.config["runtime"] = runtime
         self._attach_review(work_dir)
         videos, rhythm = apply_job_overrides(videos, rhythm, work_dir)
+
+        if project_job and runtime.get("continue_project"):
+            from auto_amv.pipeline.project_edit import commit_plan, get_cuts, plan_fixed
+
+            directory = work_dir.parent
+            cuts = get_cuts(directory)
+            existing = None
+            if (work_dir / "edit_decision.json").exists():
+                existing = json.loads((work_dir / "edit_decision.json").read_text(encoding="utf-8"))
+            from auto_amv.pipeline.project_edit import materials_pending
+
+            if existing and existing.get("clips") and not cuts.get("pending") and not materials_pending(directory):
+                plan = existing
+            else:
+                from auto_amv.pipeline.project_edit import EditConflict, record_initial_cuts
+
+                try:
+                    plan = plan_fixed(directory, cuts, self.config, mode="cuts")
+                    commit_plan(directory, directory.name, cuts, plan)
+                except EditConflict:
+                    untouched = not existing and all(
+                        segment.get("origin") == "auto"
+                        and not segment.get("locked")
+                        and segment.get("preferred_video_id") is None
+                        and not segment.get("note")
+                        for segment in cuts["segments"]
+                    )
+                    if not untouched:
+                        raise
+                    # Initial automatic cuts may adapt to the available source footage.
+                    effective_lyrics = apply_lyric_overrides(
+                        lyrics, load_lyric_overrides(work_dir)
+                    )
+                    plan = direct_edit(
+                        videos, rhythm, self.config, lyrics=effective_lyrics, allow_llm=False
+                    )
+                    record_initial_cuts(work_dir, plan, float(rhythm["duration"]))
+                    from auto_amv.pipeline.project_edit import get_cuts as reload_cuts
+
+                    commit_plan(directory, directory.name, reload_cuts(directory), plan)
+            return self.render_existing(
+                audio_path=audio_path,
+                work_dir=work_dir,
+                output_path=output_path,
+                allowed_roots=allowed_roots,
+                progress=progress,
+            )
+
         with meter.measure("director"):
             plan = direct_edit(videos, rhythm, self.config, lyrics=lyrics)
         agent_trace = plan.pop("agent_trace", None)
@@ -277,6 +350,10 @@ class PipelineRunner:
         (work_dir / "edit_decision_rough.json").write_text(
             json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8"
         )
+        if project_job:
+            from auto_amv.pipeline.project_edit import record_initial_cuts
+
+            record_initial_cuts(work_dir, plan, float(rhythm["duration"]))
         refine_report = None
         if bool((self.config.get("refine") or {}).get("enabled", True)):
             report(66, "計算適配分數並調整")
@@ -296,9 +373,18 @@ class PipelineRunner:
                 )
             except Exception as exc:
                 logger.warning("refine failed, keep rough cut: %s", exc)
+        if project_job:
+            from auto_amv.pipeline.project_edit import record_initial_cuts
+
+            record_initial_cuts(work_dir, plan, float(rhythm["duration"]))
         (work_dir / "edit_decision.json").write_text(
             json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8"
         )
+        if project_job:
+            from auto_amv.pipeline.draft_edit import save_resolved
+
+            save_resolved(work_dir.parent, self.config)
+            plan = json.loads((work_dir / "edit_decision.json").read_text(encoding="utf-8"))
 
         report(74, "上字幕與片尾並合成成片")
         with meter.measure("render"):
@@ -367,12 +453,22 @@ class PipelineRunner:
         rhythm = json.loads(rhythm_path.read_text(encoding="utf-8"))
         videos = json.loads(scenes_path.read_text(encoding="utf-8"))
         videos, rhythm = apply_job_overrides(videos, rhythm, work_dir)
+        if (self.config.get("runtime") or {}).get("project_job") and (work_dir / "project_materials.json").exists():
+            from auto_amv.pipeline.overrides import apply_scene_overrides
+            from auto_amv.pipeline.project_edit import applied_materials
+
+            raw_videos = json.loads(scenes_path.read_text(encoding="utf-8"))
+            videos = apply_scene_overrides(raw_videos, applied_materials(work_dir.parent))
         plan = json.loads(plan_path.read_text(encoding="utf-8"))
         lyrics_path = work_dir / "lyrics.json"
         lyrics = json.loads(lyrics_path.read_text(encoding="utf-8")) if lyrics_path.exists() else []
         lyrics = apply_lyric_overrides(lyrics if isinstance(lyrics, list) else [], load_lyric_overrides(work_dir))
-        plan = validate_edit(plan, videos, float(rhythm.get("duration") or plan.get("audio_duration") or 0.0))
-        report(74, "依審核剪輯表重出成片")
+        try:
+            plan = validate_edit(plan, videos, float(rhythm.get("duration") or plan.get("audio_duration") or 0.0))
+        except ValueError as exc:
+            from auto_amv.pipeline.draft_edit import validation_conflict
+
+            raise validation_conflict(exc, plan) from exc
         render_edit(
             plan=plan,
             audio_path=audio_path,
