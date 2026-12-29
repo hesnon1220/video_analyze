@@ -66,8 +66,28 @@ test("save review edits and preview current materials", async ({ page }) => {
     await expect(thumb).toHaveAttribute("src", new RegExp(`/${saved.clips[1].video_id}/${saved.clips[1].scene_id}/thumbnail`));
 
     await page.getByTestId("review-clip-1").click();
+    // A rendered film remains visible after edits. Simulate a project without a
+    // film to verify that source-segment preview is still available in that case.
+    await expect(page.getByTestId("review-edit-preview")).toHaveCount(0);
+    await expect(page.getByTestId("review-render-pending")).toBeVisible();
+    const projectRoute = new RegExp(`/api/projects/${id}(?:\\?.*)?$`);
+    await page.route(projectRoute, async (route) => {
+      if (route.request().method() !== "GET") {
+        await route.continue();
+        return;
+      }
+      const response = await route.fetch();
+      const data = await response.json();
+      data.has_film = false;
+      data.film_job_id = null;
+      await route.fulfill({ response, json: data });
+    });
+    await page.reload();
+    await expect(page.getByTestId("review-clip-1")).toBeVisible({ timeout: 20000 });
+    await page.getByTestId("review-clip-1").click();
     const preview = page.getByTestId("review-edit-preview").locator("video");
     await expect(preview).toBeVisible();
+    await expect(page.getByTestId("review-edit-preview")).toContainText("素材預覽");
     await expect
       .poll(async () =>
         preview.evaluate((v: HTMLVideoElement) => ({
@@ -155,8 +175,11 @@ test("save review edits and preview current materials", async ({ page }) => {
       .toBeTruthy();
     await page.getByTestId("review-play").click();
 
-    await page.getByTestId("review-preview-mode").click();
+    await page.unroute(projectRoute);
+    await page.reload();
+    await expect(page.getByTestId("review-clip-1")).toBeVisible({ timeout: 20000 });
     await expect(page.getByTestId("review-edit-preview")).toHaveCount(0);
+    await expect(page.locator(".re-preview > video")).toBeVisible();
   } finally {
     await page.goto("about:blank");
     await page.request.delete(`/api/projects/${id}`);

@@ -96,7 +96,7 @@ test("move lyrics, pan and zoom timeline, preview lyrics and grid", async ({ pag
     const previewLyric = page.getByTestId("review-lyric-preview");
     await expect(previewLyric).toHaveText("第二句測試歌詞");
     const lb = (await previewLyric.boundingBox())!;
-    await drag(page, lb.x + lb.width / 2, lb.y + lb.height / 2, 40, -150);
+    await drag(page, lb.x + lb.width / 2, lb.y + lb.height / 2, 40, -150, 500);
     await expect.poll(async () => (await review()).lyrics[1].y ?? null, { timeout: 10000 }).not.toBeNull();
     current = await review();
     expect(current.lyrics[1].y).toBeLessThan(0.8);
@@ -137,7 +137,7 @@ test("move lyrics, pan and zoom timeline, preview lyrics and grid", async ({ pag
     await workflow.getByRole("button", { name: /人工審核/ }).click();
     await expect(timeline).toBeVisible({ timeout: 20000 });
     await expect.poll(async () => master.evaluate((video: HTMLVideoElement) => video.readyState)).toBeGreaterThan(0);
-    await expect(page.locator(".re-message.error")).toHaveCount(0);
+    await expect.poll(async () => (await page.locator(".re-message.error").allTextContents()).join("\n")).toBe("");
 
     // If the primary film URL fails, load the same film through the project endpoint.
     await page.route(new RegExp(`/api/jobs/${job}/download`), (route) => route.fulfill({ status: 404, body: "" }));

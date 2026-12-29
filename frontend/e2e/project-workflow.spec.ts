@@ -232,10 +232,12 @@ test("real project goes from upload through analysis, editing, and rendering", a
 
     await page.goto(`/#/projects/${id}/export`);
     await expect(page.getByTestId("export-page")).toBeVisible();
-    await expect(page.getByRole("link", { name: "下載成片" })).toBeVisible();
+    await page.getByTestId("output-confirm").click();
+    await expect(page.getByTestId("confirm-page")).toBeVisible();
+    await expect(page.getByTestId("confirm-download")).toBeVisible();
     const film = await page.request.get(`/api/projects/${id}/film`, { headers: { Range: "bytes=0-1023" } });
     expect([200, 206]).toContain(film.status());
-    await page.getByRole("button", { name: "標示為已完成" }).click();
+    await page.getByRole("button", { name: "確認並完成" }).click();
     await expect.poll(async () => (await json(page.request, `/api/projects/${id}`)).status).toBe("completed");
 
     await page.getByTestId("nav-projects").click();
