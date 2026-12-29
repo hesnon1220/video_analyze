@@ -4,7 +4,10 @@ import SettingsPage from "./SettingsPage";
 import ProjectsPage, { errorText } from "./ProjectsPage";
 import StudioPage from "./StudioPage";
 import MaterialsPage from "./MaterialsPage";
-import { ExportPage, HistoryPage, ProcessingPage, ProgressPage, ProjectStep } from "./ProjectWorkflow";
+import { ConfirmPage, ExportPage, HistoryPage, ProcessingPage, ProgressPage, ProjectStep } from "./ProjectWorkflow";
+import SubtitlePage from "./SubtitlePage";
+import { flushSaves, getSaveStatus, hasSavers, rememberRenderOrigin, subscribeSaveStatus, takeRenderOrigin } from "./workflow";
+import "./subtitles.css";
 import {
   HealthPayload,
   PlatformSettings,
@@ -36,7 +39,7 @@ type Route = {
   scene?: number;
 };
 
-const PROJECT_STEPS: ProjectStep[] = ["studio", "processing", "materials", "review", "export"];
+const PROJECT_STEPS: ProjectStep[] = ["studio", "processing", "materials", "review", "subtitles", "export", "confirm"];
 
 const FALLBACK_STYLES: StyleOption[] = [
   { id: "balanced", label: "均衡", beats_per_cut: 0 },
@@ -94,9 +97,11 @@ const NAV: { id: GlobalPage | ProjectStep; label: string; icon: string; testId: 
 const STEP_NAV: { id: ProjectStep; label: string; icon: string; testId: string }[] = [
   { id: "studio", label: "工作室", icon: "🎬", testId: "nav-studio" },
   { id: "processing", label: "自動剪輯", icon: "🔄", testId: "nav-processing" },
-  { id: "materials", label: "素材調整", icon: "🎞️", testId: "nav-materials" },
   { id: "review", label: "人工審核", icon: "✂️", testId: "nav-review" },
+  { id: "materials", label: "素材調整", icon: "🎞️", testId: "nav-materials" },
+  { id: "subtitles", label: "字幕設定", icon: "💬", testId: "nav-subtitles" },
   { id: "export", label: "輸出設定", icon: "📤", testId: "nav-export" },
+  { id: "confirm", label: "確認輸出", icon: "✅", testId: "nav-confirm" },
 ];
 
 function stepUnavailable(project: Project, step: ProjectStep): string {
@@ -109,6 +114,14 @@ function stepUnavailable(project: Project, step: ProjectStep): string {
   if (step === "review") {
     if (isActiveJob(project.job)) return "專案處理中";
     return project.has_plan ? "" : "尚未產生剪輯結果";
+  }
+  if (step === "subtitles") {
+    if (isActiveJob(project.job)) return "專案處理中";
+    return project.job && (project.has_plan || project.has_materials || project.has_film) ? "" : "尚未完成音樂與素材分析";
+  }
+  if (step === "confirm") {
+    if (isActiveJob(project.job)) return "專案處理中";
+    return project.has_film ? "" : "尚未產生可確認的成片";
   }
   if (step === "export") {
     if (isActiveJob(project.job)) return "專案處理中";
@@ -137,7 +150,7 @@ export default function App() {
   const [showStatus, setShowStatus] = useState(false);
   const [lastProject, setLastProject] = useState<string | null>(() => window.sessionStorage.getItem("amv.project"));
   const [sidebarChoice, setSidebarChoice] = useState<string | null>(() => window.localStorage.getItem("amv.sidebar.collapsed"));
-  const editing = route.page === "review" || route.page === "materials";
+  const editing = route.page === "review" || route.page === "materials" || route.page === "subtitles";
   const collapsed = sidebarChoice == null ? editing : sidebarChoice === "1";
 
   const updateProject = useCallback((next: Project) => {
@@ -179,10 +192,33 @@ export default function App() {
     return window.confirm("還有未保存的修改，確定離開？");
   }
 
+  const navigating = useRef(false);
+  const [saveStatus, setSaveStatus] = useState(getSaveStatus());
+  useEffect(() => subscribeSaveStatus(() => setSaveStatus(getSaveStatus())), []);
+
   function navigate(next: Route, replace = false, force = false) {
     const hash = routeHash(next);
     if (hash === currentHash.current) return;
+    if (!force && hasSavers()) {
+      if (navigating.current) return;
+      navigating.current = true;
+      const origin = currentHash.current;
+      void flushSaves()
+        .then(() => {
+          if (currentHash.current === origin) commitNavigation(next, replace);
+        })
+        .catch((err) => setError(`無法離開目前頁面：${errorText(err)}`))
+        .finally(() => {
+          navigating.current = false;
+        });
+      return;
+    }
     if (!force && !confirmLeave()) return;
+    commitNavigation(next, replace);
+  }
+
+  function commitNavigation(next: Route, replace = false) {
+    const hash = routeHash(next);
     if (replace) window.history.replaceState(null, "", hash);
     else window.history.pushState(null, "", hash);
     currentHash.current = hash;
@@ -195,15 +231,35 @@ export default function App() {
     const onHash = () => {
       const hash = window.location.hash || "#/projects";
       if (hash === currentHash.current) return;
+      const commit = () => {
+        currentHash.current = hash;
+        const next = parseRoute(hash);
+        routeRef.current = next;
+        setRoute(next);
+        setError("");
+      };
+      if (hasSavers()) {
+        window.history.replaceState(null, "", currentHash.current);
+        if (navigating.current) return;
+        navigating.current = true;
+        const origin = currentHash.current;
+        void flushSaves()
+          .then(() => {
+            if (currentHash.current !== origin) return;
+            window.history.pushState(null, "", hash);
+            commit();
+          })
+          .catch((err) => setError(`無法離開目前頁面：${errorText(err)}`))
+          .finally(() => {
+            navigating.current = false;
+          });
+        return;
+      }
       if (!confirmLeave()) {
         window.history.replaceState(null, "", currentHash.current);
         return;
       }
-      currentHash.current = hash;
-      const next = parseRoute(hash);
-      routeRef.current = next;
-      setRoute(next);
-      setError("");
+      commit();
     };
     window.addEventListener("hashchange", onHash);
     window.addEventListener("popstate", onHash);
@@ -296,10 +352,12 @@ export default function App() {
     previous.current = { id: project.id, active: nowActive };
     if (before && before.id === project.id && before.active && !nowActive) {
       if (routeRef.current.projectId === project.id && routeRef.current.page === "processing") {
+        const origin = takeRenderOrigin(project.id);
         if (project.analysis_only || (project.job?.status as string) === "analyzed") {
           navigate({ page: "materials", projectId: project.id }, true, true);
         } else if (project.job?.status === "succeeded" && project.has_plan && !project.job.error) {
-          navigate({ page: "review", projectId: project.id }, true, true);
+          const target = ["review", "materials", "subtitles", "export"].includes(origin) ? (origin as ProjectStep) : "review";
+          navigate({ page: target, projectId: project.id }, true, true);
         }
       }
     }
@@ -440,13 +498,18 @@ export default function App() {
                   className={step === item.id ? "active" : ""}
                   disabled={Boolean(reason)}
                   title={reason || item.label}
+                  aria-current={step === item.id ? "step" : undefined}
                   onClick={() => go(item.id)}
                 >
                   {index + 1}. {item.label}
+                  {step === item.id && ["review", "materials", "subtitles", "export"].includes(item.id) ? (
+                    <small>{saveStatus || "已保存"}</small>
+                  ) : null}
                 </button>
               );
             })}
           </nav>
+          {project.render_pending && !isActiveJob(project.job) ? <span className="workflow-pending">有修改尚未渲染</span> : null}
         </div>
         {readOnly ? (
           <div className="project-notice">
@@ -508,14 +571,23 @@ export default function App() {
             readOnly={readOnly || project.status === "completed"}
             onSelect={() => undefined}
             onRenderStart={() => {
+              rememberRenderOrigin(project.id, "review");
               void refreshProject();
               navigate({ page: "processing", projectId: project.id }, false, true);
+            }}
+            onOpenSubtitles={(index) => {
+              const params = index != null && index >= 0 ? `?lyric=${index}` : "";
+              window.location.hash = `#/projects/${project.id}/subtitles${params}`;
             }}
             onOpenMaterial={(video, scene) => navigate({ page: "materials", projectId: project.id, video, scene })}
             initialEditorState={project.editor_state}
             onEditorStateChange={saveEditorState}
             fps={Number(project.settings?.params?.render?.fps) || 30}
           />
+        ) : step === "subtitles" ? (
+          <SubtitlePage key={`${project.id}:${project.active_job_id}`} project={project} go={go} onRefresh={refreshProject} />
+        ) : step === "confirm" ? (
+          <ConfirmPage key={project.id} project={project} onChange={updateProject} onRefresh={refreshProject} go={go} />
         ) : step === "export" ? (
           <ExportPage key={project.id} project={project} onChange={updateProject} onRefresh={refreshProject} go={go} />
         ) : null}

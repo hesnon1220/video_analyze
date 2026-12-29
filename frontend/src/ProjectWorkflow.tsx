@@ -7,13 +7,15 @@ import {
   retryJob,
   subtitleUrl,
   timelineChartUrl,
-  updateSubtitles,
 } from "./api";
 import { PROJECT_STATUS_LABELS, Project, isActiveJob, isReadOnly, projectBase, projectRequest } from "./projects";
 import { dateText, errorText } from "./ProjectsPage";
 import OutputSettings from "./OutputSettings";
+import FilmPreview, { renderedSubtitleMode } from "./FilmPreview";
+import { OUTPUT_LABELS, subtitleUrl as projectSubtitleUrl } from "./subtitles";
+import { WorkflowFooter } from "./workflow";
 
-export type ProjectStep = "studio" | "processing" | "materials" | "review" | "export";
+export type ProjectStep = "studio" | "processing" | "materials" | "review" | "subtitles" | "export" | "confirm";
 
 const STEPS = [
   { at: 0, label: "上傳與排隊" },
@@ -147,7 +149,7 @@ export function ProcessingPage({ project, onChange, onRefresh, go }: WorkflowPro
                   })
                 }
               >
-                {project.has_plan && !project.analysis_only ? "依目前剪輯重新剪切與渲染" : "重試"}
+                {project.has_plan && !project.analysis_only ? "重新渲染成片" : "重試"}
               </button>
             ) : null}
             {analyzed ? (
@@ -181,17 +183,19 @@ export function ProcessingPage({ project, onChange, onRefresh, go }: WorkflowPro
   );
 }
 
+function previousFilm(project: Project): string {
+  return `${projectBase(project.id)}/film?job_id=${encodeURIComponent(project.active_job_id || "")}`;
+}
+
+function downloadName(project: Project): string {
+  const output = String(project.job?.result?.output || "film.mp4");
+  const ext = output.includes(".") ? output.split(".").pop() : "mp4";
+  return `${project.name || "film"}.${ext}`;
+}
+
 export function ExportPage({ project, onChange, onRefresh, go }: WorkflowProps) {
   const job = project.job;
   const [analysis, setAnalysis] = useState<AnalysisPayload | null>(null);
-  const [subtitleSize, setSubtitleSize] = useState(56);
-  const [subtitleMargin, setSubtitleMargin] = useState(48);
-  const [burn, setBurn] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [message, setMessage] = useState("");
-  const [version, setVersion] = useState(0);
-  const readOnly = isReadOnly(project) || isActiveJob(job);
 
   useEffect(() => {
     let cancelled = false;
@@ -208,131 +212,39 @@ export function ExportPage({ project, onChange, onRefresh, go }: WorkflowProps) 
     };
   }, [job?.id, job?.status, project.has_plan]);
 
-  async function run(action: () => Promise<void>) {
-    setBusy(true);
-    setError("");
-    setMessage("");
-    try {
-      await action();
-    } catch (err) {
-      setError(errorText(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
   const filmReady = Boolean(job && project.has_film);
-  const url = job ? downloadUrl(job.id) : "";
 
   return (
     <section className="panel export-page" data-testid="export-page">
       <div className="pm-heading">
         <div>
           <h2 className="page-title">輸出設定</h2>
-          <p className="placeholder">設定這個專案的影片格式與畫質，輸出後可檢查並下載成片與字幕。</p>
-        </div>
-        <div className="pm-actions">
-          {project.status === "completed" ? (
-            <button
-              type="button"
-              className="secondary"
-              disabled={busy}
-              onClick={() =>
-                void run(async () => {
-                  onChange(await projectRequest<Project>(`${projectBase(project.id)}/status`, "POST", { status: "in_progress" }));
-                })
-              }
-            >
-              改回進行中
-            </button>
-          ) : (
-            <button
-              type="button"
-              disabled={readOnly || busy || !filmReady}
-              onClick={() =>
-                void run(async () => {
-                  onChange(await projectRequest<Project>(`${projectBase(project.id)}/status`, "POST", { status: "completed" }));
-                  setMessage("專案已標示為完成。");
-                })
-              }
-            >
-              標示為已完成
-            </button>
-          )}
+          <p className="placeholder">選擇影片格式、畫質與字幕輸出方式。需要調整畫面或字幕時，可返回前面的步驟。</p>
         </div>
       </div>
       {job?.error ? <p className="error">{explainError(job.error)}</p> : null}
-      {project.render_pending && project.has_film ? (
-        <p className="message">目前的剪輯或輸出設定尚未渲染，下方是上一份成片。</p>
-      ) : null}
-      <OutputSettings project={project} onChange={onChange} onRefresh={onRefresh} onStarted={() => go("processing")} />
-      {error ? <p className="error">{error}</p> : null}
-      {message ? <p className="message">{message}</p> : null}
-      {filmReady && job ? (
-        <>
-          <video className="export-video" src={`${url}?v=${encodeURIComponent(project.updated_at)}-${version}`} controls />
-          <div className="pm-actions export-downloads">
-            {project.render_pending ? (
-              <button type="button" disabled data-testid="export-download-pending">
-                請先重新渲染再下載成片
-              </button>
-            ) : job.status === "succeeded" ? (
-              <>
-                <a className="download" href={url}>
-                  下載成片
-                </a>
-                {job.result?.has_subtitles || job.result?.lyric_count ? (
-                  <a className="download secondary-link" href={subtitleUrl(job.id)}>
-                    下載字幕檔
-                  </a>
-                ) : null}
-              </>
-            ) : (
-              <a className="download" href={`${projectBase(project.id)}/film`}>
-                下載成片
-              </a>
-            )}
-          </div>
-          {job.result?.lyric_count && job.status === "succeeded" ? (
-            <details className="export-details">
-              <summary>調整字幕</summary>
-              <div className="subtitle-block">
-                <label className="slider">
-                  <span>字幕大小 {subtitleSize}</span>
-                  <input type="range" min={24} max={84} value={subtitleSize} onChange={(event) => setSubtitleSize(Number(event.target.value))} />
-                </label>
-                <label className="slider">
-                  <span>字幕邊距 {subtitleMargin}</span>
-                  <input type="range" min={16} max={96} value={subtitleMargin} onChange={(event) => setSubtitleMargin(Number(event.target.value))} />
-                </label>
-                <label className="toggle">
-                  <input type="checkbox" checked={burn} onChange={(event) => setBurn(event.target.checked)} />
-                  <span>同時燒進成片</span>
-                </label>
-                <button
-                  type="button"
-                  className="secondary pm-inline"
-                  disabled={readOnly || busy}
-                  onClick={() =>
-                    void run(async () => {
-                      await updateSubtitles(job.id, subtitleSize, subtitleMargin, burn);
-                      setVersion((value) => value + 1);
-                      setMessage("字幕已更新。");
-                    })
-                  }
-                >
-                  重出字幕
-                </button>
-              </div>
-            </details>
-          ) : null}
-        </>
-      ) : (
-        <p className="placeholder">這個專案還沒有成片。</p>
-      )}
+      <OutputSettings project={project} onChange={onChange} onRefresh={onRefresh} onStarted={() => go("processing")} go={go} />
 
       <details className="export-details">
-        <summary>詳細資訊</summary>
+        <summary>詳細資訊與目前成片</summary>
+        {filmReady && job ? (
+          <>
+            <FilmPreview project={project} />
+            <div className="pm-actions export-downloads">
+              {project.render_pending ? (
+                <a className="download secondary-link" href={previousFilm(project)} download={downloadName(project)}>
+                  下載上一版成片
+                </a>
+              ) : (
+                <a className="download secondary-link" href={job.status === "succeeded" ? downloadUrl(job.id) : previousFilm(project)}>
+                  下載成片
+                </a>
+              )}
+            </div>
+          </>
+        ) : (
+          <p className="placeholder">這個專案還沒有成片。</p>
+        )}
         {job ? (
           <>
             <p className="meta">
@@ -350,6 +262,122 @@ export function ExportPage({ project, onChange, onRefresh, go }: WorkflowProps) 
           </>
         ) : null}
       </details>
+    </section>
+  );
+}
+
+export function ConfirmPage({ project, onChange, go }: WorkflowProps) {
+  const job = project.job;
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const pending = Boolean(project.render_pending || (project as Project & { inputs_changed?: boolean }).inputs_changed);
+  const ready = Boolean(job && project.has_film && !pending && !isActiveJob(job));
+  const completed = project.status === "completed";
+  const render = project.settings?.params?.render || {};
+  const output = String(job?.result?.output || "film.mp4");
+  const container = output.split(".").pop()?.toUpperCase() || "MP4";
+  const mode = renderedSubtitleMode(project);
+  const hasSubtitles = Boolean(job?.result?.has_subtitles || job?.result?.lyric_count);
+
+  async function complete() {
+    setBusy(true);
+    setError("");
+    try {
+      onChange(await projectRequest<Project>(`${projectBase(project.id)}/status`, "POST", { status: "completed" }));
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function resume() {
+    setBusy(true);
+    setError("");
+    try {
+      if (completed) {
+        onChange(await projectRequest<Project>(`${projectBase(project.id)}/status`, "POST", { status: "in_progress" }));
+      }
+      go("review");
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const download = job ? (job.status === "succeeded" ? downloadUrl(job.id) : previousFilm(project)) : "";
+
+  return (
+    <section className="panel export-page" data-testid="confirm-page">
+      <div className="pm-heading">
+        <div>
+          <h2 className="page-title">確認輸出</h2>
+          <p className="placeholder">檢查最新成片與字幕。確認無誤後，可下載成片並將專案標示為完成。</p>
+        </div>
+      </div>
+      {error ? <p className="error">{error}</p> : null}
+      {job?.error ? <p className="error">{explainError(job.error)}</p> : null}
+      {!project.has_film ? <p className="placeholder">這個專案還沒有成片，請返回輸出設定開始渲染。</p> : null}
+      {project.has_film && pending ? (
+        <p className="message">有修改尚未渲染。請返回輸出設定重新渲染，確認最新成片後再輸出。</p>
+      ) : null}
+      {project.has_film ? (
+        <>
+          <div className="confirm-meta" data-testid="confirm-meta">
+            <span>格式：{container}</span>
+            <span>解析度：{render.width || "—"}×{render.height || "—"}</span>
+            <span>字幕：{hasSubtitles ? OUTPUT_LABELS[mode] || mode : "沒有字幕"}</span>
+            {job?.result?.duration ? <span>長度：{Number(job.result.duration).toFixed(1)} 秒</span> : null}
+          </div>
+          <FilmPreview project={project} />
+        </>
+      ) : null}
+      <div className="pm-actions export-downloads">
+        {ready ? (
+          <a className="download" href={download}>下載成片</a>
+        ) : project.has_film ? (
+          <a className="download secondary-link" href={previousFilm(project)} download={downloadName(project)}>下載上一版成片</a>
+        ) : null}
+        {hasSubtitles ? (
+          <>
+            <a className="download secondary-link" href={ready && job?.status === "succeeded" ? subtitleUrl(job.id) : projectSubtitleUrl(project, "/download", { format: "ass" })}>
+              下載 ASS 字幕
+            </a>
+            <a className="download secondary-link" href={projectSubtitleUrl(project, "/download", { format: "srt" })}>下載 SRT 字幕</a>
+          </>
+        ) : null}
+        {!completed ? (
+          <button
+            type="button"
+            className="secondary"
+            data-testid="confirm-complete"
+            disabled={!ready || busy || isReadOnly(project)}
+            onClick={() => void complete()}
+          >
+            確認並完成
+          </button>
+        ) : (
+          <span className="save-state">專案已完成</span>
+        )}
+      </div>
+      <WorkflowFooter
+        back={
+          <>
+            <button type="button" className="secondary" onClick={() => go("export")}>返回輸出設定</button>
+            <button type="button" className="secondary" disabled={busy || !project.has_plan || isReadOnly(project)} onClick={() => void resume()}>
+              返回繼續調整
+            </button>
+          </>
+        }
+        info={ready ? (completed ? "可下載成片，或返回繼續調整。" : "下載不會自動將專案標示為完成。") : "請先產生最新成片。"}
+      >
+        {ready ? (
+          <a className="download workflow-primary" data-testid="confirm-download" href={download}>下載成片</a>
+        ) : (
+          <button type="button" className="workflow-primary" onClick={() => go("export")}>前往輸出設定</button>
+        )}
+      </WorkflowFooter>
     </section>
   );
 }

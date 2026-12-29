@@ -1,4 +1,5 @@
 import { PointerEvent as ReactPointerEvent, useEffect, useMemo, useRef, useState } from "react";
+import { WorkflowFooter, registerSaver, setSaveStatus } from "./workflow";
 import {
   Material,
   MaterialStatus,
@@ -293,6 +294,18 @@ export default function MaterialsPage({ project, initialVideo, initialScene, onO
 
   const saveRef = useRef(saveAll);
   saveRef.current = saveAll;
+
+  useEffect(() => {
+    return registerSaver(async () => {
+      const ok = await saveRef.current();
+      if (!ok) throw new Error("素材調整尚未保存，請查看頁面上的錯誤說明。");
+      return true;
+    });
+  }, []);
+  useEffect(() => {
+    setSaveStatus(saveState === "保存失敗" ? "保存失敗" : dirty ? "保存中" : "已保存");
+  }, [saveState, dirty]);
+  useEffect(() => () => setSaveStatus(""), []);
 
   useEffect(() => {
     if (!dirty || readOnly) return;
@@ -942,6 +955,33 @@ export default function MaterialsPage({ project, initialVideo, initialScene, onO
           </aside>
         </div>
       ) : null}
+      <WorkflowFooter
+        back={
+          project.has_plan ? (
+            <button type="button" className="secondary" onClick={async () => { if (await saveAll()) onOpenReview(); }}>返回人工審核</button>
+          ) : (
+            <button type="button" className="secondary" onClick={() => { window.location.hash = `#/projects/${project.id}/studio`; }}>返回工作室</button>
+          )
+        }
+        info={
+          !project.has_plan
+            ? "調整素材後，按上方「開始編排並生成」。"
+            : pending || dirty
+              ? "素材調整尚未套用；可按上方「套用並重新編排」，或在輸出時一併套用。"
+              : "素材調整已保存。"
+        }
+      >
+        <button
+          type="button"
+          className="workflow-primary"
+          data-testid="materials-next-subtitles"
+          onClick={async () => {
+            if (await saveAll()) window.location.hash = `#/projects/${project.id}/subtitles`;
+          }}
+        >
+          下一步：字幕設定
+        </button>
+      </WorkflowFooter>
     </section>
   );
 }

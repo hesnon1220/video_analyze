@@ -1,6 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Project, isActiveJob, isReadOnly, patchProject, projectBase, projectRequest } from "./projects";
 import { errorText } from "./ProjectsPage";
+import { LAYOUT_LABELS, SubtitleData, subtitleUrl } from "./subtitles";
+import { WorkflowFooter, registerSaver, rememberRenderOrigin, setSaveStatus } from "./workflow";
+import type { ProjectStep } from "./ProjectWorkflow";
+import "./subtitles.css";
 
 type Output = {
   container: string;
@@ -15,6 +19,7 @@ type Output = {
   video_bitrate: number;
   audio_bitrate: number;
   burn_subtitles: boolean;
+  subtitle_output: "burn" | "embed" | "none";
   subtitle_size: number;
   subtitle_margin: number;
   end_card_sec: number;
@@ -72,17 +77,43 @@ type Props = {
   onChange: (project: Project) => void;
   onRefresh: () => Promise<void>;
   onStarted: () => void;
+  go: (step: ProjectStep) => void;
 };
 
-export default function OutputSettings({ project, onChange, onRefresh, onStarted }: Props) {
-  const [form, setForm] = useState<Output | null>(null);
-  const [saved, setSaved] = useState<Output | null>(null);
+function outputPayload(form: Output): Record<string, unknown> {
+  const result: Record<string, unknown> = { ...form };
+  delete result.subtitle_size;
+  delete result.subtitle_margin;
+  result.burn_subtitles = form.subtitle_output === "burn";
+  return result;
+}
+
+export default function OutputSettings({ project, onChange, onRefresh, onStarted, go }: Props) {
+  const [form, setFormState] = useState<Output | null>(null);
+  const [saved, setSavedState] = useState<Output | null>(null);
+  const formRef = useRef<Output | null>(null);
+  const savedRef = useRef<Output | null>(null);
+  const saving = useRef<Promise<void> | null>(null);
+  const [subtitle, setSubtitle] = useState<SubtitleData | null>(null);
+  const [notice, setNotice] = useState("");
+  const [pendingCuts, setPendingCuts] = useState(false);
+
+  function setForm(value: Output | null | ((current: Output | null) => Output | null)) {
+    const next = typeof value === "function" ? value(formRef.current) : value;
+    formRef.current = next;
+    setFormState(next);
+  }
+
+  function setSaved(value: Output | null) {
+    savedRef.current = value;
+    setSavedState(value);
+  }
   const [ratio, setRatio] = useState("16:9");
   const [customFps, setCustomFps] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
-  const disabled = busy || isReadOnly(project) || isActiveJob(project.job);
+  const disabled = busy || isReadOnly(project) || isActiveJob(project.job) || project.status === "completed";
   const dirty = Boolean(form && saved && JSON.stringify(form) !== JSON.stringify(saved));
 
   useEffect(() => {
@@ -93,8 +124,12 @@ export default function OutputSettings({ project, onChange, onRefresh, onStarted
     projectRequest<{ render: Output }>(`${projectBase(project.id)}/output-settings`)
       .then(({ render }) => {
         if (cancelled) return;
-        setForm(render);
-        setSaved(render);
+        const normalized: Output = {
+          ...render,
+          subtitle_output: render.subtitle_output || (render.burn_subtitles ? "burn" : "none"),
+        };
+        setForm(normalized);
+        setSaved(normalized);
         setRatio(ratioOf(render.width, render.height));
         setCustomFps(render.fps !== "source" && !FPS.includes(String(render.fps)));
       })
@@ -145,33 +180,87 @@ export default function OutputSettings({ project, onChange, onRefresh, onStarted
     return "";
   }
 
-  async function submit(renderNow: boolean) {
-    if (!form) return;
-    const problem = validate(form);
-    if (problem) {
-      setError(problem);
-      return;
+  async function flush(): Promise<void> {
+    if (saving.current) await saving.current;
+    const operation = (async () => {
+      try {
+        while (formRef.current && savedRef.current && JSON.stringify(formRef.current) !== JSON.stringify(savedRef.current)) {
+          const snapshot = formRef.current;
+          const problem = validate(snapshot);
+          if (problem) throw new Error(problem);
+          setSaveStatus("保存中");
+          const updated = await patchProject(project.id, { settings: { params: { render: outputPayload(snapshot) } } });
+          setSaved(snapshot);
+          onChange(updated);
+        }
+        setError("");
+        setSaveStatus("已保存");
+      } catch (err) {
+        setError(errorText(err));
+        setSaveStatus("保存失敗");
+        throw err;
+      } finally {
+        saving.current = null;
+      }
+    })();
+    saving.current = operation;
+    await operation;
+  }
+
+  const flushRef = useRef(flush);
+  flushRef.current = flush;
+
+  useEffect(() => {
+    const unregister = registerSaver(() => flushRef.current());
+    return () => {
+      unregister();
+      setSaveStatus("");
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!dirty || disabled) return;
+    const handle = window.setTimeout(() => {
+      void flushRef.current().catch(() => undefined);
+    }, 500);
+    return () => window.clearTimeout(handle);
+  }, [form, dirty, disabled]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (project.active_job_id) {
+      projectRequest<SubtitleData>(subtitleUrl(project))
+        .then((value) => {
+          if (!cancelled) setSubtitle(value);
+        })
+        .catch(() => undefined);
+      projectRequest<{ pending?: boolean }>(`${projectBase(project.id)}/cuts`)
+        .then((value) => {
+          if (!cancelled) setPendingCuts(Boolean(value.pending));
+        })
+        .catch(() => undefined);
     }
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [project.id, project.active_job_id]);
+
+  async function renderNow() {
     setBusy(true);
     setError("");
     setMessage("");
     try {
-      if (renderNow) {
-        const updated = await projectRequest<Project>(`${projectBase(project.id)}/render`, "POST", {
-          render: form,
-          apply_pending: true,
-        });
-        setSaved(form);
-        document.querySelector('[data-testid="output-settings"]')?.setAttribute("data-review-dirty", "0");
-        onChange(updated);
-        onStarted();
-      } else {
-        const updated = await patchProject(project.id, { settings: { params: { render: form } } });
-        setSaved(form);
-        onChange(updated);
-        setMessage("輸出設定已保存，下次渲染時套用。");
-        await onRefresh();
-      }
+      await flushRef.current();
+      const current = formRef.current;
+      if (!current) return;
+      const updated = await projectRequest<Project>(`${projectBase(project.id)}/render`, "POST", {
+        render: outputPayload(current),
+        apply_pending: true,
+      });
+      rememberRenderOrigin(project.id, "export");
+      onChange(updated);
+      onStarted();
     } catch (err) {
       setError(errorText(err));
     } finally {
@@ -222,13 +311,16 @@ export default function OutputSettings({ project, onChange, onRefresh, onStarted
                 const audio = AUDIO_CODECS[container].includes(form.audio_codec)
                   ? form.audio_codec
                   : AUDIO_CODECS[container][0];
+                const convert = container !== "mkv" && form.subtitle_output === "embed";
                 setForm({
                   ...form,
                   container,
                   video_codec: video,
                   audio_codec: audio,
                   crf: video === "libvpx-vp9" ? form.crf : Math.min(form.crf, 51),
+                  ...(convert ? { subtitle_output: "burn" as const, burn_subtitles: true } : {}),
                 });
+                setNotice(convert ? `${container.toUpperCase()} 不支援封裝 ASS 字幕軌，已改為燒錄到影片。你也可以選擇另外提供字幕檔。` : "");
                 setMessage("");
               }}
             >
@@ -367,6 +459,57 @@ export default function OutputSettings({ project, onChange, onRefresh, onStarted
           </label>
 
           <label className="pm-field">
+            <span>片尾長度（秒，0 為不加片尾）</span>
+            <input
+              type="number"
+              min={0}
+              max={8}
+              step={0.5}
+              value={form.end_card_sec}
+              onChange={(event) => update("end_card_sec", Number(event.target.value))}
+            />
+          </label>
+
+          <label className="pm-field">
+            <span>片尾文字</span>
+            <input
+              type="text"
+              maxLength={20}
+              value={form.end_card_text}
+              onChange={(event) => update("end_card_text", event.target.value)}
+            />
+          </label>
+        </div>
+
+        <h3 className="pm-subtitle">字幕輸出方式</h3>
+        <div className="subtitle-output-choices" role="radiogroup" aria-label="字幕輸出方式">
+          {([
+            ["burn", "燒錄到影片", "字幕直接畫入影像，所有播放器都會顯示。"],
+            ...(form.container === "mkv" ? [["embed", "封裝為字幕軌", "以 ASS 封裝進 MKV，播放器可開啟或關閉字幕。"]] : []),
+            ["none", "不加入影片", "影片不含字幕，另外提供字幕檔。"],
+          ] as ["burn" | "embed" | "none", string, string][]).map(([value, label, description]) => (
+            <label key={value} className={`subtitle-output-choice${form.subtitle_output === value ? " selected" : ""}`}>
+              <input
+                type="radio"
+                name="subtitle-output"
+                data-testid={`subtitle-output-${value}`}
+                checked={form.subtitle_output === value}
+                onChange={() => {
+                  setForm({ ...form, subtitle_output: value, burn_subtitles: value === "burn" });
+                  setNotice("");
+                }}
+              />
+              <span><strong>{label}</strong><small>{description}</small></span>
+            </label>
+          ))}
+        </div>
+        {notice ? <p className="message">{notice}</p> : null}
+        {form.container !== "mkv" ? <p className="meta">選擇 MKV 可將字幕封裝為可開關的字幕軌。</p> : null}
+
+        <details className="output-advanced">
+          <summary>進階設定：編碼、位元率與編碼速度</summary>
+          <div className="output-settings-grid">
+          <label className="pm-field">
             <span>影像編碼</span>
             <select
               data-testid="output-video-codec"
@@ -463,62 +606,99 @@ export default function OutputSettings({ project, onChange, onRefresh, onStarted
             </select>
           </label>
 
-          <label className="pm-field">
-            <span>字幕</span>
-            <select
-              value={form.burn_subtitles ? "burn" : "separate"}
-              onChange={(event) => update("burn_subtitles", event.target.value === "burn")}
-            >
-              <option value="separate">另外提供字幕檔</option>
-              <option value="burn">燒錄到影片</option>
-            </select>
-          </label>
+          </div>
+        </details>
+      </fieldset>
 
-          <label className="pm-field">
-            <span>片尾長度（秒，0 為不加片尾）</span>
-            <input
-              type="number"
-              min={0}
-              max={8}
-              step={0.5}
-              value={form.end_card_sec}
-              onChange={(event) => update("end_card_sec", Number(event.target.value))}
-            />
-          </label>
-
-          <label className="pm-field">
-            <span>片尾文字</span>
-            <input
-              type="text"
-              maxLength={20}
-              value={form.end_card_text}
-              onChange={(event) => update("end_card_text", event.target.value)}
-            />
-          </label>
-        </div>
+      <div className="output-subtitle-summary">
+        <span>
+          {subtitle
+            ? `字幕：${subtitle.lyrics.length} 句 · ${LAYOUT_LABELS[subtitle.settings.layout]} · 字級 ${subtitle.settings.size}${subtitle.settings.early ? " · 提前 3 秒顯示" : ""}`
+            : "字幕內容與樣式可在字幕設定頁調整。"}
+        </span>
+        <button type="button" className="secondary pm-inline" onClick={() => go("subtitles")}>前往字幕設定</button>
+      </div>
 
         <p className="meta" data-testid="output-summary">
           {form.container.toUpperCase()} · {form.width}×{form.height} ·{" "}
           {form.fps === "source" ? "來源幀率" : `${form.fps} fps`} · {CODEC_LABELS[form.video_codec]}
           {estimated ? ` · 預估檔案約 ${estimated.toFixed(1)} MB` : ""}
         </p>
-        <p className="meta">渲染會沿用目前保存的素材、片段與畫面切點，只補上尚未填入的段落。</p>
-        <div className="pm-actions">
-          <button type="button" className="secondary" disabled={!dirty} onClick={() => void submit(false)}>
-            保存輸出設定
-          </button>
-          <button
-            type="button"
-            data-testid="output-render"
-            disabled={!project.job || !project.has_plan}
-            onClick={() => void submit(true)}
-          >
-            依目前剪輯重新剪切與渲染
-          </button>
+      {project.render_pending ? (
+        <div className="message" data-testid="output-pending">
+          <strong>有修改尚未渲染</strong>
+          <ul>
+            {pendingChanges(project).map((item) => <li key={item}>{item}</li>)}
+            {pendingCuts ? <li>畫面切點尚未重新編排</li> : null}
+          </ul>
         </div>
-      </fieldset>
+      ) : null}
+      <p className="meta">重新渲染會套用已保存的畫面、素材與字幕修改。標記為換鏡的片段會更換畫面；啟用 LLM 時會一併協助選鏡。</p>
       {error ? <p className="error">{error}</p> : null}
       {message ? <p className="message">{message}</p> : null}
+      <div className="pm-actions">
+        <span className={`save-state ${error && dirty ? "failed" : dirty ? "saving" : "saved"}`} data-testid="output-save-state" role="status">
+          {error && dirty ? "保存失敗" : dirty ? "保存中…" : "已保存"}
+        </span>
+        {error && dirty ? <button type="button" className="secondary" onClick={() => void flushRef.current().catch(() => undefined)}>重試保存</button> : null}
+        {project.has_film && (project.render_pending || dirty) ? null : project.has_film ? (
+          <button type="button" className="secondary" data-testid="output-render-again" disabled={disabled || !project.has_plan} onClick={() => void renderNow()}>
+            重新渲染
+          </button>
+        ) : null}
+      </div>
+      <WorkflowFooter
+        back={
+          <>
+            <button type="button" className="secondary" onClick={() => go("subtitles")}>返回字幕設定</button>
+            <button type="button" className="secondary" disabled={!project.has_plan} onClick={() => go("review")}>返回人工審核</button>
+          </>
+        }
+        info={
+          !project.has_plan
+            ? "尚未產生剪輯結果，請先到工作室開始自動剪輯。"
+            : project.status === "completed"
+              ? "專案已完成，可直接確認並下載成片。"
+              : project.render_pending || dirty || !project.has_film
+                ? "請先重新渲染，確認最新成片後再輸出。"
+                : "成片已是最新版本。"
+        }
+      >
+        {project.status === "completed" ? (
+          <button type="button" className="workflow-primary" onClick={() => go("confirm")}>確認輸出</button>
+        ) : project.render_pending || dirty || !project.has_film ? (
+          <button
+            type="button"
+            className="workflow-primary"
+            data-testid="output-render"
+            disabled={disabled || !project.job || !project.has_plan}
+            onClick={() => void renderNow()}
+          >
+            {project.has_film ? "套用修改並重新渲染" : "開始渲染成片"}
+          </button>
+        ) : (
+          <button type="button" className="workflow-primary" data-testid="output-confirm" disabled={busy} onClick={() => go("confirm")}>
+            確認輸出
+          </button>
+        )}
+      </WorkflowFooter>
     </div>
   );
+}
+
+function pendingChanges(project: Project): string[] {
+  const labels: Record<string, string> = {
+    edits: "畫面、素材或歌詞",
+    subtitles: "字幕",
+    replan: "畫面切點或素材編排",
+    update: "輸出或專案設定",
+  };
+  const history = [...(project.history || [])].reverse();
+  const result: string[] = [];
+  for (const item of history) {
+    if (item.action === "succeeded" || item.action === "render") break;
+    const label = labels[item.action];
+    if (label && !result.includes(label)) result.push(label);
+  }
+  return result.length ? result : ["已保存的剪輯、字幕或輸出設定"];
 }

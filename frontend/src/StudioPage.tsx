@@ -1,4 +1,5 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { WorkflowFooter, registerSaver, rememberRenderOrigin } from "./workflow";
 import { HealthPayload, PlatformSettings, StyleOption } from "./api";
 import { formatDuration, planBatches } from "./batches";
 import { Project, ProjectSettings, isActiveJob, isReadOnly, patchProject, projectBase, projectRequest, uploadProjectInput } from "./projects";
@@ -29,6 +30,7 @@ export default function StudioPage({ project, styles, health, platform, onChange
   });
   const [saved, setSaved] = useState("已保存");
   const queue = useRef<Promise<unknown>>(Promise.resolve());
+  const autoTouched = useRef(false);
   const localRef = useRef(local);
   const projectRef = useRef(project);
   projectRef.current = project;
@@ -47,7 +49,17 @@ export default function StudioPage({ project, styles, health, platform, onChange
     const task = queue.current
       .catch(() => undefined)
       .then(async () => {
-        const updated = await patchProject(project.id, { edit_mode: next.edit_mode, settings: next.settings });
+        // Subtitle styles belong to the subtitle page; send only the studio's automatic option.
+        const nextParams = { ...(next.settings.params || {}) };
+        const subtitleOption = nextParams.subtitles;
+        delete nextParams.subtitles;
+        if (subtitleOption && "auto_generate" in subtitleOption && autoTouched.current) {
+          nextParams.subtitles = { auto_generate: Boolean(subtitleOption.auto_generate) };
+        }
+        const updated = await patchProject(project.id, {
+          edit_mode: next.edit_mode,
+          settings: { ...next.settings, params: nextParams },
+        });
         onChange(updated);
         if (localRef.current === next) setSaved("已保存");
       });
@@ -57,6 +69,10 @@ export default function StudioPage({ project, styles, health, platform, onChange
       setError(errorText(err));
     });
   }
+
+  useEffect(() => registerSaver(async () => {
+    await queue.current;
+  }), []);
 
   function updateSettings(patch: Partial<ProjectSettings>) {
     const current = localRef.current;
@@ -143,6 +159,7 @@ export default function StudioPage({ project, styles, health, platform, onChange
     try {
       await queue.current;
       const updated = await projectRequest<Project>(`${projectBase(project.id)}/start`, "POST", { mode });
+      rememberRenderOrigin(project.id, "review");
       onStarted(updated);
     } catch (err) {
       setError(errorText(err));
@@ -266,6 +283,47 @@ export default function StudioPage({ project, styles, health, platform, onChange
                 ) : (
                   <p className="placeholder">{kind === "audio" ? "尚未選擇音樂。" : "可先略過。"}</p>
                 )}
+                {kind === "lyrics" ? (
+                  <div style={{ marginTop: 10 }}>
+                    <label className="toggle">
+                      <input
+                        type="checkbox"
+                        data-testid="studio-auto-subtitles"
+                        disabled={disabled || project.status === "completed"}
+                        checked={Boolean(params.subtitles?.auto_generate)}
+                        onChange={(event) => {
+                          autoTouched.current = true;
+                          const enabled = event.target.checked;
+                          const current = localRef.current;
+                          const currentParams = current.settings.params || {};
+                          const currentRender = currentParams.render || {};
+                          const mode = currentRender.subtitle_output || (currentRender.burn_subtitles ? "burn" : "none");
+                          save({
+                            ...current,
+                            settings: {
+                              ...current.settings,
+                              params: {
+                                ...currentParams,
+                                subtitles: { ...(currentParams.subtitles || {}), auto_generate: enabled },
+                                ...(enabled && mode === "none"
+                                  ? { render: { ...currentRender, subtitle_output: "burn", burn_subtitles: true } }
+                                  : {}),
+                              },
+                            },
+                          });
+                        }}
+                      />
+                      <span>未提供歌詞時自動產生字幕</span>
+                    </label>
+                    {params.subtitles?.auto_generate ? (
+                      <p className="meta">
+                        {lyrics
+                          ? "將使用你提供的歌詞，並自動分離人聲、對齊時間與標音。"
+                          : "將搜尋網路歌詞，再分離人聲、辨識並加上字幕。"}
+                      </p>
+                    ) : null}
+                  </div>
+                ) : null}
               </div>
             );
           })}
@@ -427,16 +485,36 @@ export default function StudioPage({ project, styles, health, platform, onChange
         </details>
       </fieldset>
 
-      <div className="pm-actions studio-start">
-        <button type="button" disabled={!ready} data-testid="studio-start" onClick={() => void start("direct")}>
-          開始自動剪輯
-        </button>
+      {error ? <p className="error">{error}</p> : null}
+      <WorkflowFooter
+        back={
+          project.has_plan && !isActiveJob(project.job) ? (
+            <button type="button" className="secondary" onClick={() => { window.location.hash = `#/projects/${project.id}/review`; }}>
+              繼續人工審核
+            </button>
+          ) : null
+        }
+        info={
+          isActiveJob(project.job)
+            ? "專案正在處理中，完成後才能修改素材。"
+            : isReadOnly(project)
+              ? "請先還原專案。"
+              : !videos.length && !audio
+                ? "請加入影片素材與音樂。"
+                : !videos.length
+                  ? "請加入影片素材。"
+                  : !audio
+                    ? "請選擇音樂。"
+                    : "開始後會自動剪輯，完成後進入人工審核。"
+        }
+      >
         <button type="button" className="secondary" disabled={!ready} data-testid="studio-analyze" onClick={() => void start("analyze")}>
           先分析素材
         </button>
-      </div>
-      {isActiveJob(project.job) ? <p className="placeholder">專案正在處理中，完成後才能修改素材。</p> : null}
-      {error ? <p className="error">{error}</p> : null}
+        <button type="button" className="workflow-primary" disabled={!ready} data-testid="studio-start" onClick={() => void start("direct")}>
+          開始自動剪輯
+        </button>
+      </WorkflowFooter>
     </section>
   );
 }
