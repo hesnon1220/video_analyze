@@ -1,5 +1,9 @@
 import { MutableRefObject, PointerEvent as ReactPointerEvent, useEffect, useRef, useState } from "react";
 import { Lyric, clamp } from "./model";
+import SubtitleOverlay from "../SubtitleOverlay";
+import { projectBase, projectRequest } from "../projects";
+import { SubtitleData, SubtitleEvent, SubtitleLine, retime } from "../subtitles";
+import "../subtitles.css";
 
 type Props = {
   currentTime: MutableRefObject<number>;
@@ -15,6 +19,12 @@ type Props = {
   onSelect: (index: number) => void;
   onDragChange: (active: boolean) => void;
   onMove: (index: number, x: number, y: number) => void;
+  styled?: {
+    projectId: string;
+    jobId: string;
+    settings: Record<string, any>;
+    moveAll?: boolean;
+  };
 };
 
 export function PreviewOverlay({
@@ -31,6 +41,7 @@ export function PreviewOverlay({
   onSelect,
   onDragChange,
   onMove,
+  styled,
 }: Props) {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const frameRef = useRef<HTMLDivElement | null>(null);
@@ -50,6 +61,8 @@ export function PreviewOverlay({
     latestY: number;
   } | null>(null);
   const [dragPosition, setDragPosition] = useState<{ index: number; x: number; y: number } | null>(null);
+  const holdTimer = useRef<number | null>(null);
+  const armed = useRef(false);
   const callbacks = useRef({ onMove, onDragChange, onSelect });
   callbacks.current = { onMove, onDragChange, onSelect };
 
@@ -95,6 +108,7 @@ export function PreviewOverlay({
 
   useEffect(() => {
     return () => {
+      if (holdTimer.current !== null) window.clearTimeout(holdTimer.current);
       if (drag.current) {
         drag.current = null;
         callbacks.current.onDragChange(false);
@@ -125,6 +139,12 @@ export function PreviewOverlay({
       latestX: 0,
       latestY: 0,
     };
+    armed.current = false;
+    if (holdTimer.current !== null) window.clearTimeout(holdTimer.current);
+    holdTimer.current = window.setTimeout(() => {
+      holdTimer.current = null;
+      if (drag.current) armed.current = true;
+    }, 350);
     callbacks.current.onDragChange(true);
   }
 
@@ -138,6 +158,10 @@ export function PreviewOverlay({
     }
     const dx = event.clientX - session.startX;
     const dy = event.clientY - session.startY;
+    if (!armed.current) {
+      if (Math.hypot(dx, dy) > 8) end(event, true);
+      return;
+    }
     if (!session.moved && Math.hypot(dx, dy) < 3) return;
     session.moved = true;
     let x = session.x + dx / frame.width;
@@ -159,6 +183,11 @@ export function PreviewOverlay({
     const session = drag.current;
     if (!session || session.pointerId !== event.pointerId) return;
     drag.current = null;
+    armed.current = false;
+    if (holdTimer.current !== null) {
+      window.clearTimeout(holdTimer.current);
+      holdTimer.current = null;
+    }
     if (!cancel && session.moved) {
       callbacks.current.onMove(
         session.index,
@@ -201,7 +230,19 @@ export function PreviewOverlay({
             <line className="center" x1="0" y1="50" x2="100" y2="50" />
           </svg>
         ) : null}
-        {line ? (
+        {styled && showLyrics ? (
+          <StyledReviewLyrics
+            styled={styled}
+            currentTime={currentTime}
+            master={master}
+            lyrics={lyrics}
+            editable={editable}
+            onSelect={onSelect}
+            onDragChange={onDragChange}
+            onMove={onMove}
+          />
+        ) : null}
+        {!styled && line ? (
           <div
             className={`re-lyric-preview${editable ? " editable" : ""}${dragPosition ? " moving" : ""}`}
             data-testid="review-lyric-preview"
@@ -225,5 +266,115 @@ export function PreviewOverlay({
         ) : null}
       </div>
     </div>
+  );
+}
+
+function StyledReviewLyrics({
+  styled,
+  currentTime,
+  master,
+  lyrics,
+  editable,
+  onSelect,
+  onDragChange,
+  onMove,
+}: Pick<Props, "currentTime" | "master" | "lyrics" | "editable" | "onSelect" | "onDragChange" | "onMove"> & {
+  styled: NonNullable<Props["styled"]>;
+}) {
+  const [data, setData] = useState<SubtitleData | null>(null);
+  const [events, setEvents] = useState<SubtitleEvent[]>([]);
+  const [lines, setLines] = useState<SubtitleLine[]>([]);
+  const [time, setTime] = useState(0);
+  const media = useRef<HTMLMediaElement | null>(null);
+  const base = `${projectBase(styled.projectId)}/subtitles`;
+  const query = `?job_id=${encodeURIComponent(styled.jobId)}`;
+  const settingsKey = JSON.stringify(styled.settings);
+
+  useEffect(() => {
+    let cancelled = false;
+    projectRequest<SubtitleData>(`${base}${query}`)
+      .then((value) => {
+        if (!cancelled) setData(value);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [base, query, settingsKey]);
+
+  useEffect(() => {
+    if (!data) return;
+    let cancelled = false;
+    const prepared: SubtitleLine[] = lyrics.map((line) => {
+      const next: SubtitleLine = { ...line, text: line.text.trim() ? line.text : " " };
+      if (!line.text.trim()) next.text = "…";
+      if (line.words?.length) {
+        const outside = line.words.some((word) => word.start < line.start - 0.01 || word.end > line.end + 0.01);
+        if (outside) {
+          const first = line.words[0].start;
+          const last = line.words[line.words.length - 1].end;
+          if (last > first) return retime({ ...next, start: first, end: last }, line.start, line.end);
+        }
+      }
+      return next;
+    });
+    const handle = window.setTimeout(() => {
+      projectRequest<{ events: SubtitleEvent[] }>(`${base}/preview${query}`, "POST", {
+        settings: data.settings,
+        lyrics: prepared,
+      })
+        .then((result) => {
+          if (!cancelled) {
+            setLines(prepared);
+            setEvents(result.events);
+          }
+        })
+        .catch(() => undefined);
+    }, 250);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(handle);
+    };
+  }, [data, lyrics, base, query]);
+
+  useEffect(() => {
+    let frame = 0;
+    let timer = 0;
+    let previous = -1;
+    const tick = () => {
+      const film = master.current;
+      const value = film && film.readyState >= 1 ? film.currentTime : currentTime.current;
+      setTime((old) => (Math.abs(old - value) > 0.01 ? value : old));
+      const changed = previous >= 0 && Math.abs(previous - value) > 0.001;
+      previous = value;
+      if (((film && !film.paused && !film.ended) || changed) && !document.hidden) {
+        frame = window.requestAnimationFrame(tick);
+      } else {
+        timer = window.setTimeout(tick, document.hidden ? 1000 : 100);
+      }
+    };
+    tick();
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.clearTimeout(timer);
+    };
+  }, [master, currentTime]);
+
+  if (!data) return null;
+  return (
+    <SubtitleOverlay
+      media={media}
+      time={time}
+      events={events}
+      lyrics={lines}
+      settings={data.settings}
+      width={data.width}
+      height={data.height}
+      editable={editable}
+      testId="review-lyric-preview"
+      onSelect={onSelect}
+      onDragChange={onDragChange}
+      onMoveLine={onMove}
+    />
   );
 }

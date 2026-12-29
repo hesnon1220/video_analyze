@@ -2,7 +2,19 @@ import { ReviewClip, ReviewEdit, ReviewMark, ReviewPayload } from "../api";
 import { CutSegment } from "../projects";
 
 export type Section = { start: number; end: number; label: string };
-export type Lyric = { start: number; end: number; text: string; x?: number; y?: number };
+export type Lyric = {
+  start: number;
+  end: number;
+  text: string;
+  x?: number;
+  y?: number;
+  id?: string;
+  words?: { text: string; reading?: string; start: number; end: number; confidence?: number }[];
+  translation?: string;
+  source?: string;
+  confidence?: number;
+  locked?: boolean;
+};
 export type Doc = {
   cuts: CutSegment[];
   clips: ReviewClip[];
@@ -178,6 +190,11 @@ export function docFromReview(payload: ReviewPayload, cuts?: CutSegment[]): Doc 
     sections,
     lyrics: (payload.lyrics || [])
       .map((item): Lyric => ({
+        ...Object.fromEntries(
+          ["id", "words", "translation", "source", "confidence", "locked"]
+            .filter((key) => (item as unknown as Record<string, unknown>)[key] !== undefined)
+            .map((key) => [key, (item as unknown as Record<string, unknown>)[key]]),
+        ),
         start: Number(item.start || 0),
         end: Number(item.end || item.start || 0),
         text: item.text || "",

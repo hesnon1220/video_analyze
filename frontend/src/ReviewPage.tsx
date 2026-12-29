@@ -85,6 +85,7 @@ import {
   uniqueTimes,
 } from "./review/model";
 import "./review-editor.css";
+import { WorkflowFooter, registerSaver, setSaveStatus } from "./workflow";
 
 type Props = {
   jobs: JobRecord[];
@@ -94,6 +95,7 @@ type Props = {
   projectId?: string;
   readOnly?: boolean;
   onOpenMaterial?: (videoId: string, sceneId: number) => void;
+  onOpenSubtitles?: (index?: number) => void;
   initialEditorState?: EditorState;
   onEditorStateChange?: (state: EditorState) => void;
   fps?: number;
@@ -132,6 +134,152 @@ type TimelineVisual = {
   caption: string;
 };
 
+type FilmSegment = { id: string; start: number; end: number };
+
+type RenderedSnapshot = {
+  jobId: string;
+  doc: Doc;
+  awaitingRender?: boolean;
+};
+
+type RenderRestore = {
+  jobId: string;
+  filmTime: number;
+  timelineTime: number;
+  segments: FilmSegment[];
+};
+
+function readStored<T>(storage: "local" | "session", key: string): T | null {
+  try {
+    const raw = (storage === "local" ? window.localStorage : window.sessionStorage).getItem(key);
+    return raw ? (JSON.parse(raw) as T) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStored(storage: "local" | "session", key: string, value: unknown) {
+  try {
+    const store = storage === "local" ? window.localStorage : window.sessionStorage;
+    if (value == null) store.removeItem(key);
+    else store.setItem(key, JSON.stringify(value));
+  } catch {
+    // Playback still works when browser storage is unavailable.
+  }
+}
+
+function filmSegments(d: Doc): FilmSegment[] {
+  if (d.cuts.length) {
+    return d.cuts.map((cut) => ({ id: cut.id, start: Number(cut.start), end: Number(cut.end) }));
+  }
+  return d.clips.map((clip, index) => ({
+    id: (clip as Clip).segment_id || `clip_${index}`,
+    start: Number(clip.timeline_start || 0),
+    end: Number(clip.timeline_end || 0),
+  }));
+}
+
+// Match segment boundaries by id. Boundaries removed by merging or added by
+// splitting are interpolated between the remaining corresponding boundaries.
+function mapFilmTime(time: number, from: FilmSegment[], to: FilmSegment[]): number {
+  if (!from.length || !to.length || !Number.isFinite(time)) return time;
+  const source = from.find((segment, index) =>
+    time >= segment.start && (time < segment.end || (index === from.length - 1 && time === segment.end)),
+  );
+  if (!source) return time;
+
+  const targets = new Map(to.map((segment) => [segment.id, segment]));
+  const anchors: { from: number; to: number }[] = [];
+  const add = (a: number, b: number) => {
+    const last = anchors[anchors.length - 1];
+    if (last && (a <= last.from || b <= last.to)) return;
+    anchors.push({ from: a, to: b });
+  };
+  add(from[0].start, to[0].start);
+  let matched = 0;
+  for (const segment of from) {
+    const target = targets.get(segment.id);
+    if (!target) continue;
+    matched += 1;
+    add(segment.start, target.start);
+  }
+  if (!matched) return time;
+  add(from[from.length - 1].end, to[to.length - 1].end);
+
+  if (!targets.has(source.id)) {
+    // A split or merged segment still overlaps its original content. If nothing
+    // overlaps and the segment disappeared, keep the original playback seconds.
+    const overlaps = to.some((segment) => segment.start < source.end && segment.end > source.start);
+    if (!overlaps) return time;
+  }
+
+  for (let index = 1; index < anchors.length; index += 1) {
+    const left = anchors[index - 1];
+    const right = anchors[index];
+    if (time >= left.from && time <= right.from) {
+      if (left.from === left.to && right.from === right.to) return time;
+      const fraction = (time - left.from) / (right.from - left.from);
+      return left.to + fraction * (right.to - left.to);
+    }
+  }
+  return time;
+}
+
+const IGNORED_CLIP_FIELDS = new Set([
+  "index",
+  "caption",
+  "lyric",
+  "section",
+  "hold_beats",
+  "scene_start",
+  "scene_end",
+  "origin_scene_start",
+  "origin_scene_end",
+  "draft_head",
+  "draft_tail",
+  "draft_source",
+  "manual_transition",
+  "manual_source",
+  "window_start",
+  "window_end",
+]);
+
+function comparableClip(clip: ReviewClip): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(clip)) {
+    if (IGNORED_CLIP_FIELDS.has(key) || value == null) continue;
+    result[key] = value;
+  }
+  result.transition = clip.transition || "cut";
+  result.marks = clip.marks || [];
+  result.comment = clip.comment || "";
+  result.locked = Boolean(clip.locked);
+  return Object.fromEntries(Object.entries(result).sort(([a], [b]) => a.localeCompare(b)));
+}
+
+function comparableCut(cut: CutSegment) {
+  return {
+    id: cut.id,
+    start: Number(cut.start),
+    end: Number(cut.end),
+    locked: Boolean(cut.locked),
+    preferred_video_id: cut.preferred_video_id || null,
+    preferred_scene_id: cut.preferred_scene_id ?? null,
+    note: cut.note || "",
+    purpose: cut.purpose || "normal",
+  };
+}
+
+function compactSnapshot(d: Doc): Doc {
+  return {
+    cuts: d.cuts,
+    clips: d.clips.map((clip) => comparableClip(clip) as ReviewClip),
+    beats: d.beats,
+    sections: d.sections,
+    lyrics: d.lyrics,
+  };
+}
+
 export default function ReviewPage(props: Props) {
   const { jobs, selectedId, projectId } = props;
   let selected: JobRecord | null = null;
@@ -157,6 +305,7 @@ function ReviewEditor({
   projectId,
   readOnly = false,
   onOpenMaterial,
+  onOpenSubtitles,
   initialEditorState,
   onEditorStateChange,
   fps,
@@ -214,9 +363,34 @@ function ReviewEditor({
   const [materialLimit, setMaterialLimit] = useState(40);
   const [sourcePreview, setSourcePreview] = useState<Material | null>(null);
   const [editedVisuals, setEditedVisuals] = useState(false);
-  const [showRenderedFilm, setShowRenderedFilm] = useState(false);
-  const [filmFallback, setFilmFallback] = useState(false);
+  const [filmFallback, setFilmFallback] = useState(
+    () => Boolean(projectId && selected && selected.status !== "succeeded" && selected.result),
+  );
   const filmVersion = useRef(String(Date.now()));
+  const snapshotKey = `amv.review.rendered.${projectId || "legacy"}.${selected?.id || "none"}`;
+  const restoreKey = `amv.review.restore.${projectId || selected?.id || "none"}`;
+  const [renderedSnapshot, setRenderedSnapshot] = useState<RenderedSnapshot | null>(null);
+  const renderedSnapshotRef = useRef<RenderedSnapshot | null>(null);
+  const [projectLoaded, setProjectLoaded] = useState(!projectId);
+  const [filmDuration, setFilmDuration] = useState(0);
+  const [, setFilmRevision] = useState(0);
+  const [renderPolling, setRenderPolling] = useState(0);
+  const sourceReturn = useRef<number | null>(null);
+  const renderWatch = useRef(Boolean(selected && isActiveJob(selected)));
+  const renderSyncing = useRef(false);
+  const lastAcceptedRender = useRef(0);
+  const pendingFilmRestore = useRef<{
+    filmTime: number;
+    timelineTime: number;
+    segments: FilmSegment[];
+    resume: boolean;
+    rate: number;
+  } | null>(null);
+  const restoreOnMount = useRef<RenderRestore | null>(readStored<RenderRestore>("session", restoreKey));
+  const timeMapping = useRef({
+    toFilm: (time: number) => time,
+    toTimeline: (time: number) => time,
+  });
   const retryPlay = useRef(false);
 
   useEffect(() => {
@@ -270,6 +444,27 @@ function ReviewEditor({
   const latest = useRef<any>(null);
 
   const duration = Number(review?.duration || cutsMeta?.duration || selected?.result?.duration || 0);
+  const selectedInfo = selected as (JobRecord & { analysis_only?: boolean }) | null;
+  const selectedResult = selected?.result as Record<string, any> | null | undefined;
+  const previousFilmId =
+    projectId && project && !project.has_film && project.film_job_id && project.film_job_id !== selected?.id
+      ? project.film_job_id
+      : null;
+  const knownFilm = useRef(false);
+  let hasFilm: boolean;
+  if (!selected) hasFilm = false;
+  else if (!projectId) hasFilm = true;
+  else if (project) hasFilm = Boolean(project.has_film || project.film_job_id);
+  else {
+    hasFilm = !(
+      selectedInfo?.analysis_only ||
+      selectedResult?.analysis_only ||
+      (selected.status !== "succeeded" && !selected.result)
+    );
+  }
+  if (hasFilm) knownFilm.current = true;
+  else if (knownFilm.current && selected && isActiveJob(selected)) hasFilm = true;
+  const noFilm = Boolean(projectId && selected && !hasFilm);
   const frameRate = fps && fps > 0 ? fps : 30;
   const readOnlyRef = useRef(readOnly);
   readOnlyRef.current = readOnly;
@@ -512,6 +707,16 @@ function ReviewEditor({
     else {
       setSelection(null);
       currentTime.current = 0;
+      const restored = restoreOnMount.current;
+      if (restored && Number.isFinite(restored.filmTime)) {
+        currentTime.current = mapFilmTime(restored.filmTime, restored.segments || [], filmSegments(next));
+        pendingFilmRestore.current = {
+          ...restored,
+          timelineTime: currentTime.current,
+          resume: false,
+          rate: 1,
+        };
+      }
     }
     return true;
   }
@@ -547,9 +752,14 @@ function ReviewEditor({
       void loadMaterials();
       getProject(projectId)
         .then((value) => {
-          if (!cancelled) setProject(value);
+          if (!cancelled) {
+            setProject(value);
+            setProjectLoaded(true);
+          }
         })
-        .catch(() => undefined);
+        .catch(() => {
+          if (!cancelled) setProjectLoaded(true);
+        });
       request<{ duration: number; peaks: number[] }>(`${projectBase(projectId)}/waveform`)
         .then((value) => {
           if (!cancelled) setPeaks(value.peaks || []);
@@ -761,6 +971,24 @@ function ReviewEditor({
     };
   }, []);
 
+  const workflowSave = useRef<() => Promise<boolean>>(async () => true);
+  workflowSave.current = async () => {
+    if (!dirty && !savingRef.current) return true;
+    if (readOnly) return !dirty;
+    const ok = await saveAll(true);
+    if (!ok) throw new Error("人工審核的修改尚未保存，請查看頁面上的錯誤說明。");
+    return true;
+  };
+  useEffect(() => {
+    if (!projectId) return;
+    return registerSaver(() => workflowSave.current());
+  }, [projectId]);
+  useEffect(() => {
+    if (!projectId) return;
+    setSaveStatus(saveState === "failed" ? "保存失敗" : dirty || saveState === "saving" ? "保存中" : "已保存");
+  }, [projectId, saveState, dirty]);
+  useEffect(() => () => setSaveStatus(""), []);
+
   // ---------- Playback ----------
 
   function paintPlayhead(time: number, shouldFollow = false) {
@@ -794,7 +1022,40 @@ function ReviewEditor({
     stopReverse();
     videoRef.current?.pause();
     setPlaying(false);
-    paintPlayhead(videoRef.current?.currentTime ?? currentTime.current);
+    const video = videoRef.current;
+    paintPlayhead(
+      video && video.readyState >= 1 && !pendingFilmRestore.current
+        ? timeMapping.current.toTimeline(video.currentTime)
+        : currentTime.current,
+    );
+  }
+
+  function openSourcePreview(material: Material) {
+    if (!sourcePreview) {
+      const video = videoRef.current;
+      sourceReturn.current =
+        video && video.readyState >= 1 && !pendingFilmRestore.current
+          ? video.currentTime
+          : timeMapping.current.toFilm(currentTime.current);
+    }
+    pause();
+    setSourcePreview(material);
+  }
+
+  function closeSourcePreview() {
+    const savedTime = sourceReturn.current;
+    sourceReturn.current = null;
+    setSourcePreview(null);
+    if (savedTime == null) return;
+    const video = videoRef.current;
+    if (video && video.readyState >= 1 && !pendingFilmRestore.current) {
+      try {
+        if (Math.abs(video.currentTime - savedTime) > 0.001) video.currentTime = savedTime;
+      } catch {
+        // Metadata may not be available yet.
+      }
+    }
+    paintPlayhead(timeMapping.current.toTimeline(savedTime));
   }
 
   function play(rate = 1) {
@@ -815,7 +1076,7 @@ function ReviewEditor({
         return;
       }
       // Retry once with the project film endpoint before reporting a missing film.
-      if (projectId && !filmFallback) {
+      if (projectId && !filmFallback && !noFilm && !previousFilmId) {
         retryPlay.current = true;
         setFilmFallback(true);
         return;
@@ -834,13 +1095,27 @@ function ReviewEditor({
   function seekTo(time: number) {
     if (!Number.isFinite(time)) return;
     const next = clamp(time, 0, duration || Math.max(0, time));
-    if (videoRef.current) {
+    let filmTime = timeMapping.current.toFilm(next);
+    const video = videoRef.current;
+    if (video) {
+      if (video.readyState >= 1 && Number.isFinite(video.duration) && video.duration > 0) {
+        filmTime = Math.min(filmTime, video.duration);
+      }
       try {
-        videoRef.current.currentTime = next;
+        video.currentTime = filmTime;
       } catch {
         // Metadata may not be available yet.
       }
     }
+    if (pendingFilmRestore.current) {
+      pendingFilmRestore.current = {
+        ...pendingFilmRestore.current,
+        filmTime,
+        timelineTime: next,
+        segments: [],
+      };
+    }
+    if (sourcePreview) sourceReturn.current = filmTime;
     paintPlayhead(next);
   }
 
@@ -860,14 +1135,14 @@ function ReviewEditor({
       if (reverseRef.current) {
         const elapsed = Math.max(0, (now - last) / 1000);
         const next = Math.max(0, currentTime.current - elapsed * reverseRef.current);
-        video.currentTime = next;
+        video.currentTime = timeMapping.current.toFilm(next);
         paintPlayhead(next, true);
         if (next <= 0) {
           reverseRef.current = 0;
           setPlaying(false);
         }
-      } else {
-        paintPlayhead(video.currentTime, !video.paused);
+      } else if (!pendingFilmRestore.current) {
+        paintPlayhead(timeMapping.current.toTimeline(video.currentTime), !video.paused);
       }
       last = now;
       if (!video.paused || reverseRef.current) raf = window.requestAnimationFrame(tick);
@@ -880,13 +1155,17 @@ function ReviewEditor({
     };
     const onVideoFrame = () => {
       vfc = 0;
-      if (!reverseRef.current) paintPlayhead(video.currentTime, !video.paused);
+      if (!reverseRef.current && !pendingFilmRestore.current) {
+        paintPlayhead(timeMapping.current.toTimeline(video.currentTime), !video.paused);
+      }
       if (!video.paused && media.requestVideoFrameCallback) {
         vfc = media.requestVideoFrameCallback(onVideoFrame);
       }
     };
     const sync = () => {
-      if (!reverseRef.current) paintPlayhead(video.currentTime);
+      if (!reverseRef.current && !pendingFilmRestore.current) {
+        paintPlayhead(timeMapping.current.toTimeline(video.currentTime));
+      }
     };
     const onPlay = () => {
       setPlaying(true);
@@ -946,6 +1225,353 @@ function ReviewEditor({
     setPlaying(true);
     video.dispatchEvent(new Event("review-reverse"));
   }
+
+  // ---------- Rendered film snapshot ----------
+
+  function storeSnapshot(next: RenderedSnapshot | null) {
+    renderedSnapshotRef.current = next;
+    setRenderedSnapshot(next);
+    writeStored("local", snapshotKey, next);
+  }
+
+  const activeFilmId = previousFilmId || selected?.id || "";
+
+  useEffect(() => {
+    if (!selected || !review || !projectLoaded || renderedSnapshotRef.current) return;
+    if (!hasFilm) return;
+    let snapshot: RenderedSnapshot | null = null;
+    if (previousFilmId) {
+      snapshot = readStored<RenderedSnapshot>(
+        "local",
+        `amv.review.rendered.${projectId}.${previousFilmId}`,
+      );
+    }
+    if (!snapshot) snapshot = readStored<RenderedSnapshot>("local", snapshotKey);
+    if (snapshot && (!snapshot.doc || !Array.isArray(snapshot.doc.cuts) || !Array.isArray(snapshot.doc.clips))) {
+      snapshot = null;
+    }
+    if (snapshot && snapshot.jobId !== activeFilmId) snapshot = null;
+
+    const job = project?.job || selected;
+    const backendPending = Boolean(
+      project?.render_pending || cutsMeta?.pending || materialsPending || previousFilmId,
+    );
+    const restored = restoreOnMount.current;
+    const completedRender = Boolean(
+      (snapshot?.awaitingRender || restored) &&
+        job.status === "succeeded" &&
+        !job.error &&
+        !project?.render_pending,
+    );
+
+    if (!snapshot || completedRender) {
+      snapshot = { jobId: activeFilmId, doc: compactSnapshot(savedRef.current) };
+    } else if (!backendPending && !isActiveJob(job)) {
+      // A clean server state means the current timeline was rendered, unless
+      // only local annotation changes remain (the backend does not flag those).
+      const currentDoc = compactSnapshot(savedRef.current);
+      const withoutAnnotations = (d: Doc) => ({
+        ...compactSnapshot(d),
+        clips: d.clips.map((clip) => {
+          const value = comparableClip(clip);
+          delete value.marks;
+          delete value.comment;
+          delete value.locked;
+          return value;
+        }),
+      });
+      if (!same(withoutAnnotations(snapshot.doc), withoutAnnotations(currentDoc))) {
+        snapshot = { jobId: activeFilmId, doc: currentDoc };
+      }
+    }
+
+    if (snapshot.awaitingRender && !isActiveJob(job)) {
+      snapshot = { ...snapshot, awaitingRender: false };
+    }
+    storeSnapshot(snapshot);
+
+    if (restored) {
+      // The restored film time refers to the film that was playing before rendering.
+      const failed = Boolean(job.error) || job.status === "failed";
+      const filmTime = failed || isActiveJob(job)
+        ? restored.filmTime
+        : mapFilmTime(restored.filmTime, restored.segments || [], filmSegments(snapshot.doc));
+      const timeline = mapFilmTime(filmTime, filmSegments(snapshot.doc), filmSegments(docRef.current));
+      pendingFilmRestore.current = {
+        filmTime,
+        timelineTime: timeline,
+        segments: [],
+        resume: false,
+        rate: 1,
+      };
+      paintPlayhead(timeline);
+      const video = videoRef.current;
+      if (video && video.readyState >= 1) {
+        try {
+          video.currentTime = Number.isFinite(video.duration) ? Math.min(filmTime, video.duration) : filmTime;
+        } catch {
+          // Restore again when metadata becomes available.
+        }
+        pendingFilmRestore.current = null;
+      }
+      if (!isActiveJob(job)) {
+        restoreOnMount.current = null;
+        writeStored("session", restoreKey, null);
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [review, projectLoaded, hasFilm, activeFilmId]);
+
+  const renderedCuts = renderedSnapshot?.doc.cuts;
+  const renderedClips = renderedSnapshot?.doc.clips;
+  useMemo(() => {
+    const rendered = renderedSnapshot && hasFilm ? filmSegments(renderedSnapshot.doc) : [];
+    const edited = filmSegments(doc);
+    const identical =
+      !rendered.length ||
+      same(
+        rendered.map((segment) => [segment.start, segment.end]),
+        edited.map((segment) => [segment.start, segment.end]),
+      );
+    timeMapping.current = identical
+      ? { toFilm: (time: number) => time, toTimeline: (time: number) => time }
+      : {
+          toFilm: (time: number) => mapFilmTime(time, edited, rendered),
+          toTimeline: (time: number) => mapFilmTime(time, rendered, edited),
+        };
+    return null;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [renderedSnapshot, renderedCuts, renderedClips, cuts, clips, hasFilm]);
+
+  useLayoutEffect(() => {
+    const video = videoRef.current;
+    if (!video || video.readyState < 1 || pendingFilmRestore.current || reverseRef.current) return;
+    // Reflect edited cut boundaries on the timeline without touching the playing film.
+    paintPlayhead(timeMapping.current.toTimeline(video.currentTime));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cuts, renderedSnapshot]);
+
+  const pendingTimeline = useMemo(() => {
+    const pendingCuts = new Set<string>();
+    const pendingClips = new Set<number>();
+    if (!renderedSnapshot || !hasFilm) return { pendingCuts, pendingClips, any: false };
+    const base = renderedSnapshot.doc;
+    const baseCuts = new Map(base.cuts.map((cut) => [cut.id, cut]));
+    cuts.forEach((cut) => {
+      const original = baseCuts.get(cut.id);
+      if (!original || !same(comparableCut(original), comparableCut(cut))) pendingCuts.add(cut.id);
+    });
+    const baseClips = new Map<string, ReviewClip>();
+    base.clips.forEach((clip, index) => {
+      baseClips.set((clip as Clip).segment_id || `index_${index}`, clip);
+    });
+    clips.forEach((clip, index) => {
+      const key = (clip as Clip).segment_id || `index_${index}`;
+      const original = baseClips.get(key);
+      if (!original || !same(comparableClip(original), comparableClip(clip))) pendingClips.add(index);
+    });
+    const any =
+      pendingCuts.size > 0 ||
+      pendingClips.size > 0 ||
+      cuts.length !== base.cuts.length ||
+      clips.length !== base.clips.length ||
+      !same(beats, base.beats) ||
+      !same(sections, base.sections) ||
+      !same(lyrics, base.lyrics);
+    return { pendingCuts, pendingClips, any };
+  }, [renderedSnapshot, hasFilm, cuts, clips, beats, sections, lyrics]);
+
+  const pendingRender = Boolean(
+    hasFilm &&
+      (project?.render_pending ||
+        editedVisuals ||
+        dirty ||
+        cutsPending ||
+        materialsPending ||
+        previousFilmId ||
+        pendingTimeline.any),
+  );
+
+  function currentFilmTime(): number {
+    if (pendingFilmRestore.current) return pendingFilmRestore.current.filmTime;
+    if (sourcePreview && sourceReturn.current != null) return sourceReturn.current;
+    const video = videoRef.current;
+    if (video && video.readyState >= 1) return video.currentTime;
+    return timeMapping.current.toFilm(currentTime.current);
+  }
+
+  async function acceptRenderedFilm(updated: Project | null) {
+    if (!selected || renderSyncing.current) return;
+    renderSyncing.current = true;
+    try {
+      const [payload, cutPayload] = await Promise.all([
+        fetchReview(selected.id),
+        projectId ? request<CutsPayload>(`${projectBase(projectId)}/cuts`) : Promise.resolve(null),
+      ]);
+      if (!mounted.current) return;
+      const next = docFromReview(payload, cutPayload?.segments);
+      const video = videoRef.current;
+      const filmTime = currentFilmTime();
+      const previousSegments = renderedSnapshotRef.current
+        ? filmSegments(renderedSnapshotRef.current.doc)
+        : filmSegments(docRef.current);
+      const resume = Boolean(video && !video.paused && !video.ended && !sourcePreview);
+      const rate = video?.playbackRate || 1;
+      const local = latest.current;
+      const hasUnsaved = Boolean(local?.dirty || savingRef.current || dragRef.current);
+
+      if (!hasUnsaved) {
+        setReview(payload);
+        setCutsPayload(cutPayload);
+        setCurrentDoc(next);
+        setBaseline(next);
+        past.current = [];
+        future.current = [];
+        groupRef.current = null;
+        historyChanged();
+        repairSelection(next);
+      }
+      const nextFilmId = updated?.film_job_id || selected.id;
+      const snapshot = { jobId: nextFilmId, doc: compactSnapshot(next) };
+      storeSnapshot(snapshot);
+      const mapped = mapFilmTime(filmTime, previousSegments, filmSegments(next));
+      const timeline = mapFilmTime(
+        mapped,
+        filmSegments(next),
+        filmSegments(hasUnsaved ? docRef.current : next),
+      );
+      pendingFilmRestore.current = {
+        filmTime: mapped,
+        timelineTime: timeline,
+        segments: [],
+        resume,
+        rate,
+      };
+      if (sourcePreview) sourceReturn.current = mapped;
+      stopReverse();
+      paintPlayhead(timeline);
+      if (updated) {
+        setProject(updated);
+      }
+      setEditedVisuals(false);
+      setMaterialsPending(false);
+      setFilmFallback(false);
+      lastAcceptedRender.current = Date.now();
+      filmVersion.current = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      setFilmRevision((value) => value + 1);
+      restoreOnMount.current = null;
+      writeStored("session", restoreKey, null);
+      void loadMaterials();
+    } catch (err) {
+      if (mounted.current) setError(errorText(err, "讀取新成片失敗"));
+    } finally {
+      renderSyncing.current = false;
+    }
+  }
+
+  async function observeProject(updated: Project) {
+    if (!mounted.current || !selected) return;
+    const job = updated.job;
+    if (!job || job.id !== selected.id) return;
+    if (isActiveJob(job)) {
+      renderWatch.current = true;
+      return;
+    }
+    const wasActive = renderWatch.current;
+    const awaiting = Boolean(renderedSnapshotRef.current?.awaitingRender || restoreOnMount.current);
+    if (!wasActive && !awaiting) return;
+    // The initial snapshot effect handles a restoration from a previous visit.
+    if (restoreOnMount.current && !renderedSnapshotRef.current && hasFilm) return;
+    renderWatch.current = false;
+
+    if (job.status === "succeeded" && !job.error && (updated.has_film || updated.film_job_id)) {
+      // A failed rerender keeps the previous film and reports an error.
+      await acceptRenderedFilm(updated);
+    } else {
+      setProject(updated);
+      if (renderedSnapshotRef.current?.awaitingRender) {
+        storeSnapshot({ ...renderedSnapshotRef.current, awaitingRender: false });
+      }
+      restoreOnMount.current = null;
+      writeStored("session", restoreKey, null);
+    }
+  }
+
+  const observeRef = useRef(observeProject);
+  observeRef.current = observeProject;
+  const acceptRenderedFilmRef = useRef(acceptRenderedFilm);
+  acceptRenderedFilmRef.current = acceptRenderedFilm;
+
+  useEffect(() => {
+    if (!selected) return;
+    if (isActiveJob(selected)) {
+      renderWatch.current = true;
+    }
+    if (!projectId) {
+      if (!isActiveJob(selected) && renderWatch.current) {
+        renderWatch.current = false;
+        if (selected.status === "succeeded" && !selected.error) void acceptRenderedFilm(null);
+      }
+      return;
+    }
+    if (!renderWatch.current && !restoreOnMount.current && !renderedSnapshotRef.current?.awaitingRender) return;
+    let cancelled = false;
+    const poll = () => {
+      void getProject(projectId)
+        .then((value) => {
+          if (!cancelled) return observeRef.current(value);
+        })
+        .catch(() => undefined);
+    };
+    poll();
+    const timer = window.setInterval(() => {
+      if (!renderWatch.current && !restoreOnMount.current && !renderedSnapshotRef.current?.awaitingRender) {
+        window.clearInterval(timer);
+        return;
+      }
+      poll();
+    }, 1500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected?.id, selected?.status, selected?.error, projectId, projectLoaded, renderedSnapshot?.awaitingRender, renderPolling]);
+
+  // The parent already refreshes the project. Use its job data to detect a
+  // render that finished between refreshes without adding idle polling.
+  const parentJob = selected as (JobRecord & { render_pending?: boolean; analysis_only?: boolean }) | null;
+  const parentRenderState = `${selected?.id || ""}:${parentJob?.render_pending ?? ""}:${parentJob?.analysis_only ?? ""}`;
+  const previousParentRender = useRef<{ id: string; pending?: boolean; analysisOnly?: boolean } | null>(null);
+  useEffect(() => {
+    if (!projectId || !selected) return;
+    const next = {
+      id: selected.id,
+      pending: parentJob?.render_pending,
+      analysisOnly: parentJob?.analysis_only,
+    };
+    const before = previousParentRender.current;
+    previousParentRender.current = next;
+    if (!before || before.id !== next.id || renderWatch.current || renderSyncing.current) return;
+    const completed =
+      (before.pending === true && next.pending === false) ||
+      (before.analysisOnly === true && next.analysisOnly === false);
+    if (!completed || selected.status !== "succeeded" || selected.error) return;
+    if (Date.now() - lastAcceptedRender.current < 12000) return;
+    let cancelled = false;
+    void getProject(projectId)
+      .then((value) => {
+        if (cancelled || !mounted.current || renderWatch.current || renderSyncing.current) return;
+        if (value.job?.status === "succeeded" && !value.job.error && (value.has_film || value.film_job_id)) {
+          return acceptRenderedFilmRef.current(value);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [parentRenderState, projectId]);
 
   // ---------- Layout and preferences ----------
 
@@ -1763,7 +2389,11 @@ function ReviewEditor({
 
   function addBeat() {
     if (!canEdit("beats")) return;
-    const stamp = round(videoRef.current && !videoRef.current.paused ? videoRef.current.currentTime : currentTime.current);
+    const stamp = round(
+      videoRef.current && !videoRef.current.paused
+        ? timeMapping.current.toTimeline(videoRef.current.currentTime)
+        : currentTime.current,
+    );
     if (stamp <= 0.04 || (duration && stamp >= duration - 0.04)) return;
     if (docRef.current.beats.some((beat) => Math.abs(beat - stamp) <= 0.04)) {
       setError("這個位置附近已經有拍點。");
@@ -2209,7 +2839,21 @@ function ReviewEditor({
       } else {
         job = await renderReview(selected.id, edits);
       }
-      pause();
+      const segments = renderedSnapshotRef.current
+        ? filmSegments(renderedSnapshotRef.current.doc)
+        : filmSegments(docRef.current);
+      const restore: RenderRestore = {
+        jobId: selected.id,
+        filmTime: currentFilmTime(),
+        timelineTime: currentTime.current,
+        segments,
+      };
+      writeStored("session", restoreKey, restore);
+      if (renderedSnapshotRef.current) {
+        storeSnapshot({ ...renderedSnapshotRef.current, awaitingRender: true });
+      }
+      renderWatch.current = true;
+      setRenderPolling((count) => count + 1);
       onRenderStart(job);
     } catch (err) {
       setError(errorText(err, "重渲染失敗"));
@@ -2370,7 +3014,7 @@ function ReviewEditor({
     } else if (key === "m" || event.code === "KeyM") {
       if (!event.repeat && !dragRef.current) {
         const video = videoRef.current;
-        const stamp = video && !video.paused ? video.currentTime : currentTime.current;
+        const stamp = video && !video.paused ? timeMapping.current.toTimeline(video.currentTime) : currentTime.current;
         splitAt(stamp, "cuts");
       }
     } else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
@@ -2524,6 +3168,7 @@ function ReviewEditor({
 
   latest.current = {
     duration,
+    noFilm,
     trackWidth,
     frameRate,
     follow,
@@ -2671,15 +3316,16 @@ function ReviewEditor({
 
   const previewUrl = !selected
     ? ""
-    : filmFallback && projectId
-      ? `${projectBase(projectId)}/film?job_id=${encodeURIComponent(selected.id)}&v=${encodeURIComponent(filmVersion.current)}`
-      : `${downloadUrl(selected.id)}?job=${selected.id}&v=${encodeURIComponent(filmVersion.current)}`;
-  const hasEditPreview = Boolean(
-    projectId &&
-      clips.length &&
-      (project?.render_pending || editedVisuals || planDirty || cutsPending || materialsPending),
-  );
-  const showEditPreview = hasEditPreview && !showRenderedFilm;
+    : noFilm && projectId
+      ? `${mediaUrl(projectId, "audio")}?job_id=${encodeURIComponent(selected.id)}`
+      : previousFilmId && projectId
+        ? `${projectBase(projectId)}/film?job_id=${encodeURIComponent(previousFilmId)}&v=${encodeURIComponent(filmVersion.current)}`
+        : projectId && /\.(mkv|mov)$/i.test(String((selected.result as Record<string, any> | null | undefined)?.output || ""))
+          ? `${projectBase(projectId)}/subtitles/preview-video?final=true&job_id=${encodeURIComponent(selected.id)}&v=${encodeURIComponent(filmVersion.current)}`
+          : filmFallback && projectId
+          ? `${projectBase(projectId)}/film?job_id=${encodeURIComponent(selected.id)}&v=${encodeURIComponent(filmVersion.current)}`
+          : `${downloadUrl(selected.id)}?job=${selected.id}&v=${encodeURIComponent(filmVersion.current)}`;
+  const showEditPreview = Boolean(noFilm && clips.length);
   const renderSettings: Record<string, any> = project?.settings?.params?.render || {};
   const burnedLyrics = Boolean(
     !showEditPreview &&
@@ -2830,7 +3476,7 @@ function ReviewEditor({
                 checked={allLyricPositions}
                 onChange={(event) => setAllLyricPositions(event.target.checked)}
               />
-              調整時套用到全部歌詞
+              {project?.settings?.params?.subtitles?.layout === "double" ? "調整時套用到同一排的全部歌詞" : "調整時套用到全部歌詞"}
             </label>
             <div className="re-field-grid">
               <NumberField
@@ -3058,10 +3704,7 @@ function ReviewEditor({
                   disabled={!findMaterial(clip.video_id, clip.scene_id)}
                   onClick={() => {
                     const material = findMaterial(clip.video_id, clip.scene_id);
-                    if (material) {
-                      pause();
-                      setSourcePreview(material);
-                    }
+                    if (material) openSourcePreview(material);
                   }}
                 >
                   預覽來源
@@ -3223,6 +3866,35 @@ function ReviewEditor({
     );
   }
 
+  const selectedPreviewVisual = selectedClipIndex >= 0 ? clipVisual(selectedClipIndex) : null;
+  const selectedPreviewMaterial =
+    (selectedCut?.preferred_video_id
+      ? findMaterial(selectedCut.preferred_video_id, selectedCut.preferred_scene_id)
+      : undefined) ||
+    (selectedPreviewVisual
+      ? findMaterial(selectedPreviewVisual.video_id, selectedPreviewVisual.scene_id)
+      : undefined);
+
+  const pendingMarker = (
+    <span
+      data-testid="review-pending-marker"
+      aria-label="待重新渲染"
+      title="待重新渲染"
+      style={{
+        position: "absolute",
+        top: 3,
+        right: 5,
+        width: 7,
+        height: 7,
+        borderRadius: "50%",
+        background: "#ffc857",
+        boxShadow: "0 0 0 1px rgba(0, 0, 0, 0.65)",
+        pointerEvents: "none",
+        zIndex: 2,
+      }}
+    />
+  );
+
   return (
     <section className="re-editor" data-testid="review-page" data-review-dirty={dirty ? "1" : "0"}>
       <header className="re-header">
@@ -3230,6 +3902,17 @@ function ReviewEditor({
           <h2>{title}</h2>
           {project ? <span className="re-muted">人工審核</span> : null}
           {review?.bpm ? <span className="re-muted">BPM {Number(review.bpm).toFixed(1)}</span> : null}
+          {pendingRender ? (
+            <span
+              className="re-warning"
+              data-testid="review-render-pending"
+              role="status"
+              title="目前播放最近一次成功渲染的成片，修改會在重新渲染後套用。"
+              style={{ fontSize: 12 }}
+            >
+              有修改尚未渲染
+            </span>
+          ) : null}
         </div>
         <div className="re-header-actions">
           <span className={`re-save-state ${saveState}`} data-testid="review-save-state" role="status">{saveLabel}</span>
@@ -3261,7 +3944,7 @@ function ReviewEditor({
           )}
           <div className="re-inline" data-testid="review-finish">
             <button type="button" data-testid="review-render" disabled={blocked || !review} onClick={() => void render()}>
-              依目前剪輯重新剪切與渲染
+              套用修改並重新渲染
             </button>
           </div>
           <div className="re-menu-wrap" ref={menuRef}>
@@ -3388,7 +4071,7 @@ function ReviewEditor({
                             type="button"
                             className="re-material-preview"
                             title="預覽來源鏡頭"
-                            onClick={() => { pause(); setSourcePreview(material); }}
+                            onClick={() => openSourcePreview(material)}
                           >
                             <Thumb src={thumb(material.video_id, material.scene_id)} />
                           </button>
@@ -3455,11 +4138,41 @@ function ReviewEditor({
                     onLoadedMetadata={(event) => {
                       const video = event.currentTarget;
                       if (video.videoWidth && video.videoHeight) setAspect(video.videoWidth / video.videoHeight);
-                      if (currentTime.current > 0 && Math.abs(video.currentTime - currentTime.current) > 0.1) {
-                        video.currentTime = Math.min(currentTime.current, video.duration || currentTime.current);
+                      setFilmDuration(Number.isFinite(video.duration) ? video.duration : 0);
+                      const restore = pendingFilmRestore.current;
+                      if (restore) {
+                        const target = restore.segments.length
+                          ? mapFilmTime(
+                              restore.filmTime,
+                              restore.segments,
+                              renderedSnapshotRef.current
+                                ? filmSegments(renderedSnapshotRef.current.doc)
+                                : filmSegments(docRef.current),
+                            )
+                          : restore.filmTime;
+                        const boundedTime = Number.isFinite(video.duration) && video.duration > 0
+                          ? Math.min(target, video.duration)
+                          : target;
+                        try {
+                          video.currentTime = boundedTime;
+                        } catch {
+                          // Keep the requested position for a later seek.
+                        }
+                        pendingFilmRestore.current = null;
+                        paintPlayhead(timeMapping.current.toTimeline(boundedTime));
+                        if (restore.resume) {
+                          video.playbackRate = restore.rate;
+                          void video.play().catch(() => undefined);
+                        }
+                        return;
+                      }
+                      const target = timeMapping.current.toFilm(currentTime.current);
+                      if (currentTime.current > 0 && Math.abs(video.currentTime - target) > 0.1) {
+                        video.currentTime = Math.min(target, video.duration || target);
                       }
                     }}
                     onError={() => {
+                      if (noFilm) return;
                       if (projectId && !filmFallback) {
                         setFilmFallback(true);
                         void getProject(projectId)
@@ -3495,13 +4208,34 @@ function ReviewEditor({
                       outputHeight={Number(renderSettings.height || 720)}
                       onSelect={(index) => setSelection({ kind: "lyric", index })}
                       onDragChange={setDragging}
+                      styled={
+                        projectId && selected && project?.settings?.params?.subtitles
+                          ? { projectId, jobId: selected.id, settings: project.settings.params.subtitles }
+                          : undefined
+                      }
                       onMove={(index, x, y) =>
                         change(
                           (d) => ({
                             ...d,
-                            lyrics: d.lyrics.map((line, i) =>
-                              allLyricPositions || i === index ? { ...line, x, y } : line,
-                            ),
+                            lyrics: d.lyrics.map((line, i) => {
+                              if (!allLyricPositions && i !== index) return line;
+                              const subtitle = project?.settings?.params?.subtitles;
+                              if (allLyricPositions && subtitle?.layout === "double") {
+                                const rows = d.lyrics.map(() => 0);
+                                const order = d.lyrics
+                                  .map((_, lyricIndex) => lyricIndex)
+                                  .sort((a, b) => d.lyrics[a].start - d.lyrics[b].start || a - b);
+                                let row = 0;
+                                order.forEach((lyricIndex, position) => {
+                                  const current = d.lyrics[lyricIndex];
+                                  const previous = position > 0 ? d.lyrics[order[position - 1]] : undefined;
+                                  row = !previous || current.start - previous.end > 5 ? 0 : 1 - row;
+                                  rows[lyricIndex] = row;
+                                });
+                                if (rows[i] !== rows[index]) return line;
+                              }
+                              return { ...line, x, y };
+                            }),
                           }),
                           "lyrics",
                         )
@@ -3512,7 +4246,7 @@ function ReviewEditor({
                       key={`${sourcePreview.video_id}:${sourcePreview.scene_id}`}
                       src={mediaUrl(projectId, sourcePreview.video_id)}
                       material={sourcePreview}
-                      onClose={() => setSourcePreview(null)}
+                      onClose={closeSourcePreview}
                     />
                   ) : null}
                 </div>
@@ -3527,23 +4261,28 @@ function ReviewEditor({
                 <button type="button" onClick={() => jumpCut(1)} title="下一個切點（↓）" aria-label="下一個切點">⏭</button>
                 <span className="re-time">
                   <span ref={timeRef}>{timecode(0, frameRate)}</span>
-                  <span className="re-muted"> / {timecode(duration, frameRate)}</span>
+                  <span className="re-muted" title={hasFilm && filmDuration > 0 ? "已渲染成片長度" : undefined}>
+                    {" / "}{timecode(hasFilm && filmDuration > 0 ? filmDuration : duration, frameRate)}
+                  </span>
                 </span>
                 <span className="re-spacer" />
                 {cutsPending || materialsPending ? <span className="re-warning">待重新填入</span> : null}
                 {planDirty ? <span className="re-warning">畫面修改尚未保存</span> : null}
-                {hasEditPreview ? (
+                {projectId && hasFilm ? (
                   <button
                     type="button"
-                    data-testid="review-preview-mode"
+                    data-testid="review-preview-selected"
+                    disabled={!sourcePreview && !selectedPreviewMaterial}
+                    title="只預覽所選素材，關閉後回到原成片位置"
                     onClick={() => {
-                      setSourcePreview(null);
-                      setShowRenderedFilm((value) => !value);
+                      if (sourcePreview) closeSourcePreview();
+                      else if (selectedPreviewMaterial) openSourcePreview(selectedPreviewMaterial);
                     }}
                   >
-                    {showRenderedFilm ? "預覽目前剪輯" : "觀看上一版成片"}
+                    {sourcePreview ? "返回成片" : "預覽所選素材"}
                   </button>
                 ) : null}
+                {noFilm ? <span className="re-muted" data-testid="review-material-preview-state">素材預覽</span> : null}
                 {lyrics.length ? (
                   <button
                     type="button"
@@ -3554,6 +4293,15 @@ function ReviewEditor({
                     title="在畫面上預覽歌詞，可直接拖曳調整位置"
                   >
                     歌詞預覽
+                  </button>
+                ) : null}
+                {projectId && onOpenSubtitles ? (
+                  <button
+                    type="button"
+                    data-testid="review-open-subtitles"
+                    onClick={() => onOpenSubtitles(selection && (selection as any).kind === "lyric" ? (selection as any).index : undefined)}
+                  >
+                    前往字幕設定
                   </button>
                 ) : null}
                 <button
@@ -3810,7 +4558,7 @@ function ReviewEditor({
                               cut.purpose ? `purpose-${cut.purpose}` : "",
                             ].filter(Boolean).join(" ")}
                             style={position(cut.start, cut.end)}
-                            title={`第 ${index + 1} 段 · ${(cut.end - cut.start).toFixed(2)} 秒 · ${beatCount(cut)} 拍${pending ? " · 待重新填入" : ""}`}
+                            title={`第 ${index + 1} 段 · ${(cut.end - cut.start).toFixed(2)} 秒 · ${beatCount(cut)} 拍${pending ? " · 待重新填入" : ""}${pendingTimeline.pendingCuts.has(cut.id) ? " · 待重新渲染" : ""}`}
                             onClick={(event) => {
                               if (suppressClick.current) {
                                 suppressClick.current = false;
@@ -3833,6 +4581,7 @@ function ReviewEditor({
                               {(cut.end - cut.start).toFixed(2)} 秒 · {beatCount(cut)} 拍
                               {cut.purpose && cut.purpose !== "normal" ? <small>{PURPOSES[cut.purpose] || cut.purpose}</small> : null}
                             </span>
+                            {pendingTimeline.pendingCuts.has(cut.id) ? pendingMarker : null}
                             {index > 0
                               ? handle(
                                   { kind: "cut", boundary: index },
@@ -3911,6 +4660,7 @@ function ReviewEditor({
                               {clip.locked ? " 🔒" : ""}
                               {width > 90 ? ` ${materialName(visual?.video_id || clip.video_id, visual?.scene_id ?? clip.scene_id)}` : ""}
                             </span>
+                            {pendingTimeline.pendingClips.has(index) ? pendingMarker : null}
                             {index > 0
                               ? projectId
                                 ? leftBoundary > 0
@@ -4139,6 +4889,34 @@ function ReviewEditor({
           </div>
         </div>
       ) : null}
+      {projectId && onOpenSubtitles ? (
+        <WorkflowFooter
+          back={
+            <button
+              type="button"
+              className="secondary"
+              onClick={() => {
+                window.location.hash = `#/projects/${projectId}/materials`;
+              }}
+            >
+              調整素材
+            </button>
+          }
+          info={saveState === "failed" ? "保存失敗，請重試保存後再繼續。" : pendingRender ? "修改會在重新渲染後套用到成片。" : "畫面調整完成後，可繼續設定字幕。"}
+        >
+          <button type="button" className="secondary" disabled={blocked || !review} onClick={() => void render()}>
+            重新渲染
+          </button>
+          <button
+            type="button"
+            className="workflow-primary"
+            data-testid="review-next-subtitles"
+            onClick={() => onOpenSubtitles(selection && (selection as any).kind === "lyric" ? (selection as any).index : undefined)}
+          >
+            下一步：字幕設定
+          </button>
+        </WorkflowFooter>
+      ) : null}
     </section>
   );
 
@@ -4312,7 +5090,7 @@ function EditPreview({
   return (
     <div className="re-edit-preview" ref={containerRef} data-testid="review-edit-preview">
       <video ref={ref} muted playsInline preload="auto" />
-      <span className="re-edit-preview-label">目前剪輯預覽</span>
+      <span className="re-edit-preview-label">素材預覽</span>
     </div>
   );
 }
