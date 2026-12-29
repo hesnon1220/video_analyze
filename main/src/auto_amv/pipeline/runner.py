@@ -292,6 +292,11 @@ class PipelineRunner:
                 "analysis_only": True,
             }
 
+        subtitle_settings = self.config.get("subtitles") or {}
+        if subtitle_settings.get("auto_generate"):
+            lyrics = self._automatic_lyrics(audio_path, work_dir, float(rhythm["duration"]), lyrics, report)
+        lyrics = apply_lyric_overrides(lyrics, load_lyric_overrides(work_dir))
+
         report(62, "產生對拍剪輯表")
         runtime = dict(self.config.get("runtime") or {})
         runtime["audio_path"] = str(audio_path)
@@ -516,6 +521,83 @@ class PipelineRunner:
             "output_path": str(output_path),
             "subtitle_path": str(sidecar) if sidecar.exists() else "",
         }
+
+    def _automatic_lyrics(
+        self,
+        audio_path: Path,
+        work_dir: Path,
+        duration: float,
+        lyrics: list[dict[str, Any]],
+        report: Callable[[int, str], None],
+    ) -> list[dict[str, Any]]:
+        from auto_amv.core.cancellation import check_cancelled
+        from auto_amv.core.project_io import read_json, write_json
+
+        cache_path = work_dir / "auto_lyrics.json"
+        cached = read_json(cache_path)
+        if isinstance(cached, dict) and isinstance(cached.get("lyrics"), list):
+            return cached["lyrics"] if cached["lyrics"] else lyrics
+        overrides = work_dir / "lyric_overrides.json"
+        if overrides.exists():
+            return lyrics
+
+        settings = self.config.get("subtitles") or {}
+        runtime = self.config.get("runtime") or {}
+        original = str(runtime.get("audio_original_name") or "")
+        title = str(settings.get("title") or "")
+        annotation = str(settings.get("annotation") or "none")
+        options = {
+            "original_filename": original,
+            "title": title,
+            "artist": str(settings.get("artist") or ""),
+            "language": settings.get("language", "auto"),
+            "mode": "align" if lyrics else "auto",
+            "annotation": annotation if annotation != "none" else "auto",
+            "reading_dict": settings.get("reading_dict") or {},
+            "enable_gpu": bool(runtime.get("enable_gpu", True)),
+        }
+        try:
+            from auto_amv.api.subtitles import normalize_generated
+            from auto_amv.pipeline.auto_lyrics import generate_lyrics
+
+            report(58, "自動產生字幕")
+            result = generate_lyrics(
+                audio_path,
+                work_dir,
+                duration,
+                self.config,
+                existing=lyrics or None,
+                options=options,
+                progress=lambda percent, message: report(58 + int(max(0, min(100, percent)) * 3 / 100), message),
+                cancel=check_cancelled,
+            )
+            generated = normalize_generated(result.get("lyrics") or [], duration)
+            write_json(
+                cache_path,
+                {
+                    "lyrics": generated,
+                    "source": result.get("source") or "",
+                    "language": result.get("language") or "",
+                    "warnings": result.get("warnings") or [],
+                    "candidates": result.get("candidates") or [],
+                    "title": result.get("title") or "",
+                    "artist": result.get("artist") or "",
+                },
+            )
+            if generated:
+                write_json(work_dir / "lyrics.json", generated)
+                return generated
+        except Exception:
+            logger.exception("Automatic subtitle generation failed; continuing video editing")
+            write_json(
+                work_dir / "subtitle_task.json",
+                {
+                    "status": "failed",
+                    "progress": 0,
+                    "message": "自動產生字幕失敗，影片剪輯已繼續。可在字幕設定頁重新執行。",
+                },
+            )
+        return lyrics
 
     def _attach_review(self, work_dir: Path) -> None:
         review_path = work_dir / "review.json"

@@ -80,9 +80,10 @@ class LoginRequest(BaseModel):
 
 
 class SubtitleRequest(BaseModel):
-    size: int = Field(default=56, ge=18, le=96)
-    margin: int = Field(default=48, ge=12, le=160)
+    size: int = Field(default=56, ge=18, le=400)
+    margin: int = Field(default=48, ge=12, le=400)
     burn: bool = False
+    subtitle_output: Optional[str] = None
 
 
 class LlmTestRequest(BaseModel):
@@ -626,27 +627,61 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=404, detail="找不到工作") from exc
         if record.get("status") != "succeeded":
             raise HTTPException(status_code=409, detail="成片尚未完成")
-        lyrics_path = directory / "work" / "lyrics.json"
-        if not lyrics_path.exists():
-            raise HTTPException(status_code=404, detail="這個工作沒有歌詞")
-        import json
-
         from auto_amv.api.review import load_lyrics
+        from auto_amv.api.subtitles import project_subtitles
+        from auto_amv.core.project_io import LOCK
+        from auto_amv.pipeline.subtitles import validate_settings
 
+        mode = payload.subtitle_output or ("burn" if payload.burn else "none")
+        if mode not in {"burn", "embed", "none"}:
+            raise HTTPException(status_code=400, detail="不支援的字幕輸出方式")
+        lyrics_path = directory / "work" / "lyrics.json"
         lyrics = load_lyrics(directory)
+        if not lyrics_path.exists() and not lyrics:
+            raise HTTPException(status_code=404, detail="這個工作沒有歌詞")
         audio_name = record["inputs"]["audio"]
+        config = _review_config(record)
+        project = None
+        styled = None
+        if record.get("project_id"):
+            project = projects.get(str(record["project_id"]))
+            if project.get("active_job_id") != job_id:
+                raise HTTPException(status_code=409, detail="請先切換到這個工作版本再編輯")
+            projects.mutable(project["id"])
+            if project.get("status") == "completed":
+                raise HTTPException(status_code=409, detail="專案已完成，請先改回進行中")
+            config = projects.config(project, record)
+            render = dict(config.get("render") or {})
+            scale = 1080.0 / max(1.0, min(float(render.get("width") or 1280), float(render.get("height") or 720)))
+            styled = project_subtitles(projects, project, record)
+            try:
+                styled.update(
+                    validate_settings(
+                        {
+                            "size": max(24, min(200, int(round(payload.size * scale)))),
+                            "margin": max(0, min(400, int(round(payload.margin * scale)))),
+                        }
+                    )
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            config["subtitles"] = styled
+        config.setdefault("render", {})
+        config["render"] = {**config["render"], "subtitle_output": mode, "burn_subtitles": mode == "burn"}
         try:
             export_directory = export_dir(settings.exports_dir, job_id)
             export_directory.mkdir(parents=True, exist_ok=True)
             output_path = film_path(directory, export_directory)
             if not output_path.exists():
                 raise FileNotFoundError("找不到成片")
+            if mode == "embed" and output_path.suffix.lower() != ".mkv":
+                raise HTTPException(status_code=400, detail="只有 MKV 可以封裝字幕軌")
             rewrite_subtitles(
                 work_dir=directory / "work" / "render",
                 output_path=output_path,
                 audio_path=directory / "input" / audio_name,
                 lyrics=lyrics,
-                config=_review_config(record),
+                config=config,
                 font_size=payload.size,
                 margin=payload.margin,
                 burn=payload.burn,
@@ -657,8 +692,18 @@ def create_app() -> FastAPI:
         result = dict(record.get("result") or {})
         result["subtitle_size"] = payload.size
         result["subtitle_margin"] = payload.margin
-        result["burn_subtitles"] = payload.burn
-        store.update(job_id, result=result)
+        result["burn_subtitles"] = mode == "burn"
+        result["subtitle_output"] = mode
+        with LOCK:
+            store.update(job_id, result=result)
+            if project is not None and styled is not None:
+                current = projects.get(project["id"])
+                params = current["settings"].setdefault("params", {})
+                params["subtitles"] = styled
+                render_params = params.setdefault("render", {})
+                render_params["subtitle_output"] = mode
+                render_params["burn_subtitles"] = mode == "burn"
+                projects.save(current)
         return {"ok": True, "size": payload.size, "margin": payload.margin, "burn": payload.burn}
 
     def _review_record(job_id: str) -> tuple[dict[str, object], object]:

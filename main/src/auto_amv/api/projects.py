@@ -308,7 +308,13 @@ def create_router(service: ProjectService) -> APIRouter:
                     if isinstance(editing, dict):
                         editing.pop("style", None)
                 if "settings" in payload:
+                    previous_render = deepcopy(service.config(project).get("render") or {})
                     project["settings"] = merge_project_settings(project["settings"], payload["settings"])
+                    current_render = service.config(project).get("render") or {}
+                    if previous_render != current_render and project.get("active_job_id"):
+                        active = service.job(project, required=False)
+                        if active is not None and service.film(active["id"]) is not None:
+                            store.update(active["id"], render_pending=True)
                     editing = (project["settings"].get("params") or {}).get("editing")
                     if isinstance(editing, dict) and editing.get("style"):
                         if "edit_mode" not in payload:
@@ -379,6 +385,8 @@ def create_router(service: ProjectService) -> APIRouter:
                         job = service.job(project, required=False)
                         if job is None or service.film(job["id"]) is None:
                             raise HTTPException(status_code=409, detail="成片尚未完成，無法標示完成")
+                        if job.get("render_pending") or project.get("inputs_changed"):
+                            raise HTTPException(status_code=409, detail="請先重新渲染，確認最新成片後再輸出")
                     project["status"] = status
                     project["status_explicit"] = True
             labels = {
@@ -678,6 +686,7 @@ def create_router(service: ProjectService) -> APIRouter:
         return await run_in_threadpool(run)
 
     def queue_render(project: dict[str, Any], job: dict[str, Any], directory: Path) -> dict[str, Any]:
+        service.ensure_subtitles_idle(project)
         service.capacity()
         plan = review.load_plan(directory)
         from auto_amv.pipeline.edit_schema import validate_edit
@@ -767,7 +776,8 @@ def create_router(service: ProjectService) -> APIRouter:
                 "fit_mode": render.get("fit_mode") or "pad",
                 "video_bitrate": int(render.get("video_bitrate") or 0),
                 "audio_bitrate": int(render.get("audio_bitrate") or 0),
-                "burn_subtitles": bool(render.get("burn_subtitles", False)),
+                "burn_subtitles": render.get("subtitle_output") == "burn" if render.get("subtitle_output") else bool(render.get("burn_subtitles", False)),
+                "subtitle_output": render.get("subtitle_output") or ("burn" if render.get("burn_subtitles", False) else "none"),
                 "subtitle_size": int(render.get("subtitle_size", 56)),
                 "subtitle_margin": int(render.get("subtitle_margin", 48)),
                 "end_card_sec": float(render.get("end_card_sec", 0.0)),
@@ -1123,4 +1133,7 @@ def create_router(service: ProjectService) -> APIRouter:
             write_json(cache, {"key": digest, "duration": duration, "peaks": peaks})
             return {"duration": duration, "peaks": peaks}
 
+    from auto_amv.api.subtitles import create_subtitle_router
+
+    router.include_router(create_subtitle_router(service), prefix="")
     return router

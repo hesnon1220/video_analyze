@@ -19,6 +19,7 @@ from auto_amv.core.project_io import LOCK, link_file, now, public_data, read_jso
 from auto_amv.core.project_settings import (
     build_project_config,
     default_project_settings,
+    new_project_settings,
     snapshot_config,
 )
 from auto_amv.pipeline.styles import refine_style_from_song
@@ -169,6 +170,13 @@ class ProjectService:
     def busy(self, project: dict[str, Any]) -> bool:
         return any(job.get("status") in ACTIVE for job in self.jobs(project))
 
+    def ensure_subtitles_idle(self, project: dict[str, Any]) -> None:
+        from auto_amv.api.subtitles import generating
+
+        for job_id in project.get("job_ids") or []:
+            if generating(self.store.directory(job_id)):
+                raise HTTPException(status_code=409, detail="字幕正在處理中，請等待完成或取消字幕處理")
+
     def mutable(
         self,
         project_id: str,
@@ -249,7 +257,7 @@ class ProjectService:
             "active_job_id": None,
             "job_ids": [],
             "inputs": {"videos": [], "audio": None, "lyrics": None},
-            "settings": default_project_settings(snapshot),
+            "settings": new_project_settings(snapshot),
             "pipeline_snapshot": snapshot,
             "editor_state": {"zoom": 40, "snapping": True, "hidden_tracks": []},
             "revision": 0,
@@ -522,6 +530,7 @@ class ProjectService:
     def start(self, project: dict[str, Any], mode: str) -> dict[str, Any]:
         if mode not in {"direct", "analyze", "continue"}:
             raise HTTPException(status_code=400, detail="不支援的開始模式")
+        self.ensure_subtitles_idle(project)
         self.capacity()
         if mode == "continue":
             job = self.job(project)
@@ -603,6 +612,7 @@ class ProjectService:
                     "videos": video_names,
                     "video_meta": video_meta,
                     "audio": audio_name,
+                    "audio_original_name": str(inputs["audio"].get("original_name") or audio_name),
                     "lyrics": lyrics_name,
                     "beats_per_cut": int(settings.get("beats_per_cut") or 0),
                     "style": project["edit_mode"],

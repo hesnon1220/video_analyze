@@ -9,6 +9,7 @@ from pathlib import Path
 
 from auto_amv.api.review import clear_review_backup, restore_review_backup
 from auto_amv.core.exports import FILM_EXTS, export_dir, film_path, publish_job_export
+from auto_amv.pipeline.subtitles import output_mode
 from auto_amv.pipeline.render_profile import normalize_render, output_extension
 from auto_amv.core.public_errors import public_job_error
 from auto_amv.core.resources import apply_thread_limits
@@ -250,6 +251,7 @@ class JobWorker:
                 config["runtime"]["project_job"] = True
                 config["runtime"]["analysis_only"] = record.get("run_mode") == "analyze"
                 config["runtime"]["continue_project"] = record.get("run_mode") == "continue"
+            config["runtime"]["audio_original_name"] = str(record["inputs"].get("audio_original_name") or "")
             runner = PipelineRunner(config)
             result = runner.run(
                 video_paths=videos,
@@ -326,6 +328,8 @@ class JobWorker:
                     "section_count": len(result["rhythm"].get("sections") or []),
                     "director_source": result["plan"].get("director_source") or "rules",
                     "has_subtitles": bool(result.get("subtitle_path")),
+                    "burn_subtitles": output_mode(config.get("render") or {}) == "burn",
+                    "subtitle_output": output_mode(config.get("render") or {}),
                     "subtitle_size": int((config.get("render") or {}).get("subtitle_size", 56)),
                     "flash_count": ((result.get("timeline_qa") or {}).get("flash_count")),
                     "offbeat_planned": ((result.get("timeline_qa") or {}).get("offbeat_planned")),
@@ -466,6 +470,9 @@ class JobWorker:
             sidecar = output_path.with_suffix(".ass")
             if sidecar_temp.exists():
                 os.replace(sidecar_temp, sidecar)
+            elif not result.get("lyrics"):
+                for stale in (sidecar, export_directory / "lyrics.ass", directory / "result.ass"):
+                    stale.unlink(missing_ok=True)
             published = publish_job_export(
                 directory,
                 export_directory,
@@ -512,7 +519,8 @@ class JobWorker:
                     "style": style,
                     "has_export": bool(published.get("film")),
                     "has_subtitles": bool(result.get("subtitle_path")),
-                    "burn_subtitles": bool((config.get("render") or {}).get("burn_subtitles", False)),
+                    "burn_subtitles": output_mode(config.get("render") or {}) == "burn",
+                    "subtitle_output": output_mode(config.get("render") or {}),
                     "director_source": rerender_plan.get("director_source") or previous_result.get("director_source") or "rules",
                     "flash_count": ((result.get("timeline_qa") or {}).get("flash_count")),
                     "offbeat_planned": ((result.get("timeline_qa") or {}).get("offbeat_planned")),

@@ -14,7 +14,7 @@ from auto_amv.core.settings import Settings
 
 MEDIA_PATH = re.compile(
     r"^/api/(?:"
-    r"projects/[a-f0-9]{32}/(?:media/[^/]+|materials/[^/]+/[^/]+/thumbnail|cover|film|waveform)"
+    r"projects/[a-f0-9]{32}/(?:media/[^/]+|materials/[^/]+/[^/]+/thumbnail|cover|film|waveform|subtitles/preview-video)"
     r"|jobs/[a-f0-9]{32}/(?:download|timeline/[^/]+)"
     r")$"
 )
