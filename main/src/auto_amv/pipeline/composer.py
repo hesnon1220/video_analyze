@@ -5,6 +5,7 @@ from typing import Any, Optional
 
 import json
 import logging
+import os
 import shutil
 from contextvars import ContextVar
 from functools import wraps
@@ -64,9 +65,13 @@ def render_edit(
     dissolve_sec = float(render.get("crossfade_sec", 0.5))
     end_card_sec = float(render.get("end_card_sec", 0.0))
     end_card_text = str(render.get("end_card_text") or "自動剪歌姬")
-    burn = bool(render.get("burn_subtitles", False))
-    font_size = int(render.get("subtitle_size", 56))
-    margin = int(render.get("subtitle_margin", 48))
+    from auto_amv.pipeline.subtitles import output_mode, render_subtitles
+
+    subtitle_mode = output_mode(render)
+    burn = subtitle_mode == "burn"
+    embed = subtitle_mode == "embed" and bool(lyrics)
+    if embed and output_path.suffix.lower() != ".mkv":
+        raise MediaProbeError("只有 MKV 可以封裝字幕軌")
 
     work_dir.mkdir(parents=True, exist_ok=True)
     fit_mode = str(render.get("fit_mode") or "pad")
@@ -174,18 +179,14 @@ def render_edit(
 
     if lyrics:
         ass_path = work_dir / "lyrics.ass"
-        write_ass(
-            lyrics,
-            ass_path,
-            width,
-            height,
-            detect_subtitle_font(),
-            font_size=font_size,
-            margin=margin,
-        )
+        render_subtitles(lyrics, ass_path, width, height, config)
         sidecar = output_path.with_suffix(".ass")
         sidecar.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ass_path, sidecar)
+
+    else:
+        (work_dir / "lyrics.ass").unlink(missing_ok=True)
+        output_path.with_suffix(".ass").unlink(missing_ok=True)
 
     video_for_mux = silent_video
     stale_sub = work_dir / "video_sub.mp4"
@@ -216,6 +217,8 @@ def render_edit(
             )
             video_for_mux = subtitled
         except MediaProbeError as exc:
+            if isinstance(config.get("subtitles"), dict):
+                raise
             logger.warning("lyrics burn-in failed, continue without subtitles: %s", exc)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -243,7 +246,37 @@ def render_edit(
         ],
         timeout=timeout,
     )
+    if embed:
+        _embed_subtitles(output_path, work_dir / "lyrics.ass", config, timeout)
     return output_path
+
+
+def _embed_subtitles(output_path: Path, ass_path: Path, config: dict[str, Any], timeout: int) -> None:
+    language = str((config.get("subtitles") or {}).get("language") or "auto")
+    code = {"ja": "jpn", "zh": "zho", "en": "eng", "ko": "kor"}.get(language, "und")
+    temporary = output_path.with_name(output_path.stem + ".embedding.mkv")
+    try:
+        run_command(
+            [
+                "ffmpeg", "-y",
+                "-i", str(output_path),
+                "-i", str(ass_path),
+                "-map", "0:v:0",
+                "-map", "0:a:0",
+                "-map", "1:s:0",
+                "-c:v", "copy",
+                "-c:a", "copy",
+                "-c:s", "ass",
+                "-metadata:s:s:0", f"language={code}",
+                "-metadata:s:s:0", "title=歌詞",
+                "-disposition:s:0", "default",
+                str(temporary),
+            ],
+            timeout=timeout,
+        )
+        os.replace(temporary, output_path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 _RENDER_KEEP = {"video_only.mp4", "video_only.mkv", "lyrics.ass"}
@@ -298,65 +331,84 @@ def rewrite_subtitles(
     if not silent_video.exists():
         raise FileNotFoundError("找不到可重出字幕的畫面")
     ass_path = work_dir / "lyrics.ass"
-    write_ass(
-        lyrics,
-        ass_path,
-        width,
-        height,
-        detect_subtitle_font(),
-        font_size=font_size,
-        margin=margin,
-    )
+    from auto_amv.pipeline.subtitles import effective_settings, write_styled_ass
+
+    styled = effective_settings(config)
+    if styled is not None:
+        write_styled_ass(lyrics, ass_path, width, height, styled)
+    else:
+        write_ass(
+            lyrics,
+            ass_path,
+            width,
+            height,
+            detect_subtitle_font(),
+            font_size=font_size,
+            margin=margin,
+        )
     sidecar = output_path.with_suffix(".ass")
     shutil.copyfile(ass_path, sidecar)
-    if not burn:
+    embed = render.get("subtitle_output") == "embed" and bool(lyrics)
+    if embed and output_path.suffix.lower() != ".mkv":
+        raise MediaProbeError("只有 MKV 可以封裝字幕軌")
+    if not burn and not embed:
         return sidecar
     from auto_amv.pipeline.probe import probe_media
 
     fps = float(probe_media(silent_video).get("fps") or 0.0) or _resolve_fps({"clips": []}, render)
     total_frames = _video_frames(silent_video, fps)
     subtitled = work_dir / "video_sub.mp4"
-    run_command(
-        [
-            "ffmpeg",
-            "-y",
-            "-i",
-            "video_only.mp4",
-            "-vf",
-            f"ass=lyrics.ass,fps={_fps_text(fps)},setpts=N/{_fps_pts(fps)}/TB",
-            *_encode_flags(video_codec, preset, crf),
-            "-frames:v",
-            str(total_frames),
-            "-an",
-            "video_sub.mp4",
-        ],
-        timeout=timeout,
-        cwd=str(work_dir),
-    )
+    if embed:
+        subtitled = silent_video
+    else:
+        run_command(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                "video_only.mp4",
+                "-vf",
+                f"ass=lyrics.ass,fps={_fps_text(fps)},setpts=N/{_fps_pts(fps)}/TB",
+                *_encode_flags(video_codec, preset, crf),
+                "-frames:v",
+                str(total_frames),
+                "-an",
+                "video_sub.mp4",
+            ],
+            timeout=timeout,
+            cwd=str(work_dir),
+        )
     output_duration = total_frames / float(fps)
     mux_audio = _pad_audio_if_needed(audio_path, work_dir, output_duration, 0.0, timeout)
-    run_command(
-        [
-            "ffmpeg",
-            "-y",
-            "-i",
-            str(subtitled),
-            "-i",
-            str(mux_audio),
-            "-c:v",
-            "copy",
-            *_audio_flags(audio_codec),
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0",
-            "-t",
-            f"{output_duration:.3f}",
-            *(["-movflags", "+faststart"] if output_path.suffix.lower() in {".mp4", ".mov"} else []),
-            str(output_path),
-        ],
-        timeout=timeout,
-    )
+    temporary = output_path.with_name(output_path.stem + ".rewriting" + output_path.suffix)
+    try:
+        run_command(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                str(subtitled),
+                "-i",
+                str(mux_audio),
+                "-c:v",
+                "copy",
+                *_audio_flags(audio_codec),
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-t",
+                f"{output_duration:.3f}",
+                *(["-movflags", "+faststart"] if output_path.suffix.lower() in {".mp4", ".mov"} else []),
+                str(temporary),
+            ],
+            timeout=timeout,
+        )
+        if embed:
+            _embed_subtitles(temporary, ass_path, config, timeout)
+        os.replace(temporary, output_path)
+    finally:
+        temporary.unlink(missing_ok=True)
     return output_path
 
 
