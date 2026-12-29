@@ -209,7 +209,7 @@ def reset_settings(settings: Settings) -> dict[str, Any]:
 def apply_pipeline_overlay(config: dict[str, Any], overlay: dict[str, Any] | None = None) -> dict[str, Any]:
     merged = deepcopy(config)
     stored = overlay or {}
-    for section in ("rhythm", "editing", "oped", "render", "refine", "timeline_qa"):
+    for section in ("rhythm", "editing", "oped", "render", "refine", "timeline_qa", "subtitles"):
         values = stored.get(section)
         if not isinstance(values, dict):
             continue
@@ -232,9 +232,9 @@ def apply_job_params(config: dict[str, Any], params: dict[str, Any] | None) -> d
 def validate_job_params(params: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(params, dict):
         raise SettingsError("工作參數必須是物件")
-    _reject_unknown(params, {"rhythm", "editing", "oped", "render", "refine", "timeline_qa"})
+    _reject_unknown(params, {"rhythm", "editing", "oped", "render", "refine", "timeline_qa", "subtitles"})
     cleaned: dict[str, Any] = {}
-    for section in ("rhythm", "editing", "oped", "render", "refine", "timeline_qa"):
+    for section in ("rhythm", "editing", "oped", "render", "refine", "timeline_qa", "subtitles"):
         if section in params:
             cleaned[section] = _merge_section(section, {}, params.get(section) or {})
     if "editing" in cleaned:
@@ -388,6 +388,7 @@ def _merge_section(section: str, current: dict[str, Any], incoming: dict[str, An
                 "end_card_sec",
                 "end_card_text",
                 "burn_subtitles",
+                "subtitle_output",
                 "subtitle_size",
                 "subtitle_margin",
                 "width",
@@ -430,6 +431,14 @@ def _merge_section(section: str, current: dict[str, Any], incoming: dict[str, An
             merged["end_card_text"] = text
         if "burn_subtitles" in incoming:
             merged["burn_subtitles"] = bool(incoming.get("burn_subtitles"))
+            if "subtitle_output" not in incoming and "subtitle_output" in merged:
+                merged["subtitle_output"] = "burn" if merged["burn_subtitles"] else "none"
+        if "subtitle_output" in incoming:
+            mode = incoming.get("subtitle_output")
+            if mode not in {"burn", "embed", "none"}:
+                raise SettingsError("不支援的字幕輸出方式")
+            merged["subtitle_output"] = mode
+            merged["burn_subtitles"] = mode == "burn"
         if "subtitle_size" in incoming:
             merged["subtitle_size"] = _require_int(incoming.get("subtitle_size"), 18, 96, "字幕大小")
         if "subtitle_margin" in incoming:
@@ -512,6 +521,13 @@ def _merge_section(section: str, current: dict[str, Any], incoming: dict[str, An
             if current_weights and abs(sum(current_weights.values()) - 1.0) > 0.02:
                 raise SettingsError("適配權重總和必須接近 1")
             merged["weights"] = current_weights
+    elif section == "subtitles":
+        from auto_amv.pipeline.subtitles import validate_settings
+
+        try:
+            merged.update(validate_settings(incoming))
+        except ValueError as exc:
+            raise SettingsError(str(exc)) from exc
     elif section == "timeline_qa":
         _reject_unknown(incoming, {"enabled", "flash_max_frames", "beat_tolerance_sec"})
         if "enabled" in incoming:

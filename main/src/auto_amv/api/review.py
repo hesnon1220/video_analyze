@@ -24,6 +24,7 @@ from auto_amv.pipeline.overrides import (
     scene_catalog,
 )
 from auto_amv.pipeline.lyrics import lyric_position
+from auto_amv.pipeline.lyric_data import metadata as lyric_metadata
 from auto_amv.pipeline.refine import filled_beat_times, replace_clip, resize_clip
 from auto_amv.pipeline.structure import section_at
 
@@ -230,7 +231,13 @@ def load_public_review(job_dir: Path, job_id: str) -> dict[str, Any]:
         ],
         "clips": clips,
         "lyrics": [
-            {"start": item.get("start"), "end": item.get("end"), "text": item.get("text"), **lyric_position(item)}
+            {
+                **lyric_metadata(item),
+                "start": item.get("start"),
+                "end": item.get("end"),
+                "text": item.get("text"),
+                **lyric_position(item),
+            }
             for item in lyrics
         ],
         "marks_updated_at": marks.get("updated_at"),
@@ -777,6 +784,11 @@ def _normalize_sections(sections: Any, duration: float) -> list[dict[str, Any]]:
 def save_review_lyrics(job_dir: Path, job_id: str, incoming: dict[str, Any]) -> dict[str, Any]:
     raw = _read_json(work_dir(job_dir) / "lyrics.json")
     original = raw if isinstance(raw, list) else []
+    current_lyrics = load_lyrics(job_dir)
+    existing_override = _read_json(work_dir(job_dir) / "lyric_overrides.json")
+    replace = bool(isinstance(existing_override, dict) and existing_override.get("replace"))
+    if replace:
+        original = current_lyrics
     incoming_lyrics = incoming.get("lyrics")
     if not isinstance(incoming_lyrics, list):
         raise ReviewError("歌詞格式無效")
@@ -799,6 +811,53 @@ def save_review_lyrics(job_dir: Path, job_id: str, incoming: dict[str, Any]) -> 
         if not text and index < len(original) and isinstance(original[index], dict):
             text = str(original[index].get("text") or "")
         line: dict[str, Any] = {"start": round(start, 3), "end": round(end, 3), "text": text}
+        from auto_amv.pipeline.lyric_data import clean_metadata, metadata, retime_words
+
+        previous: dict[str, Any] = {}
+        if item.get("id") is not None:
+            previous = next(
+                (value for value in current_lyrics if isinstance(value, dict) and value.get("id") == item.get("id")),
+                {},
+            )
+        elif index < len(current_lyrics) and isinstance(current_lyrics[index], dict):
+            previous = current_lyrics[index]
+            if str(previous.get("text") or "") != text:
+                same = next(
+                    (value for value in current_lyrics if isinstance(value, dict) and str(value.get("text") or "") == text),
+                    None,
+                )
+                if same is not None:
+                    previous = same
+        preserved = metadata(previous)
+        if preserved.get("words"):
+            if str(previous.get("text") or "") == text:
+                preserved["words"] = retime_words(previous, line["start"], line["end"])
+            else:
+                preserved.pop("words", None)
+        try:
+            incoming_metadata = clean_metadata(item)
+        except ValueError as exc:
+            raise ReviewError(str(exc)) from exc
+        if "words" in incoming_metadata:
+            words = incoming_metadata["words"]
+            if words and "".join(word["text"] for word in words) != text:
+                incoming_metadata.pop("words")
+                preserved.pop("words", None)
+            elif words:
+                outside = any(
+                    word["start"] < line["start"] - 0.01 or word["end"] > line["end"] + 0.01
+                    for word in words
+                )
+                previous_words = previous.get("words") or []
+                if outside or (previous_words and words == previous_words):
+                    if previous and str(previous.get("text") or "") == text:
+                        incoming_metadata["words"] = retime_words(
+                            {**previous, "words": words}, line["start"], line["end"]
+                        )
+        preserved.update(incoming_metadata)
+        line.update(preserved)
+        if preserved:
+            replace = True
         if "x" in item or "y" in item:
             x, y = item.get("x"), item.get("y")
             if x is not None or y is not None:
@@ -807,7 +866,9 @@ def save_review_lyrics(job_dir: Path, job_id: str, incoming: dict[str, Any]) -> 
                     raise ReviewError(f"第 {index + 1} 句歌詞的畫面位置無效")
                 line.update(position)
         cleaned.append(line)
-    payload = {"job_id": job_id, "lyrics": cleaned}
+    payload: dict[str, Any] = {"job_id": job_id, "lyrics": cleaned}
+    if replace:
+        payload["replace"] = True
     _write_json(work_dir(job_dir) / "lyric_overrides.json", payload)
     return payload
 

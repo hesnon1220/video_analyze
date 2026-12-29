@@ -14,7 +14,7 @@ from auto_amv.core.runtime_config import (
 )
 from auto_amv.pipeline.styles import apply_style
 
-SECTIONS = ("rhythm", "editing", "oped", "render", "refine", "timeline_qa")
+SECTIONS = ("rhythm", "editing", "oped", "render", "refine", "timeline_qa", "subtitles")
 
 
 def snapshot_config(settings: Any) -> dict[str, Any]:
@@ -81,6 +81,22 @@ def default_project_settings(snapshot: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def new_project_settings(snapshot: dict[str, Any]) -> dict[str, Any]:
+    from auto_amv.pipeline.subtitles import DEFAULTS
+
+    result = default_project_settings(snapshot)
+    subtitles = deepcopy(DEFAULTS)
+    render = snapshot.get("render") or {}
+    # Respect a customized global legacy size; otherwise use the larger default.
+    legacy = int(render.get("subtitle_size") or 56)
+    if legacy != 56:
+        width = float(render.get("width") or 1280)
+        height = float(render.get("height") or 720)
+        subtitles["size"] = max(24, min(200, int(round(legacy * 1080 / max(1, min(width, height))))))
+    result["params"]["subtitles"] = subtitles
+    return result
+
+
 def merge_project_settings(current: dict[str, Any], incoming: Any) -> dict[str, Any]:
     if not isinstance(incoming, dict):
         raise SettingsError("專案設定必須是物件")
@@ -114,8 +130,18 @@ def merge_project_settings(current: dict[str, Any], incoming: Any) -> dict[str, 
                     target[key] = {**target[key], **value}
                 else:
                     target[key] = deepcopy(value)
+            if section == "render" and "burn_subtitles" in values and "subtitle_output" not in values and "subtitle_output" in target:
+                target["subtitle_output"] = "burn" if values["burn_subtitles"] else "none"
             merged[section] = target
         result["params"] = validate_job_params(merged)
+        render_params = result["params"].get("render") or {}
+        if render_params.get("subtitle_output") == "embed":
+            container = render_params.get("container")
+            if container is not None and container != "mkv":
+                if (incoming.get("params") or {}).get("render", {}).get("subtitle_output") == "embed":
+                    raise SettingsError("只有 MKV 可以封裝字幕軌")
+                render_params["subtitle_output"] = "none"
+                render_params["burn_subtitles"] = False
         rhythm_params = result["params"].get("rhythm") or {}
         if "beats_per_cut" in (params.get("rhythm") or {}) and "beats_per_cut" not in incoming:
             result["beats_per_cut"] = int(rhythm_params["beats_per_cut"])

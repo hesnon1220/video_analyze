@@ -57,11 +57,15 @@ def load_beat_overrides(work_dir: Path) -> dict[str, Any]:
 ALLOWED_SECTION_LABELS = {"intro", "verse", "chorus", "bridge", "inst", "outro"}
 
 
+class LyricOverrides(list):
+    """An explicitly saved subtitle list, which may be empty."""
+
+
 def load_lyric_overrides(work_dir: Path) -> list[dict[str, Any]]:
     payload = load_json(work_dir / "lyric_overrides.json")
     if not isinstance(payload, dict):
         return []
-    items = []
+    items: list[dict[str, Any]] = LyricOverrides() if payload.get("replace") else []
     for item in payload.get("lyrics") or []:
         if not isinstance(item, dict):
             continue
@@ -73,23 +77,40 @@ def load_lyric_overrides(work_dir: Path) -> list[dict[str, Any]]:
             "text": str(item.get("text") or ""),
         }
         saved.update(lyric_position(item))
+        from auto_amv.pipeline.lyric_data import metadata
+
+        saved.update(metadata(item))
         items.append(saved)
     return items
 
 
 def apply_lyric_overrides(lyrics: list[dict[str, Any]], overrides: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    if not overrides:
+    replace = isinstance(overrides, LyricOverrides)
+    if not overrides and not replace:
         return lyrics
     from auto_amv.pipeline.lyrics import lyric_position
+    from auto_amv.pipeline.lyric_data import metadata, retime_words
 
     result = []
     for index, item in enumerate(overrides):
+        base = lyrics[index] if index < len(lyrics) and isinstance(lyrics[index], dict) else {}
+        if replace:
+            base = {}
+        start = round(float(item.get("start") or 0.0), 3)
+        end = round(float(item.get("end") or 0.0), 3)
+        text = str(item.get("text") or (base.get("text") if base else "") or "")
         merged = {
-            **(lyrics[index] if index < len(lyrics) and isinstance(lyrics[index], dict) else {}),
-            "start": round(float(item.get("start") or 0.0), 3),
-            "end": round(float(item.get("end") or 0.0), 3),
-            "text": str(item.get("text") or (lyrics[index].get("text") if index < len(lyrics) else "") or ""),
+            **base,
+            "start": start,
+            "end": end,
+            "text": text,
         }
+        if base.get("words"):
+            if str(base.get("text") or "") == text:
+                merged["words"] = retime_words(base, start, end)
+            else:
+                merged.pop("words", None)
+        merged.update(metadata(item))
         merged.pop("x", None)
         merged.pop("y", None)
         merged.update(lyric_position(item))
