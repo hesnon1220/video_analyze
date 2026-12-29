@@ -44,7 +44,22 @@ def list_tools() -> list[str]:
         "burn_subtitles",
         "render",
         "inspect_timeline",
+        *SUBTITLE_TOOL_NAMES,
     ]
+
+
+SUBTITLE_TOOL_NAMES = (
+    "get_subtitle_context",
+    "identify_song",
+    "search_lyrics",
+    "fetch_lyrics",
+    "separate_vocals",
+    "transcribe_vocals",
+    "align_lyrics",
+    "annotate_lyrics",
+    "build_subtitles",
+    "review_subtitles",
+)
 
 
 def call_tool(name: str, payload: dict[str, Any]) -> Any:
@@ -55,7 +70,7 @@ def call_tool(name: str, payload: dict[str, Any]) -> Any:
 
 
 def _tools() -> dict[str, ToolFn]:
-    return {
+    tools: dict[str, ToolFn] = {
         "analyze_music": _analyze_music,
         "analyze_video": _analyze_video,
         "propose_edit": _propose_edit,
@@ -71,6 +86,29 @@ def _tools() -> dict[str, ToolFn]:
         "render": _render,
         "inspect_timeline": _inspect_timeline,
     }
+    from functools import partial
+
+    for name in SUBTITLE_TOOL_NAMES:
+        tools[name] = partial(_subtitle_tool, name)
+    return tools
+
+
+def _subtitle_tool(name: str, payload: dict[str, Any]) -> Any:
+    from auto_amv.pipeline.auto_lyrics_tools import call_subtitle_tool
+
+    return call_subtitle_tool(name, payload)
+
+
+def tool_descriptions() -> dict[str, str]:
+    """Describe subtitle tools for clients that expose the tool registry."""
+    from auto_amv.pipeline.auto_lyrics import subtitle_tool_specs
+
+    descriptions = {
+        spec["function"]["name"]: spec["function"]["description"]
+        for spec in subtitle_tool_specs()
+    }
+    descriptions["burn_subtitles"] = "Parse a subtitle file and return its lyrics; this legacy tool does not burn subtitles into video."
+    return descriptions
 
 
 def _analyze_music(payload: dict[str, Any]) -> dict[str, Any]:
@@ -143,6 +181,7 @@ def _set_transition(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _burn_subtitles(payload: dict[str, Any]) -> dict[str, Any]:
+    """Legacy compatibility tool: parse lyrics only. Use build_subtitles for generated drafts."""
     lyrics_path = _job_file(payload, "lyrics_path")
     duration = float(payload.get("duration") or 0.0)
     lines = parse_lyrics(lyrics_path, duration, alignment=payload.get("alignment"))

@@ -20,6 +20,9 @@ RUN pip install --no-cache-dir torch torchvision torchaudio --index-url https://
     && pip install --no-cache-dir -r /app/main/requirements.txt \
     && pip install --no-cache-dir ultralytics demucs
 
+COPY main/requirements-subtitles.txt /app/main/requirements-subtitles.txt
+RUN pip install --no-cache-dir -r /app/main/requirements-subtitles.txt
+
 COPY main /app/main
 RUN mkdir -p /app/output /app/logs /app/data /app/models /home/appuser/.cache /tmp/ultralytics \
     && chown -R appuser:appuser /app /home/appuser
