@@ -94,8 +94,6 @@ def validate_edit(
                 raise EditSchemaError("clip reuses a previously selected scene")
             if scene.get("interstitial"):
                 raise EditSchemaError("clip uses an interstitial scene")
-            if scene.get("has_text"):
-                raise EditSchemaError("clip uses a scene with on-screen text")
             if scene.get("static"):
                 raise EditSchemaError("clip uses a static scene")
             if scene.get("scene_group") is not None and not same_split:

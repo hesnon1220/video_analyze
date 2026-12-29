@@ -361,7 +361,7 @@ def resolve_draft(directory: Path, config: dict[str, Any]) -> dict[str, Any]:
         if entry is None:
             return False
         scene = entry[1]
-        if scene.get("interstitial") or scene.get("has_text") or scene.get("static"):
+        if scene.get("interstitial") or scene.get("static"):
             return False
         if edit.clip_part(clip, scene) is None:
             return False
@@ -408,7 +408,6 @@ def resolve_draft(directory: Path, config: dict[str, Any]) -> dict[str, Any]:
         if (
             scene.get("material_status") == "excluded"
             or scene.get("interstitial")
-            or scene.get("has_text")
             or scene.get("static")
         ):
             return None
@@ -547,7 +546,6 @@ def resolve_draft(directory: Path, config: dict[str, Any]) -> dict[str, Any]:
         if (
             scene.get("material_status") == "excluded"
             or scene.get("interstitial")
-            or scene.get("has_text")
             or scene.get("static")
         ):
             continue

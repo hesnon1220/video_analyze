@@ -452,6 +452,26 @@ def test_plan_edit_skips_text_and_static_scenes() -> None:
     assert all(clip["scene_id"] in {2, 3} for clip in plan["clips"])
 
 
+def test_plan_edit_uses_text_scenes_when_clean_scenes_run_out() -> None:
+    videos = [
+        {
+            "id": "video_00",
+            "path": "a.mp4",
+            "info": {"duration": 12.0},
+            "scenes": [
+                {"id": 0, "start_time": 0.0, "end_time": 4.0, "duration": 4.0, "visual_score": 0.4},
+                {"id": 1, "start_time": 4.0, "end_time": 8.0, "duration": 4.0, "visual_score": 0.9, "has_text": True},
+                {"id": 2, "start_time": 8.0, "end_time": 12.0, "duration": 4.0, "visual_score": 0.8, "has_text": True},
+            ],
+        }
+    ]
+    rhythm = {"duration": 6.0, "bpm": 120, "beat_times": [1.0, 2.0, 3.0, 4.0, 5.0]}
+    plan = plan_edit(videos, rhythm, CONFIG)
+    assert {clip["scene_id"] for clip in plan["clips"]} <= {0, 1, 2}
+    assert any(clip["scene_id"] == 0 for clip in plan["clips"])
+    assert any(clip["scene_id"] in {1, 2} for clip in plan["clips"])
+
+
 def test_plan_edit_rejects_when_unique_scenes_run_out() -> None:
     videos = [
         {

@@ -679,7 +679,6 @@ def plan_fixed(
         if (
             scene.get("material_status") == "excluded"
             or scene.get("interstitial")
-            or scene.get("has_text")
             or scene.get("static")
         ):
             continue
@@ -750,7 +749,7 @@ def plan_fixed(
         if entry is None:
             return False
         scene = entry[1]
-        if scene.get("interstitial") or scene.get("has_text") or scene.get("static"):
+        if scene.get("interstitial") or scene.get("static"):
             return False
         if clip_part(clip, scene) is None:
             return False
@@ -932,6 +931,8 @@ def plan_fixed(
                 score += 1.0
             if scene.get("material_status") == "preferred":
                 score += 2.0
+            if scene.get("has_text"):
+                score -= 1.5
             if old is not None and key_of(old) == (video_id, scene_id):
                 if segment["id"] in replace_ids:
                     score -= 3.0

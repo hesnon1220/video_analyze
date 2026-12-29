@@ -144,7 +144,6 @@ def plan_edit(
         for scene in split_scenes:
             if (
                 scene.get("interstitial")
-                or scene.get("has_text")
                 or scene.get("static")
                 or scene.get("material_status") == "excluded"
             ):
@@ -167,6 +166,7 @@ def plan_edit(
                     "signature": scene.get("signature"),
                     "scene_group": scene.get("scene_group"),
                     "vector": scene.get("vector"),
+                    **({"text_fallback": True} if scene.get("has_text") else {}),
                     **({"preferred": True} if scene.get("material_status") == "preferred" else {}),
                     "window_start": max(window_start, float(scene["start_time"])),
                     "window_end": min(
@@ -223,6 +223,7 @@ def plan_edit(
                 ]
                 if not unused:
                     raise ValueError("可用的不重複鏡頭不足，請增加影片或縮短音樂")
+                unused = _prefer_clean_scenes(unused)
                 long_enough = [candidate for candidate in unused if candidate["scene_duration"] + 0.02 >= need]
                 if long_enough:
                     candidates = long_enough
@@ -248,8 +249,11 @@ def plan_edit(
                         or (index < len(segments) - 1 and candidate["scene_duration"] + 0.02 >= min_clip)
                     )
                 ]
+                candidates = _prefer_clean_scenes(candidates)
                 if not candidates:
                     raise ValueError("可用的不重複鏡頭不足，請增加影片或縮短音樂")
+            else:
+                candidates = _prefer_clean_scenes(candidates)
             best = None
             best_score = float("-inf")
             for candidate in candidates:
@@ -306,7 +310,10 @@ def plan_edit(
                 continue
             source_duration = need
             threshold = float(config.get("editing", {}).get("text_threshold", 0.72))
-            safe_start = _text_free_start(best, source_start, source_duration, threshold)
+            if best.get("text_fallback"):
+                safe_start = source_start
+            else:
+                safe_start = _text_free_start(best, source_start, source_duration, threshold)
             if safe_start is None:
                 blocked.add((best["video_id"], int(best["scene_id"])))
                 continue
@@ -459,6 +466,11 @@ def _consume_overlapping_scenes(
         group_key = _group_key(candidate)
         if group_key is not None:
             used_groups.add(group_key)
+
+
+def _prefer_clean_scenes(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    clean = [candidate for candidate in candidates if not candidate.get("text_fallback")]
+    return clean or candidates
 
 
 def _group_key(candidate: dict[str, Any]) -> tuple[str, int] | None:
