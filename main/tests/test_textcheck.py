@@ -11,6 +11,14 @@ def _blank(color: tuple[int, int, int] = (40, 80, 120)) -> np.ndarray:
     return frame
 
 
+def test_furniture_edges_are_not_marked_as_text() -> None:
+    frame = _blank((214, 196, 150))
+    cv2.rectangle(frame, (40, 180), (250, 330), (70, 90, 140), -1)
+    cv2.rectangle(frame, (360, 190), (430, 320), (40, 180, 210), 6)
+    cv2.rectangle(frame, (450, 210), (600, 320), (90, 90, 90), 4)
+    assert not frame_has_text(frame)
+
+
 def test_plain_frame_is_not_marked_as_text() -> None:
     frame = _blank()
     cv2.circle(frame, (320, 180), 70, (30, 30, 30), -1)

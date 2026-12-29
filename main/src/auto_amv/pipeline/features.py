@@ -14,7 +14,7 @@ from auto_amv.pipeline.similarity import (
     scene_is_interstitial,
     signature_from_frame,
 )
-from auto_amv.pipeline.textcheck import scene_text_flags
+from auto_amv.pipeline.textcheck import TEXT_CHECK_VERSION, scene_text_flags
 
 WORK_FRAME_WIDTH = 1280
 ProgressFn = Callable[[int, int], None]
@@ -50,6 +50,7 @@ def score_scenes(
                     "interstitial": scene_is_interstitial(frames),
                     "text_score": text_flags["text_score"],
                     "has_text": text_flags["has_text"],
+                    "text_version": TEXT_CHECK_VERSION,
                 }
                 if frame is not None:
                     item["signature"] = signature_from_frame(frame)
@@ -63,6 +64,36 @@ def score_scenes(
         finally:
             capture.release()
         return scored
+
+    return map_scene_chunks(video_path, scenes, process_chunk, scene_workers(config))
+
+
+def refresh_scene_text(
+    video_path: Path,
+    scenes: list[dict[str, Any]],
+    config: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    threshold = float(((config or {}).get("editing") or {}).get("text_threshold", 0.72))
+
+    def process_chunk(path: Path, chunk: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        capture = cv2.VideoCapture(str(path))
+        if not capture.isOpened():
+            raise ValueError(f"unable to open video: {path.name}")
+        refreshed = []
+        try:
+            for scene in chunk:
+                flags = scene_text_flags(_sample_scene_frames(capture, scene), threshold=threshold)
+                refreshed.append(
+                    {
+                        **scene,
+                        "text_score": flags["text_score"],
+                        "has_text": flags["has_text"],
+                        "text_version": TEXT_CHECK_VERSION,
+                    }
+                )
+        finally:
+            capture.release()
+        return refreshed
 
     return map_scene_chunks(video_path, scenes, process_chunk, scene_workers(config))
 

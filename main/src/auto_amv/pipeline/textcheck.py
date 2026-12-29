@@ -5,6 +5,8 @@ from typing import Any
 import cv2
 import numpy as np
 
+TEXT_CHECK_VERSION = 2
+
 
 def frame_text_score(frame: np.ndarray) -> float:
     if frame is None or frame.size == 0:
@@ -116,7 +118,7 @@ def _plate_has_text(frame: np.ndarray, plate: tuple[int, int, int, int]) -> bool
     busy, peak = _busy_rows(roi)
     if peak < 10 or busy < 0.12 or busy > 0.84:
         return False
-    if _letter_blob_count(roi) < 4:
+    if _glyph_row_count(roi) < 4:
         return False
     return True
 
@@ -274,7 +276,7 @@ def _soft_text_plate(frame: np.ndarray, plate: tuple[int, int, int, int]) -> boo
     if _color_gap(frame, plate) < 60:
         return False
     busy, peak = _busy_rows(roi)
-    return peak >= 16 and 0.18 <= busy <= 0.75 and _letter_blob_count(roi) >= 4
+    return peak >= 16 and 0.18 <= busy <= 0.75 and _glyph_row_count(roi) >= 4
 
 
 def _shirt_slogan(bgr: np.ndarray) -> bool:
@@ -300,10 +302,20 @@ def _shirt_slogan(bgr: np.ndarray) -> bool:
         ]
         if len(group) < 5:
             continue
-        x0 = min(other[0] for other in group)
-        x1 = max(other[0] + other[2] for other in group)
-        y0 = min(other[1] for other in group)
-        y1 = max(other[1] + other[3] for other in group)
+        group = sorted(group, key=lambda other: other[0])
+        cleaned = [group[0]]
+        for other in group[1:]:
+            if other[0] >= cleaned[-1][0] + cleaned[-1][2] + 1:
+                cleaned.append(other)
+        if len(cleaned) < 5:
+            continue
+        heights = [other[3] for other in cleaned]
+        if max(heights) - min(heights) > 8:
+            continue
+        x0 = min(other[0] for other in cleaned)
+        x1 = max(other[0] + other[2] for other in cleaned)
+        y0 = min(other[1] for other in cleaned)
+        y1 = max(other[1] + other[3] for other in cleaned)
         if not (55 <= x1 - x0 <= 260):
             continue
         local = gray[max(0, y0 - 10) : min(frame_h, y1 + 10), max(0, x0 - 10) : min(frame_w, x1 + 10)]
@@ -399,6 +411,49 @@ def _dark_slogan_count(bgr: np.ndarray) -> int:
         if local.size and float(np.mean(local)) <= 95:
             return len(group)
     return 0
+
+
+def _glyph_row_count(roi: np.ndarray) -> int:
+    """Count a row of separated, similarly sized glyphs inside a candidate plate."""
+    if roi.size == 0:
+        return 0
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    height, width = gray.shape
+    blur = cv2.GaussianBlur(gray, (3, 3), 0)
+    best = 0
+    for flag in (cv2.THRESH_BINARY_INV, cv2.THRESH_BINARY):
+        mask = cv2.adaptiveThreshold(blur, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, flag, 15, 4)
+        count, _, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
+        items: list[tuple[int, int, int, int]] = []
+        for index in range(1, count):
+            x, y, box_w, box_h, area = [int(value) for value in stats[index]]
+            if box_h < max(8, int(0.22 * height)) or box_h > int(0.92 * height):
+                continue
+            if box_w < 3 or box_w > int(0.55 * width):
+                continue
+            fill = area / float(max(box_w * box_h, 1))
+            if 0.16 <= fill <= 0.88:
+                items.append((x, y, box_w, box_h))
+        for item in items:
+            center = item[1] + item[3] / 2.0
+            group = [
+                other
+                for other in items
+                if abs((other[1] + other[3] / 2.0) - center) <= max(3, item[3] * 0.35)
+                and abs(other[3] - item[3]) <= max(3, item[3] * 0.4)
+            ]
+            group = sorted(group, key=lambda other: other[0])
+            cleaned: list[tuple[int, int, int, int]] = []
+            for other in group:
+                if cleaned and other[0] < cleaned[-1][0] + cleaned[-1][2] - 1:
+                    continue
+                if cleaned and other[0] - (cleaned[-1][0] + cleaned[-1][2]) > max(18, item[3]):
+                    best = max(best, len(cleaned))
+                    cleaned = [other]
+                    continue
+                cleaned.append(other)
+            best = max(best, len(cleaned))
+    return best
 
 
 def _letter_blob_count(roi: np.ndarray) -> int:
@@ -1114,7 +1169,10 @@ def _wall_letters(bgr: np.ndarray) -> bool:
         others = [
             other
             for other in letters
-            if other is not item and abs((other[0] + other[2] / 2.0) - center) >= 40
+            if other is not item
+            and abs((other[0] + other[2] / 2.0) - center) >= 40
+            and abs((other[1] + other[3] / 2.0) - (item[1] + item[3] / 2.0)) <= 36
+            and abs(other[3] - item[3]) <= 40
         ]
         if others:
             return True

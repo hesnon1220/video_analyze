@@ -14,7 +14,8 @@ from auto_amv.pipeline.composer import cleanup_render_intermediates, render_edit
 from auto_amv.pipeline.detection import score_characters
 from auto_amv.pipeline.director import direct_edit
 from auto_amv.pipeline.edit_schema import validate_edit
-from auto_amv.pipeline.features import score_scenes
+from auto_amv.pipeline.features import refresh_scene_text, score_scenes
+from auto_amv.pipeline.textcheck import TEXT_CHECK_VERSION
 from auto_amv.pipeline.refine import refine_edit
 from auto_amv.pipeline.lyrics import parse_lyrics, plain_lyric_alignment_mode
 from auto_amv.pipeline.oped import clip_scenes_to_window, detect_content_windows
@@ -171,6 +172,11 @@ class PipelineRunner:
                 info = probed[index]
                 cached = resumed.get(f"video_{index:02d}")
                 if cached and cached.get("scenes"):
+                    scenes = cached["scenes"]
+                    if any(int(scene.get("text_version") or 0) < TEXT_CHECK_VERSION for scene in scenes):
+                        report(12 + int(38 * processed / total), f"重新檢查文字畫面：{video_path.name}")
+                        scenes = refresh_scene_text(video_path, scenes, self.config)
+                        cached = {**cached, "scenes": scenes}
                     videos.append(cached)
                     processed += 1
                     report(12 + int(38 * processed / total), f"沿用已分析素材：{video_path.name}")
