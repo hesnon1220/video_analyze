@@ -50,10 +50,11 @@ docker compose -f develop/docker-compose.prod.yml up --build -d
 - 啟動程式先檢測電腦，再決定使用 CPU 或 GPU 版與資源上限。需要 8 GB 以上記憶體
 - 資料都在 `userdata/`，預設與啟動程式放在一起，可在「設定 > 存放位置」搬到別處
 - 刪除啟動程式所在的資料夾即可移除；曾改過存放位置時，也刪除該資料夾
-- 發佈檔與更新閘道規劃先放在維護者現有的主機，簽章私鑰放在 GitHub Actions，兩者都尚未建置
+- 發佈檔放在 GitHub Releases。已安裝的程式讀取簽署過的版本清單，自動下載並套用更新
+- 目前在本機簽署發佈；把私鑰存成 GitHub Actions secret 後，可改由推送標籤自動發佈。帶存取碼的更新閘道尚未建置
 
 設計與發佈規劃見 [20 桌面可執行版與自動更新規劃](20-desktop-distribution.md)。
 
 ## 錯誤回報
 
-Docker 版可在 `.env` 設定 `AUTO_AMV_ERROR_REPORT_URL`，桌面版在建置啟動程式時寫入網址。留空則不回報。接收服務不在這個公開儲存庫。使用者端說明見 [22 錯誤自動回報](22-error-reporting.md)。
+Docker 版可在 `.env` 設定 `AUTO_AMV_ERROR_REPORT_URL`，桌面版由 `packaging/update_feed.py report` 把網址寫進簽署過的版本清單。沒有網址則不回報。接收服務不在這個公開儲存庫。使用者端說明見 [22 錯誤自動回報](22-error-reporting.md)。

@@ -12,7 +12,7 @@ docker run --rm -v "$PWD:/src" -w /src golang:1.27 sh packaging/build_launcher.s
 
 開發版用 `AUTOAMV_SOURCE` 指定來源、`AUTOAMV_PUBLIC_KEYS` 指定公鑰。沒有公鑰時只接受 `127.0.0.1` 上的測試來源。
 
-`AUTOAMV_REPORT_URL` 指定錯誤回報的接收網址，設為 `off` 停用。開發版預設為 `$AUTOAMV_SOURCE/errors`，發佈版與 GitHub 來源預設停用。使用者端說明見 [22 錯誤自動回報](../docs/22-error-reporting.md)。
+發佈版的錯誤回報網址由下方的版本清單提供。`AUTOAMV_REPORT_URL` 可另外把網址寫進啟動程式，設為 `off` 停用。開發版預設為 `$AUTOAMV_SOURCE/errors`，發佈版與 GitHub 來源預設沒有內建網址。使用者端說明見 [22 錯誤自動回報](../docs/22-error-reporting.md)。
 
 ## 簽章金鑰
 
@@ -20,6 +20,8 @@ docker run --rm -v "$PWD:/src" -w /src golang:1.27 sh packaging/build_launcher.s
 signrelease keygen                         產生 ~/.autoamv-signing/release.key，印出公鑰
 signrelease keygen -key <其他位置>/backup.key   產生備援金鑰
 signrelease pubkey                         再次印出公鑰
+signrelease seal <輸入> <輸出>              把內容與簽章包成一個檔案
+signrelease open -pub <公鑰> <檔案>         驗證並印出內容
 ```
 
 公鑰一行一把寫進 `packaging/release-keys.txt`。私鑰只能放在 Git 儲存庫以外，工具不會覆寫既有金鑰。請把兩把私鑰離線備份，備援金鑰備份後從這台電腦移除。遺失全部私鑰後，已發出的啟動程式就無法接受新簽的清單。
@@ -38,7 +40,8 @@ python packaging/build_release.py --out temp/release --cache temp/cache \
 - `server/`：發佈來源提供的檔案，全部放在同一層，檔名以平台開頭。兩個平台輸出到同一個 `--out` 時，清單會合併。
 - Python、套件、Visual C++ 執行階段、FFmpeg、Electron、字型與模型由啟動程式向原始發佈處下載。清單記錄每個檔案的網址、大小與 SHA-256。
 - Visual C++ 執行階段取自 Microsoft 官方的 `VC_redist.x64.exe`。啟動程式只解開需要的 DLL，不執行安裝程式。
-- 建置時需要連網，用來解析套件版本。`--runtime` 預設兩種都產生。
+- `--runtime` 預設兩種都產生。Python 套件取自 `packaging/locks/`，重建時 runtime 識別碼不變。修改相依套件或想換新版時加 `--relock` 重新解析，並提交鎖定檔。
+- 清單包含資料格式版本 `data_schema`、更新說明與啟動程式檔。更新說明是純文字，放在 `packaging/release-notes/<標籤>.txt`，或用 `--notes <檔案>` 指定。
 - `--frontend`：`npm run build` 產生的 `dist`。
 - 容器內沒有 git 時，用 `--commit` 傳入 commit。
 - 本機測試加 `--dev`，可使用開發版啟動程式，並保留視窗自我測試。
@@ -48,17 +51,48 @@ python packaging/build_release.py --out temp/release --cache temp/cache \
 1. 在 `master` 上建立並推送標籤。
 2. 建置發佈版啟動程式：`AUTOAMV_RELEASE=v4.0.0 sh packaging/build_launcher.sh temp/launcher`。下載來源為 `https://github.com/hesnon1220/video_analyze/releases/download/v4.0.0`，可用 `AUTOAMV_REPO` 更換儲存庫，並在下一步加上相同的 `--repo`。
 3. 在 Windows 與 Linux 各執行一次 `build_release.py --tag v4.0.0`，輸出到同一個目錄。
-4. 檢查並簽署：`python packaging/finalize_release.py temp/release --signer temp/launcher/signrelease`。只發一個平台時加 `--platforms windows-x64`。
+4. 檢查並簽署：`python packaging/finalize_release.py temp/release --signer temp/launcher/signrelease`。兩個平台分開建置時用 `--merge <另一個目錄>` 合併；只發一個平台時加 `--platforms windows-x64`。
 5. 在兩個平台各執行一次 `python packaging/release_check.py temp/release/assets <新的空目錄>`，確認出現 `RELEASE CHECK OK`。
 6. 上傳：`gh release create v4.0.0 temp/release/assets/* --verify-tag --title v4.0.0 --notes "<說明>"`。預覽版加 `--prerelease`。
+7. 讓已安裝的程式收到更新：`python packaging/update_feed.py add v4.0.0 --signer temp/launcher/signrelease --out temp/updates.json --publish`。
 
 發佈版啟動程式沒有 `--selftest` 與 `--min-free-gb`，`--source` 只接受本機位址，且一樣要驗證簽章。
+
+## 版本清單
+
+已安裝的程式讀取 `releases/download/updates/updates.json`，也就是標籤為 `updates` 的 GitHub Release。這份清單用同一把私鑰簽署，記錄可更新的版本與錯誤回報網址。請勿刪除這個 Release。
+
+```text
+python packaging/update_feed.py show --signer <signrelease>
+python packaging/update_feed.py add v4.0.1 --signer <signrelease> --out temp/updates.json --publish
+python packaging/update_feed.py remove v4.0.1 --signer <signrelease> --out temp/updates.json --publish
+python packaging/update_feed.py report https://example.com/errors --signer <signrelease> --out temp/updates.json --publish
+python packaging/update_feed.py report off --signer <signrelease> --out temp/updates.json --publish
+```
+
+- 每次都從已公開的清單接著修改。不加 `--publish` 只會寫出檔案。
+- 先公開該版本的 Release，再加入清單。
+- `remove` 撤回版本：尚未套用的下載會被丟棄，已更新的使用者不受影響。
+- 清單序號遞增，程式會拒絕比看過的更舊的清單。
+
+自架主機時使用相同配置：`<根目錄>/v<版本>/` 放各版發佈檔，`<根目錄>/updates/updates.json` 放版本清單，並以 `AUTOAMV_SOURCE=<根目錄>/v<版本>` 建置啟動程式。來源網址不是以 `/v<版本>` 結尾時，不會檢查更新。
+
+## 用 GitHub Actions 自動發佈
+
+`.github/workflows/release.yml` 在推送版本標籤後測試、建置兩個平台、簽署、驗收、公開發佈並更新版本清單。預設關閉，啟用方式：
+
+```text
+gh secret set AUTOAMV_SIGNING_KEY < ~/.autoamv-signing/release.key
+gh variable set AUTOAMV_CI_RELEASE --body true
+```
+
+PowerShell 改用 `Get-Content -Raw ~/.autoamv-signing/release.key | gh secret set AUTOAMV_SIGNING_KEY`。只放主要金鑰，備援金鑰留在離線處。刪除 `AUTOAMV_CI_RELEASE` 變數即可停用。
 
 ## 啟動
 
 Windows 執行 `AutoAMV.exe`，Linux 執行 `./autoamv`。第一次開啟時可選擇檔案存放位置，確認後自動下載所需元件。中斷後再次開啟會直接繼續。
 
-可加 `--check`（只檢測電腦）、`--headless`（不開視窗，印出只能使用一次的進入網址）、`--port`、`--cpu-threads`、`--yes`（略過詢問）。線上安裝另可加 `--runtime cpu|cuda`。開發版另有 `--source` 與 `--min-free-gb`。
+可加 `--version`（啟動程式版本）、`--check`（只檢測電腦）、`--headless`（不開視窗，印出只能使用一次的進入網址）、`--port`、`--cpu-threads`、`--yes`（略過詢問）。線上安裝另可加 `--runtime cpu|cuda`。開發版另有 `--source` 與 `--min-free-gb`。
 
 `--storage <資料夾>` 指定存放位置，已有檔案時會一併搬移。介面上可在「設定 > 存放位置」變更。
 
@@ -88,6 +122,7 @@ python packaging/build_prototype.py --out temp/AutoAMV --cache temp/cache \
 <隨附的 python> -I -B -X utf8 packaging/launcher_check.py <AutoAMV> <素材目錄>
 python packaging/install_check.py <啟動程式> <發佈目錄> <新的空目錄> [--runtime cpu] [--storage <新目錄>]
 python packaging/release_check.py <assets 目錄> <新的空目錄> [--runtime cpu] [--skip-upstream]
+python packaging/update_check.py <server 目錄> <新的空目錄> --launcher <開發版> --signer <signrelease> --key <測試私鑰> [--newer-launcher <開發版>] [--reuse <已安裝的 AutoAMV>]
 ```
 
 `audit_isolation.py` 檢查相依的 DLL、實際載入的模組與環境變數是否只來自可攜包和作業系統。`gpu_check.py` 比較 GPU 與 CPU 的推論結果。這兩項與 `launcher_check.py` 使用放在預設位置的完整包。
@@ -100,9 +135,12 @@ python packaging/release_check.py <assets 目錄> <新的空目錄> [--runtime c
 - 開發用參數、外部下載來源、缺少或錯誤的簽章都會被拒絕。
 - 安裝中途強制結束後能接續完成。
 - 本機存取驗證：未登入的請求、重複使用的進入網址、其他網站的請求都會被拒絕。
-- 下載來源離線時仍能啟動，版本號正確，錯誤回報預設關閉，不能重複開啟。
+- 下載來源離線時仍能啟動，版本號正確，啟動程式沒有內建回報網址，不能重複開啟。
 - 以本機模擬的 LLM 服務測試連線、儲存與重設。
+- 啟動程式與清單相符，Electron 能載入視窗程式，更新檢查已啟用，更新來源離線時不影響使用。
 
 安裝好的程式留在 `<新的空目錄>/app/AutoAMV`，可接著執行 `smoke_test.py`。
+
+`update_check.py` 從同一份發佈檔衍生出幾個測試版本，驗證偽造清單被拒、自動與手動更新、啟動失敗後還原、手動回復、清理舊版、大版本規則，以及由清單開關錯誤回報。請在儲存庫外另產生一把測試私鑰，以它的公鑰建置開發版啟動程式。`--newer-launcher` 用 `AUTOAMV_LAUNCHER_VERSION` 建置較高版本，驗證啟動程式自我更新。`--reuse` 沿用已安裝的元件，省去下載。
 
 素材目錄放 `*.mp4`、一個 `*.wav` 與一個 `*.lrc`。結果寫在 `AutoAMV` 的上一層。

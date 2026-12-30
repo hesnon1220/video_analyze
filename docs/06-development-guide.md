@@ -62,7 +62,7 @@ Ultralytics、Demucs、PyTorch、pykakasi、PyAV 與 mutagen 已替換或移除�
 
 1. 建置前端：在 `frontend/` 執行 `npm run build`。
 2. 建置啟動程式：`packaging/build_launcher.sh` 需要 Go 1.24 以上，可在 Go 容器中執行。腳本會先跑 `go vet` 與 `go test`。
-3. 線上版：在目標平台執行 `packaging/build_release.py`，產生精簡下載檔與發佈清單，再用 `install_check.py` 實際安裝。發佈到 GitHub Releases 時以 `AUTOAMV_RELEASE` 與 `--tag` 指定版本，用 `finalize_release.py` 簽署，再用 `release_check.py` 驗收；本機測試加 `--dev`。
+3. 線上版：在目標平台執行 `packaging/build_release.py`，產生精簡下載檔與發佈清單，再用 `install_check.py` 實際安裝。發佈到 GitHub Releases 時以 `AUTOAMV_RELEASE` 與 `--tag` 指定版本，用 `finalize_release.py` 簽署，再用 `release_check.py` 驗收，發佈後用 `update_feed.py` 加進版本清單；本機測試加 `--dev`，更新流程用 `update_check.py` 驗證。
 4. 離線完整包：在目標平台執行 `packaging/build_prototype.py`。Windows 上的 Linux 包在容器內組，輸出放到 Docker volume，以保留符號連結與執行權限。
 5. 只改後端或前端時，重跑同一個組包指令即可，runtime 與 tools 會沿用。改了相依套件要先刪掉該包的 `components/runtime/`。
 
@@ -72,13 +72,17 @@ Ultralytics、Demucs、PyTorch、pykakasi、PyAV 與 mutagen 已替換或移除�
 
 | 位置 | 內容 |
 |------|------|
-| `packaging/launcher/` | Go 啟動程式：`hw.go` 與 `sys_*.go` 檢測硬體，`assess.go` 分級，`install.go` 下載與驗證，`assemble.go` 從上游檔案組出元件，`vcredist.go` 解開 Visual C++ 執行階段，`flags_dev.go` 放只在開發版存在的參數，`cmd/signrelease` 簽署清單，`storage.go` 選擇與搬移存放位置，`supervise.go` 監看後端，`report.go` 回報錯誤 |
+| `packaging/launcher/` | Go 啟動程式：`hw.go` 與 `sys_*.go` 檢測硬體，`assess.go` 分級，`install.go` 下載與驗證，`assemble.go` 從上游檔案組出元件，`vcredist.go` 解開 Visual C++ 執行階段，`flags_dev.go` 放只在開發版存在的參數，`cmd/signrelease` 簽署清單，`storage.go` 選擇與搬移存放位置，`supervise.go` 監看後端，`report.go` 回報錯誤，`feed.go` 讀取版本清單，`update.go` 下載、套用與回復更新，`backup.go` 備份資料，`selfupdate.go` 替換啟動程式 |
 | `packaging/shell/` | Electron 視窗外殼 |
-| `packaging/*.py` | 產生發佈清單、組包、切分元件與各項檢查。`finalize_release.py` 簽署並整理發佈檔，`release_check.py` 驗收發佈檔 |
+| `packaging/*.py` | 產生發佈清單、組包、切分元件與各項檢查。`finalize_release.py` 簽署並整理發佈檔，`release_check.py` 驗收發佈檔，`update_feed.py` 維護版本清單，`update_check.py` 驗證更新流程 |
+| `packaging/locks/` | 各平台 CPU 與 CUDA 版固定使用的 wheel |
+| `packaging/release-notes/` | 每版在更新畫面顯示的說明，檔名為 `<標籤>.txt` |
+| `.github/workflows/release.yml` | 推送標籤後自動建置與發佈，預設關閉 |
 | `packaging/release-keys.txt` | 發佈版信任的公鑰。私鑰一律放在儲存庫以外 |
 | `packaging/licenses/` | 模型與字型的來源、授權紀錄 |
 | `desktop/launcher.py` | 後端進入點：隔離環境、綁定連接埠、開啟視窗 |
-| `desktop/web.py` | 前端靜態檔、本機存取檢查、`/api/desktop/environment` 與 `/api/desktop/storage` |
+| `desktop/web.py` | 前端靜態檔、本機存取檢查、`/api/desktop/environment`、`/api/desktop/storage` 與 `/api/desktop/updates` |
+| `desktop/updates.py` | 更新狀態與操作、新版自我檢查、資料格式版本 `DATA_SCHEMA`；對應介面在 `frontend/src/UpdateSettings.tsx` |
 | `desktop/storage.py` | 查詢存放位置並請啟動程式搬移；對應介面在 `frontend/src/StorageSettings.tsx` |
 | `desktop/preflight.py` | 啟動前的元件自檢 |
 | `desktop/relocate.py` | 資料夾搬移後改寫已存的路徑 |
@@ -101,6 +105,9 @@ Ultralytics、Demucs、PyTorch、pykakasi、PyAV 與 mutagen 已替換或移除�
 - 桌面版不讀環境變數與 `.env`。新增的 `Settings` 欄位若在桌面版需要不同的值，寫在 `desktop/launcher.py` 的 `build_settings()`。
 - 新增 ONNX 模型時以 `ModelSpec` 記錄來源與 SHA-256，並更新 `packaging/licenses/README.md`。要在安裝時一併下載的模型，也加進 `packaging/build_release.py` 的 `MODELS`。
 - 相依套件必須提供 wheel。更換 FFmpeg、字型等外部元件時，使用固定版本的網址並更新 SHA-256。
+- 修改 `requirements*.txt` 後，在兩個平台執行 `build_release.py --relock` 並提交 `packaging/locks/`。更換 runtime 會讓使用者重新下載數百 MB 到數 GB。
+- 舊版讀不懂新的資料格式時，把 `desktop/updates.py` 的 `DATA_SCHEMA` 加一，並放在大版本。更新前只備份 `output/` 底下的 JSON 檔。
+- 修改啟動程式後提高 `main.go` 的 `version`，已安裝的程式才會替換它。啟動程式必須能執行舊版傳入的參數；後端用到新參數時，同時提高 `build_release.py` 的 `MIN_LAUNCHER`。
 - `components/`、`models/`、`userdata/` 不一定在啟動程式旁邊，一律經 `Layout` 取得。
 - 只有桌面版才有的介面，以 `isDesktop()` 判斷是否顯示。
 - 加入相依套件前確認授權，不引入在同一程序內載入的 GPL、AGPL 元件。
