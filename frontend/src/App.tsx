@@ -6,6 +6,7 @@ import StudioPage from "./StudioPage";
 import MaterialsPage from "./MaterialsPage";
 import { ConfirmPage, ExportPage, HistoryPage, ProcessingPage, ProgressPage, ProjectStep } from "./ProjectWorkflow";
 import SubtitlePage from "./SubtitlePage";
+import { UpdateNotice } from "./UpdateSettings";
 import { flushSaves, getSaveStatus, hasSavers, rememberRenderOrigin, subscribeSaveStatus, takeRenderOrigin } from "./workflow";
 import "./subtitles.css";
 import {
@@ -37,6 +38,7 @@ type Route = {
   projectId?: string;
   video?: string;
   scene?: number;
+  tab?: "updates";
 };
 
 const PROJECT_STEPS: ProjectStep[] = ["studio", "processing", "materials", "review", "subtitles", "export", "confirm"];
@@ -64,6 +66,7 @@ function parseRoute(hash: string): Route {
       scene: scene != null && scene !== "" ? Number(scene) : undefined,
     };
   }
+  if (parts[0] === "settings" && parts[1] === "updates") return { page: "settings", tab: "updates" };
   if (parts[0] === "progress" || parts[0] === "history" || parts[0] === "settings") return { page: parts[0] };
   return { page: "projects" };
 }
@@ -76,7 +79,7 @@ function routeHash(route: Route): string {
     const query = params.toString();
     return `#/projects/${route.projectId}/${route.page}${query ? `?${query}` : ""}`;
   }
-  return `#/${route.page}`;
+  return route.tab ? `#/${route.page}/${route.tab}` : `#/${route.page}`;
 }
 
 function defaultStep(project: Project): ProjectStep {
@@ -463,7 +466,7 @@ export default function App() {
       return <ProgressPage projects={projects} onOpen={openProject} onRefresh={refreshProjects} />;
     }
     if (route.page === "history") return <HistoryPage projects={projects} onOpen={openProject} />;
-    if (route.page === "settings") return <SettingsPage onSaved={setPlatform} />;
+    if (route.page === "settings") return <SettingsPage key={route.tab || ""} onSaved={setPlatform} initialTab={route.tab} />;
     if (!project || project.id !== route.projectId) {
       return (
         <div className="panel">
@@ -705,6 +708,9 @@ export default function App() {
               關閉
             </button>
           </div>
+        ) : null}
+        {authenticated ? (
+          <UpdateNotice hidden={route.page === "settings" && route.tab === "updates"} onOpen={() => navigate({ page: "settings", tab: "updates" })} />
         ) : null}
         {renderContent()}
       </main>

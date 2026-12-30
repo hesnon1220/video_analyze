@@ -11,9 +11,11 @@ import {
 } from "./api";
 import ErrorReportSettings from "./ErrorReportSettings";
 import StorageSettings from "./StorageSettings";
+import UpdateSettings from "./UpdateSettings";
 
 type Props = {
   onSaved?: (settings: PlatformSettings) => void;
+  initialTab?: "updates";
 };
 
 function numberValue(value: string, fallback: number): number {
@@ -69,19 +71,19 @@ const SETTINGS_TABS = [
   { id: "edit", label: "剪輯" },
 ] as const;
 
-const DESKTOP_TABS = [...SETTINGS_TABS, { id: "storage", label: "存放位置" }] as const;
+const DESKTOP_TABS = [...SETTINGS_TABS, { id: "storage", label: "存放位置" }, { id: "updates", label: "更新" }] as const;
 
 const REPORT_TAB = { id: "reports", label: "錯誤回報" } as const;
 
 type SettingsTab = (typeof DESKTOP_TABS)[number]["id"] | typeof REPORT_TAB.id;
 
-export default function SettingsPage({ onSaved }: Props) {
+export default function SettingsPage({ onSaved, initialTab }: Props) {
   const [settings, setSettings] = useState<PlatformSettings | null>(null);
   const [apiKey, setApiKey] = useState("");
   const [status, setStatus] = useState("讀取設定中…");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [tab, setTab] = useState<SettingsTab>("llm");
+  const [tab, setTab] = useState<SettingsTab>(initialTab && isDesktop() ? initialTab : "llm");
   const [reports, setReports] = useState<ErrorReportStatus | null>(null);
 
   useEffect(() => {
@@ -634,11 +636,12 @@ export default function SettingsPage({ onSaved }: Props) {
         </>
       ) : null}
       {tab === "storage" ? <StorageSettings /> : null}
+      {tab === "updates" ? <UpdateSettings /> : null}
       {tab === "reports" && reports ? <ErrorReportSettings initial={reports} onChange={setReports} /> : null}
         </div>
       </div>
 
-      {tab === "storage" || tab === "reports" ? null : (
+      {tab === "storage" || tab === "updates" || tab === "reports" ? null : (
       <>
       <div className="settings-actions">
         <button type="button" className="secondary" data-testid="settings-test" disabled={busy} onClick={onTest}>

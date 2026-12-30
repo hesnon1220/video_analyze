@@ -402,6 +402,49 @@ export const pickStorage = () => storageCall<{ path: string }>("/pick", "無法�
 export const checkStorage = (path: string) => storageCall<StorageTarget>("/check", "無法使用這個位置", { path });
 export const moveStorage = (path: string) => storageCall<{ path: string }>("", "無法變更存放位置", { path });
 
+export type UpdateMode = "auto" | "notify" | "manual";
+export type UpdateAction = "check" | "download" | "apply" | "rollback" | "resume" | "clean" | "dismiss";
+
+export type UpdateStatus = {
+  supported: boolean;
+  current: string;
+  mode: UpdateMode;
+  state: "idle" | "checking" | "available" | "downloading" | "ready" | "error";
+  launcher: string;
+  prerelease: boolean;
+  checked_at: string;
+  offer: { version: string; notes: string; published_at: string; size: number; automatic: boolean; skipped: boolean } | null;
+  done: number;
+  total: number;
+  step: string;
+  error: string;
+  deferred: boolean;
+  applies_on_start: boolean;
+  previous: string;
+  can_rollback: boolean;
+  restores_backup: boolean;
+  paused: boolean;
+  paused_major: number;
+  notice: { kind: "updated" | "rolledback" | "failed" | "deferred"; text: string; at: string } | null;
+  busy: boolean;
+  headless: boolean;
+  pending: boolean;
+  restarting?: boolean;
+};
+
+async function updateCall(suffix: string, body?: object): Promise<UpdateStatus> {
+  const response = await apiFetch(
+    `/api/desktop/updates${suffix}`,
+    body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {},
+  );
+  if (!response.ok) throw new Error(await readError(response, "無法處理更新"));
+  return response.json();
+}
+
+export const fetchUpdates = () => updateCall("");
+export const setUpdateMode = (mode: UpdateMode) => updateCall("/mode", { mode });
+export const runUpdate = (action: UpdateAction) => updateCall(`/${action}`, {});
+
 export type ErrorReportStatus = {
   configured: boolean;
   enabled: boolean;

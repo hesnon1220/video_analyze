@@ -547,6 +547,32 @@ button:disabled {
   overflow-wrap: anywhere;
 }
 
+.update-notice-actions {
+  display: flex;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.update-notes {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.update-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 12px 0;
+}
+
+.update-progress progress {
+  width: 100%;
+}
+
+.update-previous {
+  margin-top: 28px;
+}
+
 .storage-confirm {
   margin-top: 14px;
   padding: 4px 14px 14px;
