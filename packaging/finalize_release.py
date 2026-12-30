@@ -1,0 +1,92 @@
+"""Check and sign a build, then gather everything to upload in <out>/assets.
+
+python packaging/finalize_release.py <out> --signer <signrelease> [--key <private key>] [--platforms windows-x64 linux-x64]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import build_prototype as proto  # noqa: E402
+from build_release import public_keys  # noqa: E402
+
+DOWNLOADS = {"windows-x64": "AutoAMV-windows-x64.zip", "linux-x64": "AutoAMV-linux-x64.tar.gz"}
+ASSET = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def hosted_files(manifest: dict) -> dict[str, tuple[str, int]]:
+    found = {}
+    for c in manifest["components"]:
+        parts = c.get("parts") or []
+        if len(parts) > 1:
+            raise SystemExit(f"{c['name']} is split into several parts")
+        for name in parts:
+            found[name] = (c["sha256"], c["size"])
+        for d in c.get("downloads") or []:
+            if "://" not in d["url"]:
+                found[d["url"]] = (d["sha256"], d["size"])
+            elif not d["url"].startswith("https://"):
+                raise SystemExit(f"insecure download: {d['url']}")
+    return found
+
+
+def check(out: Path, platforms: list[str]) -> list[Path]:
+    server = out / "server"
+    manifest = json.loads((server / "manifest.json").read_text(encoding="utf-8"))
+    have = {c["platform"] for c in manifest["components"]} - {"any"}
+    if have != set(platforms):
+        raise SystemExit(f"manifest covers {sorted(have)}, expected {sorted(platforms)}")
+    files = [server / "manifest.json"]
+    for name, (digest, size) in sorted(hosted_files(manifest).items()):
+        path = server / name
+        if not ASSET.fullmatch(name):
+            raise SystemExit(f"release assets need a plain file name: {name}")
+        if not path.is_file() or path.stat().st_size != size or proto.sha256(path) != digest:
+            raise SystemExit(f"missing or changed: {name}")
+        files.append(path)
+    for platform in platforms:
+        path = out / "download" / DOWNLOADS[platform]
+        if not path.is_file():
+            raise SystemExit(f"missing: {path}")
+        files.append(path)
+    return files
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("out", type=Path)
+    parser.add_argument("--signer", type=Path, required=True)
+    parser.add_argument("--key", type=Path, help="private key; defaults to ~/.autoamv-signing/release.key")
+    parser.add_argument("--platforms", nargs="+", choices=sorted(DOWNLOADS), default=sorted(DOWNLOADS))
+    args = parser.parse_args()
+    out = args.out.resolve()
+    files = check(out, args.platforms)
+
+    manifest = out / "server" / "manifest.json"
+    signer = str(args.signer.resolve())
+    key = ["-key", str(args.key.resolve())] if args.key else []
+    subprocess.run([signer, "sign", *key, str(manifest)], check=True)
+    if subprocess.run([signer, "verify", "-pub", ",".join(public_keys()), str(manifest)]).returncode:
+        (out / "server" / "manifest.json.sig").unlink(missing_ok=True)
+        raise SystemExit("the signing key is not listed in release-keys.txt")
+    files.append(out / "server" / "manifest.json.sig")
+
+    assets = out / "assets"
+    shutil.rmtree(assets, ignore_errors=True)
+    assets.mkdir()
+    sums = []
+    for path in sorted(files, key=lambda p: p.name):
+        shutil.copyfile(path, assets / path.name)
+        sums.append(f"{proto.sha256(path)}  {path.name}\n")
+    proto.write(assets / "SHA256SUMS", "".join(sums))
+    print(f"{len(files) + 1} files ready in {assets}")
+
+
+if __name__ == "__main__":
+    main()
