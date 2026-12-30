@@ -46,7 +46,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.end_headers()
         with path.open("rb") as source:
             source.seek(start)
-            if not Handler.cut and size >= Handler.minimum:
+            if not Handler.cut and size == Handler.minimum:
                 Handler.cut = True
                 self.wfile.write(source.read(size // 3))
                 return
@@ -71,7 +71,10 @@ def main() -> None:
     parser.add_argument("--runtime", default="")
     parser.add_argument("--storage", type=Path, help="install here, then move through the settings API")
     args = parser.parse_args()
-    Handler.minimum = max(p.stat().st_size for p in args.release.rglob("*") if p.is_file() and p.name != "manifest.json")
+    manifest = json.loads((args.release / "manifest.json").read_text(encoding="utf-8"))
+    platform = "windows-x64" if sys.platform == "win32" else "linux-x64"
+    Handler.minimum = max((args.release / part).stat().st_size for c in manifest["components"]
+                          if c["platform"] in (platform, "any") for part in c.get("parts", []))
     args.target.mkdir(parents=True)
     exe = args.target / args.launcher.name
     shutil.copy(args.launcher, exe)
@@ -88,6 +91,8 @@ def main() -> None:
     line = proc.stdout.readline()
     try:
         assert "/desktop/enter" in line, "installed application did not start"
+        served = call(line, "/api/health").get("version")
+        assert served == manifest["version"], f"application reports {served}, manifest says {manifest['version']}"
         if args.storage:
             first = args.storage.resolve()
             second = first.with_name(first.name + "-moved")

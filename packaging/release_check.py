@@ -1,0 +1,349 @@
+"""Acceptance checks for a signed release before it is uploaded.
+
+<python> packaging/release_check.py <assets dir> <empty work dir> [--runtime cpu] [--skip-upstream]
+
+Covers checksums, upstream links, signature checks, an interrupted install, local access
+control, startup and the LLM connection test. The installed app stays in <work dir>/app.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import functools
+import hashlib
+import http.client
+import http.server
+import json
+import os
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+import urllib.request
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from build_prototype import use_certifi  # noqa: E402
+
+WINDOWS = sys.platform == "win32"
+PLATFORM = "windows-x64" if WINDOWS else "linux-x64"
+EXE = "AutoAMV.exe" if WINDOWS else "autoamv"
+FAKE_KEY = "release-check-key-0000"
+
+
+def ok(text: str) -> None:
+    print("  ok ", text, flush=True)
+
+
+def serve(handler) -> tuple[http.server.ThreadingHTTPServer, str]:
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://127.0.0.1:{server.server_port}"
+
+
+def serve_files(folder: Path):
+    class Quiet(http.server.SimpleHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+    return serve(functools.partial(Quiet, directory=str(folder)))
+
+
+class FakeLLM(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        good = self.headers.get("Authorization") == f"Bearer {FAKE_KEY}"
+        body = json.dumps({"data": [{"id": "check-model"}]} if good else {"error": "denied"}).encode()
+        self.send_response(200 if good else 401)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def check_assets(assets: Path) -> dict:
+    print("release files")
+    listed = {}
+    for line in (assets / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+        digest, name = line.split("  ", 1)
+        listed[name] = digest
+    assert set(listed) == {p.name for p in assets.iterdir()} - {"SHA256SUMS"}, "SHA256SUMS is incomplete"
+    for name, digest in listed.items():
+        assert hashlib.sha256((assets / name).read_bytes()).hexdigest() == digest, name
+    ok(f"{len(listed)} checksums")
+    return json.loads((assets / "manifest.json").read_text(encoding="utf-8"))
+
+
+def check_upstream(manifest: dict) -> None:
+    print("upstream links")
+    links = {d["url"]: d["size"] for c in manifest["components"] for d in c.get("downloads", []) if "://" in d["url"]}
+
+    def probe(item):
+        url, size = item
+        problem = ""
+        for attempt in range(3):
+            try:
+                request = urllib.request.Request(url, headers={"Range": "bytes=0-0", "User-Agent": "auto-amv-check",
+                                                               "Accept-Encoding": "identity"})
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    total = (response.headers.get("Content-Range") or "").rpartition("/")[2] \
+                        or response.headers.get("Content-Length")
+                if total and total.isdigit() and int(total) != size:
+                    return f"{url}: size {total}, expected {size}"
+                return ""
+            except OSError as exc:
+                problem = f"{url}: {exc}"
+                time.sleep(2 * (attempt + 1))
+        return problem
+
+    with ThreadPoolExecutor(8) as pool:
+        problems = [p for p in pool.map(probe, links.items()) if p]
+    assert not problems, "\n".join(problems)
+    ok(f"{len(links)} links reachable")
+
+
+def unpack(assets: Path, target: Path, version: str) -> Path:
+    if WINDOWS:
+        with zipfile.ZipFile(assets / f"AutoAMV-{PLATFORM}.zip") as archive:
+            archive.extractall(target)
+    else:
+        with tarfile.open(assets / f"AutoAMV-{PLATFORM}.tar.gz") as archive:
+            archive.extractall(target)
+    home = target / "AutoAMV"
+    assert sorted(p.name for p in home.iterdir()) == sorted([EXE, "LICENSE.txt", "README.txt"])
+    assert version in (home / "README.txt").read_text(encoding="utf-8")
+    return home
+
+
+def run(exe: Path, *args: str, timeout: int = 90) -> tuple[int, str]:
+    done = subprocess.run([str(exe), "--headless", *args], capture_output=True, stdin=subprocess.DEVNULL,
+                          timeout=timeout, encoding="utf-8", errors="replace")
+    return done.returncode, done.stdout + done.stderr
+
+
+def check_rejections(exe: Path, assets: Path, work: Path) -> None:
+    print("signature and source checks")
+    for args, expected in ((["--selftest", "x.js"], "not defined"), (["--min-free-gb", "0"], "not defined"),
+                           (["--source", "https://example.com"], "不能變更下載來源")):
+        code, out = run(exe, *args)
+        assert code == 1 and expected in out, out
+    ok("development options refused")
+
+    code, out = run(exe, "--source", "http://127.0.0.1:9")
+    assert code == 1 and "無法連線" in out, out
+    ok("unreachable source reported")
+
+    body = (assets / "manifest.json").read_bytes()
+    sig = (assets / "manifest.json.sig").read_bytes()
+    cases = {"missing signature": (body, None, "404"),
+             "changed manifest": (body + b" ", sig, "簽章不正確"),
+             "forged signature": (body, base64.b64encode(bytes(64)), "簽章不正確")}
+    for index, (name, (manifest, signature, expected)) in enumerate(cases.items()):
+        folder = work / f"bad{index}"
+        folder.mkdir()
+        (folder / "manifest.json").write_bytes(manifest)
+        if signature is not None:
+            (folder / "manifest.json.sig").write_bytes(signature)
+        server, url = serve_files(folder)
+        code, out = run(exe, "--source", url)
+        server.shutdown()
+        assert code == 1 and expected in out, out
+        assert not (exe.parent / "components").exists()
+        ok(f"{name} refused")
+
+
+def start(exe: Path, log: Path, *args: str) -> subprocess.Popen:
+    with log.open("ab") as err:
+        return subprocess.Popen([str(exe), "--headless", *args], stdout=subprocess.PIPE, stderr=err,
+                                stdin=subprocess.DEVNULL, text=True)
+
+
+def stop(proc: subprocess.Popen) -> None:
+    proc.terminate()
+    proc.wait(30)
+
+
+def check_install(exe: Path, assets: Path, work: Path, runtime: str, version: str) -> None:
+    print("install")
+    server, url = serve_files(assets)
+    log = work / "install.log"
+    args = ["--source", url, "--runtime", runtime]
+    proc = start(exe, log, *args)
+    deadline = time.time() + 300
+    while True:
+        records = list((exe.parent / "components" / "runtime").glob("*.staging/.assembly"))
+        try:
+            done = json.loads(records[0].read_text())["done"] if records else 0
+        except (OSError, ValueError):
+            done = 0
+        if done >= 5:
+            break
+        assert proc.poll() is None and time.time() < deadline, log.read_text("utf-8", "replace")[-2000:]
+        time.sleep(0.5)
+    proc.kill()
+    proc.wait(30)
+    assert not (exe.parent / "state" / "current.json").exists()
+    ok(f"interrupted after {done} files")
+
+    began = time.time()
+    proc = start(exe, log, *args)
+    line = proc.stdout.readline()
+    stop(proc)
+    server.shutdown()
+    assert "/desktop/enter" in line, log.read_text("utf-8", "replace")[-2000:]
+    current = json.loads((exe.parent / "state" / "current.json").read_text())
+    assert current["app"] == version and current["runtime"].startswith(runtime), current
+    assert not (exe.parent / "updates").exists(), "download leftovers"
+    assert not list((exe.parent / "components").rglob("*.staging"))
+    ok(f"resumed and finished in {time.time() - began:.0f}s: {current}")
+
+
+class Session:
+    def __init__(self, exe: Path, log: Path):
+        # The source is unreachable: an installed app must start without it.
+        self.proc = start(exe, log, "--source", "http://127.0.0.1:9")
+        line = self.proc.stdout.readline().strip()
+        assert "/desktop/enter" in line, log.read_text("utf-8", "replace")[-2000:]
+        self.host, _, rest = line.removeprefix("http://").partition("/")
+        self.entry = "/" + rest
+        self.cookie = ""
+
+    def request(self, path, data=None, headers=None, auth=True):
+        conn = http.client.HTTPConnection(self.host, timeout=60)
+        sent = dict(headers or {})
+        if auth and self.cookie:
+            sent["Cookie"] = self.cookie
+        body = None
+        if data is not None:
+            body = json.dumps(data)
+            sent["Content-Type"] = "application/json"
+        conn.request("GET" if body is None else "POST", path, body, sent)
+        response = conn.getresponse()
+        raw = response.read()
+        conn.close()
+        kind = response.getheader("Content-Type", "")
+        return response.status, (json.loads(raw) if "json" in kind and raw else raw), response
+
+    def call(self, path, data=None):
+        status, body, _ = self.request(path, data)
+        assert status == 200, (path, status, body)
+        return body
+
+
+def check_access(s: Session) -> None:
+    print("access control")
+    assert s.call("/api/session") == {"auth_required": True, "authenticated": False}
+    for path in ("/api/jobs", "/api/settings", "/api/desktop/storage", "/api/desktop/environment"):
+        assert s.request(path)[0] == 401, path
+    assert s.request("/api/jobs", headers={"Authorization": "Bearer wrong"})[0] == 401
+    assert s.request("/api/login", {"token": "wrong"})[0] == 401
+    assert s.request("/desktop/enter?token=wrong")[0] == 401
+    ok("requests without valid credentials refused")
+
+    status, _, response = s.request(s.entry)
+    cookie = response.getheader("Set-Cookie", "")
+    assert status == 303 and "httponly" in cookie.lower() and "samesite=strict" in cookie.lower(), status
+    s.cookie = cookie.split(";")[0]
+    assert s.request(s.entry, auth=False)[0] == 401
+    assert s.call("/api/session")["authenticated"] is True
+    s.call("/api/jobs")
+    ok("one-time entry link opens a session")
+
+    assert s.request("/api/jobs", headers={"Origin": "https://evil.example"})[0] == 403
+    assert s.request("/api/jobs", headers={"Sec-Fetch-Site": "cross-site"})[0] == 403
+    assert s.request("/api/jobs", headers={"Host": "evil.example"})[0] == 400
+    assert s.request("/docs")[0] == 404
+    ok("foreign origins and hosts refused")
+
+
+def check_startup(s: Session, exe: Path, version: str) -> None:
+    print("startup")
+    health = s.call("/api/health")
+    assert health["version"] == version and health["ffmpeg"], health
+    environment = s.call("/api/desktop/environment")
+    assert not environment.get("problems"), environment["problems"]
+    assert s.call("/api/desktop/storage")["can_change"]
+    assert not s.call("/api/error-reports")["configured"], "error reporting is on"
+    assert b'name="autoamv-desktop"' in s.call("/")
+    ok(f"version {version}, components healthy, error reporting off")
+    code, _ = run(exe)
+    assert code == 1 and s.proc.poll() is None
+    ok("second instance refused")
+
+
+def check_llm(s: Session) -> None:
+    print("LLM connection")
+    server, url = serve_llm()
+    test = lambda **kw: s.call("/api/settings/llm/test", {"base_url": url, "model": "check-model", **kw})
+    assert not test()["ok"]
+    ok("missing key reported")
+    assert test(api_key="wrong-key")["detail"] == "API Key 未通過驗證"
+    ok("wrong key reported")
+    assert test(base_url="http://127.0.0.1:9/v1", api_key=FAKE_KEY)["detail"] == "無法連到 LLM 服務"
+    ok("unreachable service reported")
+    assert not test(base_url="http://example.com/v1", api_key=FAKE_KEY)["ok"]
+    ok("plain HTTP to a remote host refused")
+    assert test(api_key=FAKE_KEY)["ok"]
+    ok("valid key connects")
+
+    saved = s.call("/api/settings", {"llm": {"base_url": url, "model": "check-model", "api_key": FAKE_KEY,
+                                             "director_mode": "llm_mcp"}})
+    assert saved["llm"]["api_key_set"] and FAKE_KEY not in json.dumps(saved)
+    assert FAKE_KEY not in json.dumps(s.call("/api/settings"))
+    assert s.call("/api/health")["capabilities"]["llm"]
+    assert test()["ok"]
+    ok("saved key enables LLM and is never returned")
+    s.call("/api/settings/reset", {})
+    assert not s.call("/api/health")["capabilities"]["llm"]
+    ok("reset disables LLM")
+    server.shutdown()
+
+
+def serve_llm():
+    server, url = serve(FakeLLM)
+    return server, url + "/v1"
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("assets", type=Path)
+    parser.add_argument("work", type=Path)
+    parser.add_argument("--runtime", default="cpu", choices=["cpu", "cuda"])
+    parser.add_argument("--skip-upstream", action="store_true")
+    args = parser.parse_args()
+    use_certifi()
+    assets, work = args.assets.resolve(), args.work.resolve()
+    work.mkdir(parents=True)
+
+    manifest = check_assets(assets)
+    version = manifest["version"]
+    if not args.skip_upstream:
+        check_upstream(manifest)
+    exe = unpack(assets, work / "app", version) / EXE
+    os.chmod(exe, 0o755)
+    check_rejections(exe, assets, work)
+    check_install(exe, assets, work, args.runtime, version)
+
+    s = Session(exe, work / "run.log")
+    try:
+        check_access(s)
+        check_startup(s, exe, version)
+        check_llm(s)
+    finally:
+        stop(s.proc)
+    again = Session(exe, work / "run.log")
+    try:
+        again.cookie = s.cookie
+        assert again.request("/api/jobs")[0] == 401
+        ok("session ends with the app")
+    finally:
+        stop(again.proc)
+    print("RELEASE CHECK OK")
+
+
+if __name__ == "__main__":
+    main()
