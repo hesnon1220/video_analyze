@@ -16,7 +16,15 @@
 .sub-candidates { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; max-height: 300px; overflow: auto; }
 .sub-candidate { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; }
 .sub-candidate button { width: auto; margin: 0; padding: 0 12px; white-space: nowrap; }
-.sub-candidate a { color: var(--teal); }
+.sub-candidate a, .sub-lookup a { color: var(--teal); }
+.sub-candidate > div { min-width: 0; overflow-wrap: anywhere; }
+.sub-lookup { margin-top: 10px; }
+.sub-lookup input { flex: 1 1 240px; }
+.sub-lookup p { margin: 6px 0 0; }
+.sub-lookup .sub-link { display: inline; width: auto; height: auto; min-height: 0; margin: 0; padding: 0; border: 0; background: none; box-shadow: none; color: var(--teal); font: inherit; text-decoration: underline; }
+.sub-preview { margin-top: 4px; font-size: 13px; }
+.sub-preview summary { cursor: pointer; color: var(--teal); }
+.sub-preview div { white-space: pre-wrap; max-height: 180px; overflow: auto; margin-top: 4px; }
 .sub-draft { max-height: 260px; overflow: auto; margin-top: 8px; }
 .sub-draft > div { display: grid; grid-template-columns: 130px 1fr 1fr; gap: 8px; padding: 4px 0; border-bottom: 1px solid rgba(255,255,255,.06); font-size: 13px; }
 .sub-draft .different { color: var(--gold); }

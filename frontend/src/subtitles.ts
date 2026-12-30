@@ -101,6 +101,7 @@ export type LyricCandidate = {
   album?: string;
   version?: string;
   instrumental?: boolean;
+  readings?: Record<string, Record<string, string>>;
 };
 
 export type SubtitleTask = {
@@ -151,12 +152,35 @@ export const OUTPUT_LABELS: Record<string, string> = {
 export const SOURCE_LABELS: Record<string, string> = {
   web: "網路歌詞",
   lrclib: "LRCLIB",
+  netease: "網易雲音樂",
+  kugou: "酷狗音樂",
+  qqmusic: "QQ 音樂",
+  vocadb: "VocaDB",
+  utanet: "歌ネット",
+  jlyric: "J-Lyric",
+  utaten: "UtaTen",
+  lyricsovh: "lyrics.ovh",
   asr: "語音辨識",
   import: "匯入",
   manual: "手動修改",
   user: "使用者提供",
   provided: "使用者提供",
 };
+
+export const VERSION_LABELS: Record<string, string> = {
+  original: "",
+  instrumental: "無人聲版",
+  tv: "電視版",
+  live: "現場版",
+  cover: "翻唱",
+  remix: "混音版",
+  acoustic: "不插電版",
+};
+
+export function lyricSearchLink(term: string): string {
+  const word = /[\u3040-\u30ff\u4e00-\u9fff]/.test(term) ? "歌詞" : "lyrics";
+  return `https://www.google.com/search?q=${encodeURIComponent(`${term} ${word}`.trim())}`;
+}
 
 export function subtitleUrl(project: Project, suffix = "", params: Record<string, string> = {}): string {
   const query = new URLSearchParams(params);

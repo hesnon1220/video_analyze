@@ -32,6 +32,7 @@ export type JobRecord = {
     director_source?: string;
     has_subtitles?: boolean;
     subtitle_size?: number;
+    analysis_notes?: string[];
   };
 };
 
@@ -40,6 +41,9 @@ export type StyleOption = {
   label: string;
   beats_per_cut: number;
 };
+
+export type FeatureMode = "auto" | "on" | "off";
+export type FeatureName = "text_detect" | "beat_this" | "transnet" | "semantic";
 
 export type PlatformSettings = {
   llm: {
@@ -93,6 +97,9 @@ export type PlatformSettings = {
     beat_tolerance_sec: number;
   };
   tools?: string[];
+  // Missing on older backends.
+  features?: Partial<Record<FeatureName, FeatureMode>>;
+  features_auto?: Partial<Record<FeatureName, boolean>>;
   resources: {
     cpu_threads: number;
     enable_gpu: boolean;
@@ -123,8 +130,11 @@ export type HealthPayload = {
     cuda?: boolean;
     character_fallback?: boolean;
     vocal_band?: boolean;
+    // Whether the next analysis will use each model.
+    text_detect?: boolean;
     transnet?: boolean;
     beat_this?: boolean;
+    semantic?: boolean;
     songformer?: boolean;
     shot_caption_fallback?: boolean;
     structure_fallback?: boolean;
@@ -224,12 +234,14 @@ export type AnalysisPayload = {
   beat_source?: string;
   structure_source?: string;
   sections?: { start?: number; end?: number; label?: string }[];
+  notes?: string[];
   videos?: {
     id?: string;
     scene_count?: number;
     character_method?: string;
     scene_method?: string;
     caption_source?: string;
+    text_method?: "ppocr" | "rules" | "none";
     content_start?: number;
     content_end?: number;
   }[];
@@ -243,6 +255,7 @@ export type AnalysisPayload = {
     motion?: number;
     caption?: string;
     scene_method?: string;
+    tags?: string[];
   }[];
   clips?: {
     index?: number;

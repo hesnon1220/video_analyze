@@ -14,6 +14,7 @@ import {
   thumbnailUrl,
 } from "./projects";
 import { errorText } from "./ProjectsPage";
+import { AnalysisNotes, SceneTags, textList } from "./AnalysisNotes";
 
 type Props = {
   project: Project;
@@ -32,6 +33,10 @@ const STATUS: Record<MaterialStatus, string> = {
 
 function keyOf(item: { video_id: string; scene_id: number }): string {
   return `${item.video_id}:${item.scene_id}`;
+}
+
+function tagsOf(item: Material): string[] {
+  return textList((item as Material & { tags?: unknown }).tags);
 }
 
 function round(value: number): number {
@@ -77,6 +82,7 @@ export default function MaterialsPage({ project, initialVideo, initialScene, onO
   const [message, setMessage] = useState("");
   const [saveState, setSaveState] = useState("已保存");
   const [pending, setPending] = useState(false);
+  const [notes, setNotes] = useState<string[]>([]);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const sourceRef = useRef<HTMLDivElement | null>(null);
   const itemsRef = useRef<Material[]>([]);
@@ -105,6 +111,7 @@ export default function MaterialsPage({ project, initialVideo, initialScene, onO
     revisionRef.current = payload.revision;
     resetsRef.current.clear();
     setPending(Boolean(payload.pending));
+    setNotes(textList((payload as MaterialsPayload & { notes?: unknown }).notes));
     setSelectedKey((current) => {
       if (keepSelection && current && list.some((item) => keyOf(item) === current)) return current;
       if (initialVideo != null && initialScene != null) {
@@ -157,7 +164,7 @@ export default function MaterialsPage({ project, initialVideo, initialScene, onO
       if (filter === "adjusted" && !adjusted(item)) return false;
       if (videoFilter && item.video_id !== videoFilter) return false;
       if (!text) return true;
-      return [item.video_name, item.caption, item.shot_scale, item.note, (item.character_score || 0) >= 0.5 ? "角色" : ""]
+      return [item.video_name, item.caption, ...tagsOf(item), item.shot_scale, item.note, (item.character_score || 0) >= 0.5 ? "角色" : ""]
         .filter(Boolean)
         .join(" ")
         .toLowerCase()
@@ -625,6 +632,10 @@ export default function MaterialsPage({ project, initialVideo, initialScene, onO
       </div>
       {error ? <p className="error">{error}</p> : null}
       {message ? <p className="message">{message}</p> : null}
+      {/* App shows the notes kept in the job result. */}
+      {textList(project.job?.result?.analysis_notes).length ? null : (
+        <AnalysisNotes notes={notes} dismissKey={project.active_job_id || project.id} />
+      )}
       {loading ? <p className="placeholder">正在讀取素材…</p> : null}
 
       {!loading ? (
@@ -735,7 +746,7 @@ export default function MaterialsPage({ project, initialVideo, initialScene, onO
                             <strong>
                               {formatTime(item.start_time)} – {formatTime(item.end_time)}
                             </strong>
-                            <small>{item.caption || "未描述的鏡頭"}</small>
+                            <small>{item.caption || tagsOf(item).join("、") || "未描述的鏡頭"}</small>
                             <em>
                               {(item.end_time - item.start_time).toFixed(2)} 秒 · {STATUS[item.status] || "保留"}
                               {(item.used || []).length ? ` · 使用 ${item.used.length} 次` : ""}
@@ -885,6 +896,7 @@ export default function MaterialsPage({ project, initialVideo, initialScene, onO
                 <h3>鏡頭資訊</h3>
                 <p className="materials-name">{selected.video_name}</p>
                 <p className="meta">{selected.caption || "沒有鏡頭描述"}</p>
+                <SceneTags tags={tagsOf(selected)} />
                 <p className="meta">
                   保留長度 {(selected.end_time - selected.start_time).toFixed(2)} 秒
                   {selected.shot_scale ? ` · ${selected.shot_scale}` : ""}

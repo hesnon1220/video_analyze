@@ -11,6 +11,7 @@ import {
 import { PROJECT_STATUS_LABELS, Project, isActiveJob, isReadOnly, projectBase, projectRequest } from "./projects";
 import { dateText, errorText } from "./ProjectsPage";
 import OutputSettings from "./OutputSettings";
+import { AnalysisMethods, AnalysisNotes } from "./AnalysisNotes";
 import FilmPreview, { renderedSubtitleMode } from "./FilmPreview";
 import { OUTPUT_LABELS, subtitleUrl as projectSubtitleUrl } from "./subtitles";
 import { WorkflowFooter } from "./workflow";
@@ -266,6 +267,8 @@ export function ExportPage({ project, onChange, onRefresh, go }: WorkflowProps) 
             <p className="meta" data-testid="export-path">
               成片位置 output/exports/{job.id}/{job.result?.output || "film.mp4"}
             </p>
+            {analysis ? <AnalysisMethods analysis={analysis} /> : null}
+            <AnalysisNotes notes={analysis?.notes?.length ? analysis.notes : job.result?.analysis_notes} />
             {analysis?.timeline_qa && job.status === "succeeded" ? (
               <img className="qa-chart" src={timelineChartUrl(job.id)} alt="色彩分布與音譜對照" />
             ) : null}

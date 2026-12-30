@@ -9,6 +9,7 @@ import {
   saveSettings,
   testLlmConnection,
 } from "./api";
+import AnalysisModelSettings from "./AnalysisModelSettings";
 import ErrorReportSettings from "./ErrorReportSettings";
 import StorageSettings from "./StorageSettings";
 import UpdateSettings from "./UpdateSettings";
@@ -74,8 +75,9 @@ const SETTINGS_TABS = [
 const DESKTOP_TABS = [...SETTINGS_TABS, { id: "storage", label: "存放位置" }, { id: "updates", label: "更新" }] as const;
 
 const REPORT_TAB = { id: "reports", label: "錯誤回報" } as const;
+const ANALYSIS_TAB = { id: "analysis", label: "分析模型" } as const;
 
-type SettingsTab = (typeof DESKTOP_TABS)[number]["id"] | typeof REPORT_TAB.id;
+type SettingsTab = (typeof DESKTOP_TABS)[number]["id"] | typeof REPORT_TAB.id | typeof ANALYSIS_TAB.id;
 
 export default function SettingsPage({ onSaved, initialTab }: Props) {
   const [settings, setSettings] = useState<PlatformSettings | null>(null);
@@ -130,6 +132,7 @@ export default function SettingsPage({ onSaved, initialTab }: Props) {
           cpu_threads: resources.cpu_threads,
           enable_gpu: resources.enable_gpu,
         },
+        ...(settings.features ? { features: settings.features } : {}),
       });
       setSettings(saved);
       setApiKey("");
@@ -200,13 +203,17 @@ export default function SettingsPage({ onSaved, initialTab }: Props) {
     gpu_enabled: false,
   };
 
+  const tabs: { id: SettingsTab; label: string }[] = [...(isDesktop() ? DESKTOP_TABS : SETTINGS_TABS)];
+  if (settings.features) tabs.splice(1, 0, ANALYSIS_TAB);
+  if (reports?.configured) tabs.push(REPORT_TAB);
+
   return (
     <form className="panel settings-panel" onSubmit={onSave} data-testid="settings-page">
       <h2>平台設定</h2>
       <p className="placeholder">LLM Key 只存在後端。畫面只會顯示是否已設定，不會回傳密鑰。</p>
       <div className="settings-layout">
         <nav className="subnav" aria-label="設定分類">
-          {[...(isDesktop() ? DESKTOP_TABS : SETTINGS_TABS), ...(reports?.configured ? [REPORT_TAB] : [])].map((item) => (
+          {tabs.map((item) => (
             <button
               key={item.id}
               type="button"
@@ -297,6 +304,10 @@ export default function SettingsPage({ onSaved, initialTab }: Props) {
       </div>
       <p className="meta">可用工具：{(settings.tools || []).join("、") || "尚未載入"}</p>
         </>
+      ) : null}
+
+      {tab === "analysis" ? (
+        <AnalysisModelSettings settings={settings} onChange={(patch) => update("features", patch)} />
       ) : null}
 
       {tab === "runtime" ? (

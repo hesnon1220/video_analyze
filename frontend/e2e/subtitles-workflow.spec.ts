@@ -91,6 +91,8 @@ test("subtitles persist through editing, MKV rendering, and output confirmation"
       "1\n00:00:01,000 --> 00:00:03,500\n白い世界\n\n2\n00:00:04,000 --> 00:00:06,000\n第二句歌詞\n",
     );
     await page.getByTestId("subtitle-import-apply").click();
+    // The project already has two lines, so wait for the import panel to close.
+    await expect(page.getByTestId("subtitle-import-text")).toHaveCount(0);
     await expect(page.getByTestId("subtitle-line")).toHaveCount(2);
 
     await page.getByTestId("subtitle-layout").selectOption("double");
@@ -186,7 +188,8 @@ test("subtitles persist through editing, MKV rendering, and output confirmation"
       element.pause();
       element.currentTime = 2;
     });
-    await expect(page.getByTestId("review-lyric-preview")).toContainText("第二句歌詞");
+    // Readings may sit between the characters.
+    await expect(page.getByTestId("review-lyric-preview")).toContainText(/第.*二.*句.*歌.*詞/);
     await expect(page.locator(".re-preview-frame .sub-ruby").first()).toBeVisible();
     await page.getByTestId("nav-export").click();
     await expect(page.getByTestId("export-page")).toBeVisible();

@@ -52,7 +52,8 @@ test("save draft edits and locate segments that prevent rendering", async ({ pag
     expect(persisted.clips[1].source_duration).toBe(0.5);
 
     await page.goto(`/#/projects/${id}/export`);
-    await expect(page.getByTestId("export-download-pending")).toBeDisabled({ timeout: 20000 });
+    await expect(page.getByTestId("output-pending")).toBeVisible({ timeout: 20000 });
+    await expect(page.getByTestId("output-confirm")).toHaveCount(0);
 
     const cuts = (await (await page.request.get(`${base}/cuts`)).json()).segments;
     cuts[1].locked = true;
@@ -85,7 +86,8 @@ test("save draft edits and locate segments that prevent rendering", async ({ pag
     expect(rendered.clips[1].source_duration).toBeGreaterThan(1);
 
     await page.goto(`/#/projects/${id}/export`);
-    await expect(page.getByRole("link", { name: "下載成片" })).toBeVisible({ timeout: 20000 });
+    await page.getByTestId("output-confirm").click({ timeout: 20000 });
+    await expect(page.getByTestId("confirm-download")).toBeVisible({ timeout: 20000 });
   } finally {
     await page.goto("about:blank");
     await page.request.delete(base);

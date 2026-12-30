@@ -1,4 +1,5 @@
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import { AnalysisNotes } from "./AnalysisNotes";
 import ReviewPage from "./ReviewPage";
 import SettingsPage from "./SettingsPage";
 import ProjectsPage, { errorText } from "./ProjectsPage";
@@ -426,8 +427,14 @@ export default function App() {
     { label: "人聲分離", value: caps.demucs ? "可用" : "改用語音頻帶" },
     { label: "GPU", value: resources.gpu_enabled ? "運算開啟" : caps.cuda ? "可用未開" : "無 CUDA" },
     { label: "處理緒", value: resources.worker_threads ? `${resources.worker_threads} 緒` : "自動" },
-    { label: "鏡頭切割", value: caps.transnet ? "TransNetV2" : "直方圖加幀差" },
-    { label: "拍點", value: caps.beat_this ? "Beat This!" : "librosa" },
+    { label: "鏡頭切割", value: caps.transnet ? "使用 TransNetV2" : "直方圖加幀差" },
+    { label: "拍點偵測", value: caps.beat_this ? "使用 Beat This!" : "librosa" },
+    ...(caps.text_detect === undefined
+      ? []
+      : [{ label: "文字偵測", value: caps.text_detect ? "使用 PP-OCRv6" : "規則判斷" }]),
+    ...(caps.semantic === undefined
+      ? []
+      : [{ label: "語意分析", value: caps.semantic ? "使用 SigLIP 2" : "規則判斷" }]),
     { label: "段落", value: caps.songformer ? "SongFormer" : "能量與人聲曲線" },
   ];
 
@@ -466,7 +473,17 @@ export default function App() {
       return <ProgressPage projects={projects} onOpen={openProject} onRefresh={refreshProjects} />;
     }
     if (route.page === "history") return <HistoryPage projects={projects} onOpen={openProject} />;
-    if (route.page === "settings") return <SettingsPage key={route.tab || ""} onSaved={setPlatform} initialTab={route.tab} />;
+    if (route.page === "settings") return (
+      <SettingsPage
+        key={route.tab || ""}
+        onSaved={(saved) => {
+          setPlatform(saved);
+          // The analysis models in use depend on these settings.
+          fetchHealth().then(setHealth).catch(() => undefined);
+        }}
+        initialTab={route.tab}
+      />
+    );
     if (!project || project.id !== route.projectId) {
       return (
         <div className="panel">
@@ -529,6 +546,9 @@ export default function App() {
               改回進行中
             </button>
           </div>
+        ) : null}
+        {project.job && !active && ["processing", "review", "materials"].includes(step) ? (
+          <AnalysisNotes notes={project.job.result?.analysis_notes} dismissKey={project.job.id} />
         ) : null}
 
         {unavailable ? (

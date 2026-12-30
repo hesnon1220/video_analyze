@@ -14,7 +14,9 @@ import {
   SubtitleLine,
   SubtitleSettings,
   SubtitleTask,
+  VERSION_LABELS,
   clock,
+  lyricSearchLink,
   distribute,
   newId,
   retime,
@@ -82,6 +84,9 @@ export default function SubtitlePage({ project, go, onRefresh }: Props) {
   const [events, setEvents] = useState<SubtitleEvent[]>([]);
   const [task, setTask] = useState<SubtitleTask>({});
   const [candidates, setCandidates] = useState<LyricCandidate[]>([]);
+  const [lookup, setLookup] = useState("");
+  const [lookupState, setLookupState] = useState<{ term: string; broad: boolean; empty: boolean } | null>(null);
+  const [searching, setSearching] = useState(false);
   const [panel, setPanel] = useState<"none" | "auto" | "import" | "dictionary" | "song">("none");
   const [mediaDuration, setMediaDuration] = useState(0);
   const [styleCollapsed, setStyleCollapsed] = useState(() => {
@@ -597,17 +602,25 @@ export default function SubtitlePage({ project, go, onRefresh }: Props) {
     });
   }
 
-  async function search() {
+  async function search(broad = false) {
     await run(async () => {
       const current = docRef.current;
       if (!current) return;
-      const title = current.settings.title || (data?.audio_name || "").replace(/\.[^.]+$/, "");
-      const result = await projectRequest<{ candidates: LyricCandidate[] }>(url("/search"), "POST", {
-        title,
-        artist: current.settings.artist,
-      });
-      setCandidates(result.candidates || []);
-      if (!result.candidates?.length) setError("沒有找到歌詞，可改用語音辨識或匯入歌詞。");
+      const query = lookup.trim();
+      const linked = /^https?:\/\//i.test(query);
+      setSearching(true);
+      try {
+        const result = await projectRequest<{ candidates: LyricCandidate[]; title?: string; artist?: string }>(url("/search"), "POST", {
+          ...(query ? { query } : { title: current.settings.title, artist: current.settings.artist }),
+          broad,
+        });
+        const found = result.candidates || [];
+        setCandidates(found);
+        const named = [result.title || current.settings.title, result.artist || current.settings.artist].filter(Boolean).join(" ");
+        setLookupState({ term: query && !linked ? query : named, broad: broad || linked, empty: !found.length });
+      } finally {
+        if (mounted.current) setSearching(false);
+      }
     });
   }
 
@@ -1367,7 +1380,41 @@ export default function SubtitlePage({ project, go, onRefresh }: Props) {
                 <option value="align" disabled={!lyrics.length}>將目前歌詞對齊人聲</option>
               </select>
               <button type="button" disabled={busy || running || readOnly} onClick={() => void generate()} data-testid="subtitle-generate">開始產生</button>
-              <button type="button" className="secondary" disabled={busy || running || readOnly} onClick={() => void search()}>搜尋網路歌詞</button>
+            </div>
+            <div className="sub-lookup">
+              <form className="pm-actions" onSubmit={(e) => { e.preventDefault(); void search(); }}>
+                <input
+                  aria-label="歌詞搜尋關鍵字"
+                  data-testid="subtitle-lookup"
+                  maxLength={2000}
+                  placeholder="留空則用歌曲資訊搜尋；也可輸入關鍵字、一句歌詞或歌詞網址"
+                  value={lookup}
+                  disabled={running || readOnly}
+                  onChange={(e) => setLookup(e.target.value)}
+                />
+                <button type="submit" className="secondary" disabled={busy || running || readOnly} data-testid="subtitle-lookup-submit">
+                  {searching ? "搜尋中…" : "搜尋網路歌詞"}
+                </button>
+                {lookupState && !lookupState.broad && !lookupState.empty ? (
+                  <button type="button" className="secondary" disabled={busy || running || readOnly} onClick={() => void search(true)} data-testid="subtitle-lookup-broad">
+                    搜尋更多來源
+                  </button>
+                ) : null}
+              </form>
+              {lookupState || (task.status === "succeeded" && task.source === "asr" && task.mode !== "asr") ? (
+                <p className="meta" data-testid="subtitle-lookup-hint">
+                  {lookupState?.empty ? "沒有找到歌詞，可換個關鍵字、改用語音辨識或匯入歌詞。" : "找不到想要的版本？"}{" "}
+                  <a
+                    href={lyricSearchLink(lookupState?.term || [settings.title || task.title || (data.audio_name || "").replace(/\.[^.]+$/, ""), settings.artist || task.artist].filter(Boolean).join(" "))}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    用瀏覽器搜尋
+                  </a>
+                  ，再把歌詞網址貼到上面，或直接
+                  <button type="button" className="sub-link" disabled={readOnly} onClick={() => setPanel("import")}>貼上歌詞</button>。
+                </p>
+              ) : null}
             </div>
           </div>
         ) : null}
@@ -1425,13 +1472,19 @@ export default function SubtitlePage({ project, go, onRefresh }: Props) {
                   <strong>{candidate.title || "未命名歌曲"}</strong>
                   <span>{candidate.artist ? ` · ${candidate.artist}` : ""}</span>
                   <div className="meta">
-                    {[candidate.album, candidate.version, candidate.duration ? clock(candidate.duration) : "", candidate.synced ? "含時間軸" : "純文字", SOURCE_LABELS[candidate.source || ""] || candidate.source]
+                    {[SOURCE_LABELS[candidate.source || ""] || candidate.source, candidate.instrumental ? "無人聲版" : candidate.synced ? "含時間軸" : "純文字", candidate.duration ? clock(candidate.duration) : "", candidate.instrumental ? "" : VERSION_LABELS[candidate.version || ""] ?? candidate.version, candidate.album]
                       .filter(Boolean)
                       .join(" · ")}
                     {candidate.url && /^https?:\/\//.test(candidate.url) ? (
                       <> · <a href={candidate.url} target="_blank" rel="noreferrer">來源網頁</a></>
                     ) : null}
                   </div>
+                  {candidate.text ? (
+                    <details className="sub-preview">
+                      <summary>{candidate.text.split("\n").filter((line) => line.trim()).slice(0, 2).join(" / ")}</summary>
+                      <div>{candidate.text}</div>
+                    </details>
+                  ) : null}
                 </div>
                 <button type="button" className="secondary" disabled={busy || running || readOnly || candidate.instrumental} onClick={() => void generate(candidate)}>
                   使用這份歌詞
