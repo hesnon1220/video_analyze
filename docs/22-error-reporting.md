@@ -25,6 +25,6 @@
 ## 3. 使用者端設定
 
 - Docker 版：在 `.env` 設定 `AUTO_AMV_ERROR_REPORT_URL`。留空則不回報。
-- 桌面版：建置啟動程式時寫入接收網址。使用者不能從介面改成其他外部網址。
+- 桌面版：建置啟動程式時以 `AUTOAMV_REPORT_URL` 寫入接收網址。從 GitHub Releases 發佈的版本預設不回報。使用者不能從介面改成其他外部網址。
 
 本機測試時，`--report-url` 只接受本機位址。

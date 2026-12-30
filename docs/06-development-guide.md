@@ -62,7 +62,7 @@ Ultralytics、Demucs、PyTorch、pykakasi、PyAV 與 mutagen 已替換或移除�
 
 1. 建置前端：在 `frontend/` 執行 `npm run build`。
 2. 建置啟動程式：`packaging/build_launcher.sh` 需要 Go 1.24 以上，可在 Go 容器中執行。腳本會先跑 `go vet` 與 `go test`。
-3. 線上版：在目標平台執行 `packaging/build_release.py`，產生精簡下載檔與發佈清單，再用 `install_check.py` 實際安裝。
+3. 線上版：在目標平台執行 `packaging/build_release.py`，產生精簡下載檔與發佈清單，再用 `install_check.py` 實際安裝。發佈到 GitHub Releases 時以 `AUTOAMV_RELEASE` 與 `--tag` 指定版本，用 `finalize_release.py` 簽署，再用 `release_check.py` 驗收；本機測試加 `--dev`。
 4. 離線完整包：在目標平台執行 `packaging/build_prototype.py`。Windows 上的 Linux 包在容器內組，輸出放到 Docker volume，以保留符號連結與執行權限。
 5. 只改後端或前端時，重跑同一個組包指令即可，runtime 與 tools 會沿用。改了相依套件要先刪掉該包的 `components/runtime/`。
 
@@ -72,9 +72,10 @@ Ultralytics、Demucs、PyTorch、pykakasi、PyAV 與 mutagen 已替換或移除�
 
 | 位置 | 內容 |
 |------|------|
-| `packaging/launcher/` | Go 啟動程式：`hw.go` 與 `sys_*.go` 檢測硬體，`assess.go` 分級，`install.go` 下載與驗證，`assemble.go` 從上游檔案組出元件，`storage.go` 選擇與搬移存放位置，`supervise.go` 監看後端，`report.go` 回報錯誤 |
+| `packaging/launcher/` | Go 啟動程式：`hw.go` 與 `sys_*.go` 檢測硬體，`assess.go` 分級，`install.go` 下載與驗證，`assemble.go` 從上游檔案組出元件，`vcredist.go` 解開 Visual C++ 執行階段，`flags_dev.go` 放只在開發版存在的參數，`cmd/signrelease` 簽署清單，`storage.go` 選擇與搬移存放位置，`supervise.go` 監看後端，`report.go` 回報錯誤 |
 | `packaging/shell/` | Electron 視窗外殼 |
-| `packaging/*.py` | 產生發佈清單、組包、切分元件與各項檢查 |
+| `packaging/*.py` | 產生發佈清單、組包、切分元件與各項檢查。`finalize_release.py` 簽署並整理發佈檔，`release_check.py` 驗收發佈檔 |
+| `packaging/release-keys.txt` | 發佈版信任的公鑰。私鑰一律放在儲存庫以外 |
 | `packaging/licenses/` | 模型與字型的來源、授權紀錄 |
 | `desktop/launcher.py` | 後端進入點：隔離環境、綁定連接埠、開啟視窗 |
 | `desktop/web.py` | 前端靜態檔、本機存取檢查、`/api/desktop/environment` 與 `/api/desktop/storage` |
@@ -105,6 +106,8 @@ Ultralytics、Demucs、PyTorch、pykakasi、PyAV 與 mutagen 已替換或移除�
 - 加入相依套件前確認授權，不引入在同一程序內載入的 GPL、AGPL 元件。
 - 前端只連同源 API，不載入外部腳本、字型或圖片，否則會被桌面版的內容安全政策擋下。
 - Go 啟動程式只用標準函式庫，並以 `CGO_ENABLED=0` 建置。
+- 只供開發使用的啟動參數放在 `flags_dev.go`；視窗外殼中的開發用程式碼以 `// <dev-only>` 與 `// </dev-only>` 包住，發佈時會移除。
+- 桌面版的版本號來自 Git 標籤，不需要修改原始碼中的版本。
 
 ## 錯誤回報
 
