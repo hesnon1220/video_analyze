@@ -66,6 +66,10 @@ func reportEndpoint(configured, source, override string) string {
 	case target == "off":
 		return ""
 	case target == "" && source != "":
+		// GitHub Releases only serves files and cannot receive reports.
+		if u, err := url.Parse(source); err == nil && strings.EqualFold(u.Hostname(), "github.com") {
+			return ""
+		}
 		target = strings.TrimRight(source, "/") + "/errors"
 	}
 	u, err := url.Parse(target)

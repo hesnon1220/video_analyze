@@ -16,6 +16,8 @@ func TestReportEndpoint(t *testing.T) {
 		{"", "", "", ""},
 		{"", "https://h.example/rel/", "", "https://h.example/rel/errors"},
 		{"off", "https://h.example", "", ""},
+		{"", "https://github.com/o/r/releases/download/v4.0.0", "", ""},
+		{"https://r.example/errors", "https://github.com/o/r/releases/download/v4.0.0", "", "https://r.example/errors"},
 		{"https://r.example/errors", "https://h.example", "", "https://r.example/errors"},
 		{"http://r.example/errors", "", "", ""},
 		{"", "", "https://evil.example/errors", ""},
