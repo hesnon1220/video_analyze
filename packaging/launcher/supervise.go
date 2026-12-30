@@ -19,6 +19,9 @@ const controlPrefix = "@autoamv "
 
 var trialTimeout = 5 * time.Minute
 
+// openTimeout bounds how long a finished progress window waits for the application window.
+var openTimeout = 20 * time.Second
+
 // session connects a running backend to the updater.
 type session struct {
 	updater *Updater
@@ -42,6 +45,7 @@ func supervise(ctx context.Context, ui *UI, home, data string, cur Current, args
 	runtime.LockOSThread()
 
 	defer runtime.UnlockOSThread()
+	defer ui.hideProgress()
 	root := storageRoot(home)
 	python := pythonPath(filepath.Join(root, "components", "runtime", cur.Runtime))
 	boot := filepath.Join(root, "components", "app", cur.App, "boot.py")
@@ -82,10 +86,17 @@ func supervise(ctx context.Context, ui *UI, home, data string, cur Current, args
 
 	done := make(chan error, 1)
 	readyAt := make(chan string, 1)
+	opened := make(chan struct{}, 1)
 	go func() {
 		lines := bufio.NewScanner(out)
 		for lines.Scan() {
 			if msg, ok := strings.CutPrefix(lines.Text(), controlPrefix); ok {
+				if msg == "opened" {
+					select {
+					case opened <- struct{}{}:
+					default:
+					}
+				}
 				if url, ok := strings.CutPrefix(msg, "ready "); ok {
 					select {
 					case readyAt <- url:
@@ -120,8 +131,16 @@ func supervise(ctx context.Context, ui *UI, home, data string, cur Current, args
 		}
 		return 1, err
 	}
+	var openBy <-chan time.Time
+	if ui.ownsProgress() {
+		openBy = time.After(openTimeout)
+	}
 	for {
 		select {
+		case <-opened:
+			ui.hideProgress()
+		case <-openBy:
+			ui.hideProgress()
 		case url := <-readyAt:
 			if sess.trial == nil || sess.passed {
 				continue

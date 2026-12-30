@@ -48,7 +48,7 @@ type Staged struct {
 }
 
 type Notice struct {
-	Kind string `json:"kind"` // updated, rolledback, failed, deferred
+	Kind string `json:"kind"` // installed, updated, rolledback, failed, deferred
 	Text string `json:"text"`
 	At   string `json:"at"`
 }

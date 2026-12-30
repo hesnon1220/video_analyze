@@ -18,7 +18,7 @@ import (
 )
 
 // A variable only so that update tests can build an older launcher.
-var version = "1.4.0"
+var version = "1.4.1"
 
 // restartCode tells the launcher that the backend wants to be started again.
 const restartCode = 75
@@ -39,6 +39,16 @@ func (u *UI) say(text string) {
 	if u.console {
 		fmt.Fprintln(os.Stderr, text)
 	}
+}
+
+// finishProgress reports success and keeps an owned progress window until the application opens.
+func (u *UI) finishProgress(text string) {
+	if u.ownsProgress() {
+		u.progress(text + "，正在開啟自動剪歌姬…")
+		return
+	}
+	u.say(text + "。")
+	u.hideProgress()
 }
 
 func (u *UI) notify(text string, failure bool) {
@@ -367,8 +377,8 @@ func run(ui *UI) (int, error) {
 			ui.showProgress()
 			ui.progress(fmt.Sprintf("開始下載 %s，存放於 %s", runtimeLabel(got), root))
 			err = install(ctx, src, home, location(home, "models"), list, ui)
-			ui.hideProgress()
 			if err != nil {
+				ui.hideProgress()
 				if ctx.Err() != nil {
 					return 0, nil
 				}
@@ -385,7 +395,13 @@ func run(ui *UI) (int, error) {
 			}
 			if releases != nil {
 				recordInstall(home, m, cur)
+				if !ui.quiet {
+					s := loadUpdates(home)
+					s.note("installed", "自動剪歌姬 %s 安裝完成，可以開始使用。", cur.App)
+					s.save(home)
+				}
 			}
+			ui.finishProgress("安裝完成")
 		} else {
 			if a.Level == levelBlock {
 				return 1, errors.New("這台電腦目前無法執行自動剪歌姬。\n\n" + summary(hw, a))
@@ -511,8 +527,11 @@ func applyRequest(ctx context.Context, home string, ui *UI) {
 	if err == nil {
 		ui.showProgress()
 		ui.progress("正在搬移檔案到 " + target)
-		err = setStorage(ctx, home, target, ui)
-		ui.hideProgress()
+		if err = setStorage(ctx, home, target, ui); err == nil {
+			ui.finishProgress("檔案搬移完成")
+		} else {
+			ui.hideProgress()
+		}
 	}
 	if err != nil {
 		ui.say(err.Error())

@@ -426,7 +426,7 @@ export type UpdateStatus = {
   restores_backup: boolean;
   paused: boolean;
   paused_major: number;
-  notice: { kind: "updated" | "rolledback" | "failed" | "deferred"; text: string; at: string } | null;
+  notice: { kind: "installed" | "updated" | "rolledback" | "failed" | "deferred"; text: string; at: string } | null;
   busy: boolean;
   headless: boolean;
   pending: boolean;

@@ -43,7 +43,7 @@ export function UpdateNotice({ onOpen, hidden }: { onOpen: () => void; hidden: b
       <div className="project-notice" role="status" data-testid="update-notice">
         <span>{error || notice.text}</span>
         <span className="update-notice-actions">
-          {notice.kind !== "updated" ? (
+          {notice.kind !== "updated" && notice.kind !== "installed" ? (
             <button type="button" className="secondary" onClick={onOpen}>
               查看
             </button>

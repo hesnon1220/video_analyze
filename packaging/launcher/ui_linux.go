@@ -44,6 +44,8 @@ func (u *UI) hideProgress() {
 	progressCmd, progressIn = nil, nil
 }
 
+func (u *UI) ownsProgress() bool { return progressCmd != nil }
+
 func (u *UI) progress(text string) {
 	u.say(text)
 	if progressIn == nil {

@@ -135,6 +135,10 @@ app.whenReady().then(async () => {
   }, 2000).unref();
 
   await win.loadURL(url + "/");
+  // Tells the launcher that it may close its progress window.
+  try {
+    fs.writeSync(1, "@autoamv opened\n");
+  } catch {}
   // <dev-only> Removed from release builds.
   const selftest = process.argv.find((arg) => arg.startsWith("--selftest="));
   if (selftest) {

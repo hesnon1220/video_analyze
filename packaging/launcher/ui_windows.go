@@ -35,19 +35,38 @@ func attachOutput() bool {
 	return call(k32("AttachConsole"), ^uintptr(0)&0xFFFFFFFF) != 0 && openConsole()
 }
 
+// savedStreams are the standard streams from before the progress console opened.
+var savedStreams [3]*os.File
+
 func (u *UI) showProgress() {
 	if !u.console && call(k32("AllocConsole")) != 0 {
+		savedStreams = [3]*os.File{os.Stdin, os.Stdout, os.Stderr}
 		u.allocated = openConsole()
 		u.console = u.allocated
+		if !u.allocated {
+			call(k32("FreeConsole"))
+			return
+		}
+		call(k32("SetConsoleTitleW"), uintptr(unsafe.Pointer(wide("自動剪歌姬"))))
 	}
 }
 
 func (u *UI) hideProgress() {
 	if u.allocated {
+		// The console window stays open while any handle to it is held.
+		out, in := os.Stdout, os.Stdin
+		os.Stdin, os.Stdout, os.Stderr = savedStreams[0], savedStreams[1], savedStreams[2]
+		out.Close()
+		if in != os.Stdin {
+			in.Close()
+		}
+		u.input = nil
 		call(k32("FreeConsole"))
 		u.allocated, u.console = false, false
 	}
 }
+
+func (u *UI) ownsProgress() bool { return u.allocated }
 
 func box(text string, flags uintptr) uintptr {
 	return call(user32.NewProc("MessageBoxW"), 0, uintptr(unsafe.Pointer(wide(text))),
