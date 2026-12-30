@@ -557,7 +557,7 @@ class LyricsSession:
             )
         except Exception as exc:
             self.check()
-            logger.warning("Vocal separation failed (%s)", type(exc).__name__)
+            logger.warning("Vocal separation failed (%s)", type(exc).__name__, extra={"report": True})
             self.vocals = None
         self.check()
         self.separated = True
@@ -579,7 +579,7 @@ class LyricsSession:
             self.transcript = self.recognizer.transcribe(self.samples, self.language)
         except Exception as exc:
             self.check()
-            logger.warning("Vocal transcription failed (%s)", type(exc).__name__)
+            logger.warning("Vocal transcription failed (%s)", type(exc).__name__, extra={"report": True})
             self.asr_failed = True
             self.warn("語音辨識失敗，請檢查辨識套件與模型")
             self.transcript = {"segments": [], "language": self.language}

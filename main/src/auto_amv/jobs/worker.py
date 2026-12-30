@@ -13,6 +13,7 @@ from auto_amv.api.review import clear_review_backup, restore_review_backup
 from auto_amv.core.exports import FILM_EXTS, export_dir, film_path, publish_job_export
 from auto_amv.pipeline.subtitles import output_mode
 from auto_amv.pipeline.render_profile import normalize_render, output_extension
+from auto_amv.core import error_report
 from auto_amv.core.public_errors import public_job_error
 from auto_amv.core.resources import apply_thread_limits
 from auto_amv.core.runtime_config import (
@@ -105,6 +106,10 @@ class JobWorker:
                         self._run(job_id)
                 finally:
                     machine.mark_stopped()
+        except Exception as exc:
+            if not _interrupted_by_shutdown(exc):
+                error_report.report_exception(exc, "job worker")
+            raise
         finally:
             stop.set()
             with self._lock:
@@ -112,6 +117,8 @@ class JobWorker:
 
     def _abandon(self, job_id: str, record: dict) -> None:
         message = "程式在處理這份工作時連續異常結束，已停止自動繼續。確認電腦狀況後可再手動開始。"
+        error_report.report_problem("RepeatedCrash", f"stopped resuming a job at {int(record.get('progress') or 0)}%",
+                                    "job recovery")
         inputs = dict(record.get("inputs") or {})
         if inputs.get("review_render") and record.get("result"):
             directory = self.store.directory(job_id)

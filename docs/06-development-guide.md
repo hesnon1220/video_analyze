@@ -62,21 +62,23 @@ Ultralytics、Demucs、PyTorch、pykakasi、PyAV 與 mutagen 已替換或移除�
 
 1. 建置前端：在 `frontend/` 執行 `npm run build`。
 2. 建置啟動程式：`packaging/build_launcher.sh` 需要 Go 1.24 以上，可在 Go 容器中執行。腳本會先跑 `go vet` 與 `go test`。
-3. 組包：在目標平台執行 `packaging/build_prototype.py`。Windows 上的 Linux 包在容器內組，輸出放到 Docker volume，以保留符號連結與執行權限。
-4. 只改後端或前端時，重跑同一個組包指令即可，runtime 與 tools 會沿用。改了相依套件要先刪掉該包的 `components/runtime/`。
+3. 線上版：在目標平台執行 `packaging/build_release.py`，產生精簡下載檔與發佈清單，再用 `install_check.py` 實際安裝。
+4. 離線完整包：在目標平台執行 `packaging/build_prototype.py`。Windows 上的 Linux 包在容器內組，輸出放到 Docker volume，以保留符號連結與執行權限。
+5. 只改後端或前端時，重跑同一個組包指令即可，runtime 與 tools 會沿用。改了相依套件要先刪掉該包的 `components/runtime/`。
 
-啟動時加 `--check` 只輸出硬體檢測結果；加 `--headless` 不開視窗，可用瀏覽器開啟印出的一次性網址。啟動訊息在 `userdata/logs/launcher.log`，檢測結果在 `state/hardware.json`，目前使用的元件記在 `state/current.json`。
+啟動時加 `--check` 只輸出硬體檢測結果；加 `--headless` 不開視窗，可用瀏覽器開啟印出的一次性網址；加 `--storage` 指定存放位置。啟動訊息在 `userdata/logs/launcher.log`，檢測結果在 `state/hardware.json`，目前使用的元件記在 `state/current.json`，存放位置記在 `state/locations.json`。
 
 ### 程式位置
 
 | 位置 | 內容 |
 |------|------|
-| `packaging/launcher/` | Go 啟動程式：`hw.go` 與 `sys_*.go` 檢測硬體，`assess.go` 分級，`install.go` 下載與驗證，`supervise.go` 監看後端 |
+| `packaging/launcher/` | Go 啟動程式：`hw.go` 與 `sys_*.go` 檢測硬體，`assess.go` 分級，`install.go` 下載與驗證，`assemble.go` 從上游檔案組出元件，`storage.go` 選擇與搬移存放位置，`supervise.go` 監看後端，`report.go` 回報錯誤 |
 | `packaging/shell/` | Electron 視窗外殼 |
-| `packaging/*.py` | 組包、切分元件與各項檢查 |
+| `packaging/*.py` | 產生發佈清單、組包、切分元件與各項檢查 |
 | `packaging/licenses/` | 模型與字型的來源、授權紀錄 |
 | `desktop/launcher.py` | 後端進入點：隔離環境、綁定連接埠、開啟視窗 |
-| `desktop/web.py` | 前端靜態檔、本機存取檢查、`/api/desktop/environment` |
+| `desktop/web.py` | 前端靜態檔、本機存取檢查、`/api/desktop/environment` 與 `/api/desktop/storage` |
+| `desktop/storage.py` | 查詢存放位置並請啟動程式搬移；對應介面在 `frontend/src/StorageSettings.tsx` |
 | `desktop/preflight.py` | 啟動前的元件自檢 |
 | `desktop/relocate.py` | 資料夾搬移後改寫已存的路徑 |
 | `core/machine.py` | 依電腦環境計算資源上限並監看 |
@@ -96,10 +98,17 @@ Ultralytics、Demucs、PyTorch、pykakasi、PyAV 與 mutagen 已替換或移除�
 - 長時間運算定期呼叫 `check_cancelled()`。新增耗資源的背景工作時，比照 `jobs/worker.py` 使用 `guard.check_start()`、`guard.working()` 與 `guard_scope()`。
 - 新增平行運算或大型模型時，在 `core/machine.py` 加入上限。`active_guard()` 在 Docker 版為 `None`，此時維持原有行為。
 - 桌面版不讀環境變數與 `.env`。新增的 `Settings` 欄位若在桌面版需要不同的值，寫在 `desktop/launcher.py` 的 `build_settings()`。
-- 新增 ONNX 模型時以 `ModelSpec` 記錄來源與 SHA-256，並更新 `packaging/licenses/README.md`。
+- 新增 ONNX 模型時以 `ModelSpec` 記錄來源與 SHA-256，並更新 `packaging/licenses/README.md`。要在安裝時一併下載的模型，也加進 `packaging/build_release.py` 的 `MODELS`。
+- 相依套件必須提供 wheel。更換 FFmpeg、字型等外部元件時，使用固定版本的網址並更新 SHA-256。
+- `components/`、`models/`、`userdata/` 不一定在啟動程式旁邊，一律經 `Layout` 取得。
+- 只有桌面版才有的介面，以 `isDesktop()` 判斷是否顯示。
 - 加入相依套件前確認授權，不引入在同一程序內載入的 GPL、AGPL 元件。
 - 前端只連同源 API，不載入外部腳本、字型或圖片，否則會被桌面版的內容安全政策擋下。
 - Go 啟動程式只用標準函式庫，並以 `CGO_ENABLED=0` 建置。
+
+## 錯誤回報
+
+`auto_amv` 底下的 `logger.error` 與 `logger.exception` 會在啟用回報時自動送出。日誌訊息使用固定的格式字串，不要用 f-string；已降級處理但仍需追查的失敗，在 `except` 內加上 `extra={"report": True}`。例外訊息不要直接放入使用者輸入的文字。使用者端行為見 [22 錯誤自動回報](22-error-reporting.md)。接收服務與瀏覽頁放在另一個不公開的儲存庫，不要提交進這個公開庫。
 
 ## 正式部署
 

@@ -44,9 +44,16 @@ docker compose -f develop/docker-compose.prod.yml up --build -d
 
 桌面版是免安裝的資料夾，支援 Windows x64 與 Linux x86_64，目前仍在開發，尚未對外發佈。
 
-- 依 [packaging/README.md](../packaging/README.md) 組出可攜包，執行 `AutoAMV.exe` 或 `./autoamv`
+- 依 [packaging/README.md](../packaging/README.md) 建置，執行 `AutoAMV.exe` 或 `./autoamv`
+- 下載檔只含啟動程式。首次開啟時可選擇存放位置，接著自動從網路下載所需元件；安裝完成後可離線剪輯
 - 不需要 Docker、`.env` 或反向代理。後端只在 `127.0.0.1:18090` 提供服務，被占用時改用其他連接埠
 - 啟動程式先檢測電腦，再決定使用 CPU 或 GPU 版與資源上限。需要 8 GB 以上記憶體
-- 資料都在 `userdata/`，刪除整個資料夾即可移除
+- 資料都在 `userdata/`，預設與啟動程式放在一起，可在「設定 > 存放位置」搬到別處
+- 刪除啟動程式所在的資料夾即可移除；曾改過存放位置時，也刪除該資料夾
+- 發佈檔與更新閘道規劃先放在維護者現有的主機，簽章私鑰放在 GitHub Actions，兩者都尚未建置
 
 設計與發佈規劃見 [20 桌面可執行版與自動更新規劃](20-desktop-distribution.md)。
+
+## 錯誤回報
+
+Docker 版可在 `.env` 設定 `AUTO_AMV_ERROR_REPORT_URL`，桌面版在建置啟動程式時寫入網址。留空則不回報。接收服務不在這個公開儲存庫。使用者端說明見 [22 錯誤自動回報](22-error-reporting.md)。

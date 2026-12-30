@@ -1,11 +1,16 @@
 import { FormEvent, useEffect, useState } from "react";
 import {
+  ErrorReportStatus,
   PlatformSettings,
+  fetchErrorReports,
   fetchSettings,
+  isDesktop,
   resetSettings,
   saveSettings,
   testLlmConnection,
 } from "./api";
+import ErrorReportSettings from "./ErrorReportSettings";
+import StorageSettings from "./StorageSettings";
 
 type Props = {
   onSaved?: (settings: PlatformSettings) => void;
@@ -64,7 +69,11 @@ const SETTINGS_TABS = [
   { id: "edit", label: "剪輯" },
 ] as const;
 
-type SettingsTab = (typeof SETTINGS_TABS)[number]["id"];
+const DESKTOP_TABS = [...SETTINGS_TABS, { id: "storage", label: "存放位置" }] as const;
+
+const REPORT_TAB = { id: "reports", label: "錯誤回報" } as const;
+
+type SettingsTab = (typeof DESKTOP_TABS)[number]["id"] | typeof REPORT_TAB.id;
 
 export default function SettingsPage({ onSaved }: Props) {
   const [settings, setSettings] = useState<PlatformSettings | null>(null);
@@ -73,8 +82,10 @@ export default function SettingsPage({ onSaved }: Props) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [tab, setTab] = useState<SettingsTab>("llm");
+  const [reports, setReports] = useState<ErrorReportStatus | null>(null);
 
   useEffect(() => {
+    fetchErrorReports().then(setReports).catch(() => undefined);
     fetchSettings()
       .then((payload) => {
         setSettings({
@@ -193,7 +204,7 @@ export default function SettingsPage({ onSaved }: Props) {
       <p className="placeholder">LLM Key 只存在後端。畫面只會顯示是否已設定，不會回傳密鑰。</p>
       <div className="settings-layout">
         <nav className="subnav" aria-label="設定分類">
-          {SETTINGS_TABS.map((item) => (
+          {[...(isDesktop() ? DESKTOP_TABS : SETTINGS_TABS), ...(reports?.configured ? [REPORT_TAB] : [])].map((item) => (
             <button
               key={item.id}
               type="button"
@@ -622,9 +633,13 @@ export default function SettingsPage({ onSaved }: Props) {
       </div>
         </>
       ) : null}
+      {tab === "storage" ? <StorageSettings /> : null}
+      {tab === "reports" && reports ? <ErrorReportSettings initial={reports} onChange={setReports} /> : null}
         </div>
       </div>
 
+      {tab === "storage" || tab === "reports" ? null : (
+      <>
       <div className="settings-actions">
         <button type="button" className="secondary" data-testid="settings-test" disabled={busy} onClick={onTest}>
           測試連線
@@ -640,6 +655,8 @@ export default function SettingsPage({ onSaved }: Props) {
         恢復預設
       </button>
       {error ? <p className="error">{error}</p> : null}
+      </>
+      )}
     </form>
   );
 }

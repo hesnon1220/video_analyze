@@ -372,6 +372,60 @@ export async function testLlmConnection(payload: {
   return response.json();
 }
 
+export type StorageStatus = {
+  path: string;
+  default_path: string;
+  is_default: boolean;
+  free: number;
+  total: number;
+  can_change: boolean;
+  can_pick: boolean;
+  headless: boolean;
+  error: string;
+};
+
+export type StorageTarget = { path: string; free: number; unchanged: boolean };
+
+export const isDesktop = () => document.querySelector('meta[name="autoamv-desktop"]') !== null;
+
+async function storageCall<T>(suffix: string, fallback: string, body?: object): Promise<T> {
+  const response = await apiFetch(
+    `/api/desktop/storage${suffix}`,
+    body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {},
+  );
+  if (!response.ok) throw new Error(await readError(response, fallback));
+  return response.json();
+}
+
+export const fetchStorage = () => storageCall<StorageStatus>("", "讀取存放位置失敗");
+export const pickStorage = () => storageCall<{ path: string }>("/pick", "無法開啟資料夾選擇視窗", {});
+export const checkStorage = (path: string) => storageCall<StorageTarget>("/check", "無法使用這個位置", { path });
+export const moveStorage = (path: string) => storageCall<{ path: string }>("", "無法變更存放位置", { path });
+
+export type ErrorReportStatus = {
+  configured: boolean;
+  enabled: boolean;
+  destination: string;
+  pending: number;
+  last: Record<string, unknown> | null;
+};
+
+export async function fetchErrorReports(): Promise<ErrorReportStatus> {
+  const response = await apiFetch("/api/error-reports");
+  if (!response.ok) throw new Error("讀取錯誤回報設定失敗");
+  return response.json();
+}
+
+export async function setErrorReports(enabled: boolean): Promise<ErrorReportStatus> {
+  const response = await apiFetch("/api/error-reports/settings", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled }),
+  });
+  if (!response.ok) throw new Error(await readError(response, "無法變更錯誤回報設定"));
+  return response.json();
+}
+
 export async function fetchStyles(): Promise<StyleOption[]> {
   const response = await apiFetch("/api/styles");
   if (!response.ok) {

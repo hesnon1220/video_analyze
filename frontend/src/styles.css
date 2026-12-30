@@ -516,6 +516,44 @@ button:disabled {
   margin-top: 12px;
 }
 
+.storage-path {
+  overflow-wrap: anywhere;
+}
+
+.storage-field {
+  margin-top: 16px;
+}
+
+.storage-actions {
+  flex-wrap: wrap;
+}
+
+.error-report-last {
+  margin-top: 14px;
+}
+
+.error-report-last summary {
+  cursor: pointer;
+}
+
+.error-report-last pre {
+  max-height: 360px;
+  overflow: auto;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.storage-confirm {
+  margin-top: 14px;
+  padding: 4px 14px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
 .settings-panel h2,
 .settings-panel h3,
 .panel h2,

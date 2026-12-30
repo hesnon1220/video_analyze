@@ -133,7 +133,7 @@ func assess(hw Hardware, installBytes uint64) Assessment {
 		add(levelBlock, "disk", "這個磁碟禁止執行程式（noexec），請把資料夾移到其他磁碟。")
 	}
 	if installBytes > 0 && hw.Disk.Free < installBytes {
-		add(levelBlock, "disk", "安裝需要 %s，磁碟只剩 %s。請清出空間或把資料夾移到其他磁碟。", gb(installBytes), gb(hw.Disk.Free))
+		add(levelBlock, "disk", "安裝需要 %s，磁碟只剩 %s。請清出空間或改用其他存放位置。", gb(installBytes), gb(hw.Disk.Free))
 	} else if hw.DataDisk.Free < 40*gib {
 		add(levelWarn, "disk", "資料磁碟只剩 %s，建議保留 40 GB 以上。空間不足時不會開始剪輯。", gb(hw.DataDisk.Free))
 	}

@@ -311,3 +311,7 @@ func adopt(cmd *exec.Cmd) *group { return &group{cmd.Process.Pid} }
 func (g *group) kill() { syscall.Kill(-g.pid, syscall.SIGKILL) }
 
 func pythonPath(rt string) string { return filepath.Join(rt, "bin", "python3") }
+
+func diskAt(dir string) DiskInfo { return linuxDisk(dir) }
+
+func hideWindow(cmd *exec.Cmd) {}

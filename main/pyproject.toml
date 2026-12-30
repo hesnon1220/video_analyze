@@ -3,6 +3,7 @@ name = "auto-amv"
 version = "3.0.0"
 description = "自動剪歌姬後端與剪輯管線"
 requires-python = ">=3.9"
+license = { text = "MIT" }
 readme = "../README.md"
 
 [tool.pytest.ini_options]

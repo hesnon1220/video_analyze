@@ -282,6 +282,62 @@ def test_frontend_and_desktop_guard(desktop_client):
     assert client.get("/api/jobs", headers={"sec-fetch-site": "cross-site"}).status_code == 403
     assert client.post("/api/settings/reset", headers={"origin": "http://127.0.0.1:18090"}).status_code == 200
 
+    assert client.get("/api/desktop/storage").status_code == 404
     big = b"x" * (1024 * 1024 + 1)
     assert client.post("/api/settings", content=big).status_code == 413
     assert client.post("/api/settings", content=iter([big[:600000], big[600000:]])).status_code == 413
+
+
+def test_custom_storage_layout(tmp_path):
+    home, store = tmp_path / "home", tmp_path / "store"
+    make_layout(home)
+    store.mkdir()
+    shutil.move(str(home / "components"), str(store / "components"))
+    (home / "state" / "locations.json").write_text(json.dumps({"storage": str(store)}))
+    layout = launcher.load_layout(home)
+    assert layout.home == home.resolve()
+    assert layout.runtime == store.resolve() / "components" / "runtime" / "cpu"
+    assert layout.userdata == store.resolve() / "userdata" and layout.models == store.resolve() / "models"
+
+
+def test_storage_api(desktop_client, tmp_path, monkeypatch):
+    import threading
+    from types import SimpleNamespace
+
+    from auto_amv.desktop import storage
+
+    client = desktop_client
+    assert client.get("/api/desktop/storage").status_code == 401
+    client.get("/desktop/enter?token=secret-token")
+    layout = launcher.load_layout(tmp_path)
+    request = tmp_path / "state" / storage.REQUEST
+    request.write_text(json.dumps({"error": "no space"}))
+    restarted = threading.Event()
+    service = storage.Storage(layout, tmp_path / "launcher", {}, restarted.set, picker=True)
+    monkeypatch.setattr(storage, "current", service)
+    target = str(tmp_path / "elsewhere")
+
+    def fake(args, **kwargs):
+        if args[1] == "--pick-folder":
+            reply = {"path": target}
+        elif args[1].endswith("bad"):
+            reply = {"error": "cannot write"}
+        else:
+            reply = {"path": args[1].split("=", 1)[1], "free": 10}
+        return SimpleNamespace(stdout=json.dumps(reply))
+
+    monkeypatch.setattr(storage, "run_process", fake)
+    status = client.get("/api/desktop/storage").json()
+    assert status["is_default"] and status["can_pick"] and status["error"] == "no space"
+    assert not request.exists()
+    assert client.post("/api/desktop/storage/pick").json()["path"] == target
+    assert client.post("/api/desktop/storage/check", json={"path": "bad"}).json()["detail"] == "cannot write"
+    assert client.post("/api/desktop/storage/check", json={"path": status["path"]}).json()["unchanged"]
+    assert client.post("/api/desktop/storage", json={"path": status["path"]}).status_code == 409
+    with pytest.raises(storage.StorageError):
+        service.move(target, lambda: True)
+    assert client.post("/api/desktop/storage", json={"path": target},
+                       headers={"origin": "http://evil.test"}).status_code == 403
+    assert client.post("/api/desktop/storage", json={"path": target}).json()["restarting"]
+    assert json.loads(request.read_text(encoding="utf-8")) == {"target": target}
+    assert restarted.wait(5)

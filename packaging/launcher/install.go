@@ -38,7 +38,11 @@ type Component struct {
 	Size          int64    `json:"size"`
 	InstalledSize int64    `json:"installed_size"`
 	SHA256        string   `json:"sha256"`
-	Parts         []string `json:"parts"`
+	Parts         []string `json:"parts,omitempty"`
+	// Downloads assemble the component on this machine, mostly from upstream publishers.
+	Downloads []Download `json:"downloads,omitempty"`
+	// Compile precompiles Python sources after assembly.
+	Compile bool `json:"compile,omitempty"`
 }
 
 type Current struct {
@@ -74,7 +78,17 @@ func (m *Manifest) validate() error {
 		return fmt.Errorf("這個啟動程式太舊，請重新下載 %s 以上的版本", m.MinLauncher)
 	}
 	for _, c := range m.Components {
-		if !safeID.MatchString(c.ID) || !hexSum.MatchString(c.SHA256) || c.Size <= 0 || c.InstalledSize <= 0 || len(c.Parts) == 0 {
+		if !safeID.MatchString(c.ID) || !hexSum.MatchString(c.SHA256) || c.Size <= 0 || c.InstalledSize <= 0 || (len(c.Parts) == 0) == (len(c.Downloads) == 0) {
+			return fmt.Errorf("元件清單內容不正確：%s", c.Name)
+		}
+		var total int64
+		for _, d := range c.Downloads {
+			if !d.valid() {
+				return fmt.Errorf("元件清單內容不正確：%s", c.Name)
+			}
+			total += d.Size
+		}
+		if len(c.Downloads) > 0 && total != c.Size {
 			return fmt.Errorf("元件清單內容不正確：%s", c.Name)
 		}
 		for _, p := range c.Parts {
@@ -96,7 +110,8 @@ func (m *Manifest) choose(want string) ([]Component, string, error) {
 	if !ok {
 		return nil, "", fmt.Errorf("下載來源沒有提供 %s", runtimeLabel(want))
 	}
-	list := []Component{}
+	// The runtime comes first because its Python unpacks some later downloads.
+	list := []Component{rt}
 	for _, name := range []string{"app", "tools", "models"} {
 		c, ok := m.find(name)
 		if !ok {
@@ -104,7 +119,7 @@ func (m *Manifest) choose(want string) ([]Component, string, error) {
 		}
 		list = append(list, c)
 	}
-	return append(list, rt), want, nil
+	return list, want, nil
 }
 
 // spaceNeeded covers every unpacked component plus the largest archive held during unpacking.
@@ -112,7 +127,12 @@ func spaceNeeded(list []Component) uint64 {
 	var total, largest int64
 	for _, c := range list {
 		total += c.InstalledSize
-		largest = max(largest, c.Size)
+		if len(c.Downloads) == 0 {
+			largest = max(largest, c.Size)
+		}
+		for _, d := range c.Downloads {
+			largest = max(largest, d.Size)
+		}
 	}
 	return uint64(total + largest + gib/2)
 }
@@ -155,7 +175,7 @@ func newSource(raw, keys string) (*Source, error) {
 		if len(via) > 5 {
 			return errors.New("轉址次數過多")
 		}
-		if r.URL.Scheme != "https" && !(r.URL.Scheme == "http" && isLoopback(r.URL) && isLoopback(u)) {
+		if r.URL.Scheme != "https" && !(r.URL.Scheme == "http" && isLoopback(r.URL) && isLoopback(u) && via[0].URL.Scheme == "http") {
 			return errors.New("拒絕不安全的轉址")
 		}
 		return nil
@@ -164,7 +184,11 @@ func newSource(raw, keys string) (*Source, error) {
 }
 
 func (s *Source) get(ctx context.Context, name string, offset int64) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, "GET", s.base.String()+name, nil)
+	target := s.base.String() + name
+	if strings.Contains(name, "://") {
+		target = name
+	}
+	req, err := http.NewRequestWithContext(ctx, "GET", target, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -526,7 +550,8 @@ func pending(home, models string, list []Component) []Component {
 }
 
 func install(ctx context.Context, s *Source, home, models string, list []Component, ui *UI) error {
-	updates := filepath.Join(home, "updates")
+	root := storageRoot(home)
+	updates := filepath.Join(root, "updates")
 	var cur Current
 	for _, c := range list {
 		switch c.Name {
@@ -537,26 +562,36 @@ func install(ctx context.Context, s *Source, home, models string, list []Compone
 		case runtimeCPU, runtimeCUDA:
 			cur.Runtime = c.ID
 		}
-		dir := componentDir(home, models, c)
+		dir := componentDir(root, models, c)
 		if installed(dir, c) {
 			continue
 		}
 		cache := filepath.Join(updates, c.SHA256[:16])
 		last := time.Time{}
-		archive, err := s.download(ctx, c, cache, func(n int64) {
+		label := componentLabel(c.Name)
+		progress := func(n int64) {
 			if time.Since(last) > 2*time.Second || n == c.Size {
 				last = time.Now()
-				ui.say(fmt.Sprintf("下載 %s：%d%%（%.0f / %.0f MB）", c.Name, n*100/c.Size, float64(n)/(1<<20), float64(c.Size)/(1<<20)))
+				ui.progress(fmt.Sprintf("下載%s：%d%%（%.0f / %.0f MB）", label, n*100/c.Size, float64(n)/(1<<20), float64(c.Size)/(1<<20)))
 			}
-		})
-		if err != nil {
-			return err
 		}
-		ui.say("解開 " + c.Name)
 		staging := dir + ".staging"
-		os.RemoveAll(staging)
-		err = unpack(ctx, archive, archive.total, staging, c.InstalledSize)
-		archive.Close()
+		var err error
+		if len(c.Downloads) > 0 {
+			python := pythonPath(filepath.Join(root, "components", "runtime", cur.Runtime))
+			if err = s.assemble(ctx, c, cache, staging, python, progress, ui); err != nil {
+				return err
+			}
+		} else {
+			var archive *joined
+			if archive, err = s.download(ctx, c, cache, progress); err != nil {
+				return err
+			}
+			ui.progress("解開" + label)
+			os.RemoveAll(staging)
+			err = unpack(ctx, archive, archive.total, staging, c.InstalledSize)
+			archive.Close()
+		}
 		if err == nil {
 			err = os.WriteFile(filepath.Join(staging, ".installed"), []byte(c.SHA256), 0o644)
 		}
@@ -582,6 +617,18 @@ func install(ctx context.Context, s *Source, home, models string, list []Compone
 	}
 	os.Remove(updates)
 	return writeJSON(filepath.Join(home, "state", "current.json"), cur)
+}
+
+func componentLabel(name string) string {
+	switch name {
+	case "app":
+		return "主程式"
+	case "tools":
+		return "影音工具與視窗"
+	case "models":
+		return "分析模型"
+	}
+	return "執行環境"
 }
 
 // mergeInto keeps models the user already downloaded.

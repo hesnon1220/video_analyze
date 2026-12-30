@@ -1,6 +1,6 @@
 # 模型來源與授權紀錄
 
-查核日期：2026-12-30。桌面可攜包隨包提供模型；缺少時程式在第一次使用時從上游下載，並以 SHA-256 驗證。模型檔不放進 Git。
+查核日期：2026-12-30。桌面線上版在首次啟動時從上游下載模型，離線完整包則隨包提供；缺少時程式在第一次使用時從上游下載，並以 SHA-256 驗證。模型檔不放進 Git。
 
 ## 人物偵測：YOLOX-Nano
 
@@ -44,18 +44,19 @@ UVR6 README（`master` 分支）：
 - 詢問商業使用的 [issue #2341](https://github.com/Anjok07/ultimatevocalremovergui/issues/2341) 尚未獲得作者回覆。
 - UVR 不授權他人以 UVR 名稱或標誌為自己的產品命名。
 
-Docker 版由使用者端從上游下載，桌面可攜包隨包提供。維護者於 2026-12-30 決定現階段直接使用。日後若公開發佈或商業使用，建議先取得作者確認，或改用授權明確的模型。
+Docker 版與桌面線上版由使用者端從上游下載，桌面離線完整包隨包提供。維護者於 2026-12-30 決定現階段直接使用。日後若公開發佈或商業使用，建議先取得作者確認，或改用授權明確的模型。
 
 ## 語音辨識：Whisper
 
 - 模型：OpenAI Whisper，使用 Systran 轉換的 CTranslate2 版本（預設 `faster-whisper-base`）。
 - 授權：MIT，全文見 [Whisper-LICENSE.txt](Whisper-LICENSE.txt)。
 
-# 原型隨附的其他元件
+# 其他元件
 
 - Python 3.11.18：python-build-standalone `20261215`，PSF 授權。
-- FFmpeg 8.1：BtbN/FFmpeg-Builds 的 GPL shared 版本，以獨立程序呼叫。目前使用會變動的 `latest` 建置，正式發佈前要固定版本並保存原始碼。
+- FFmpeg 8.1：BtbN/FFmpeg-Builds 的 GPL shared 版本，以獨立程序呼叫。固定使用 `autobuild-2026-11-30-12-45`（`n8.1.3-1018-g945159fc5b`）。授權在 `components/tools/*/ffmpeg/LICENSE.txt`，原始碼與建置腳本見 https://github.com/BtbN/FFmpeg-Builds 。若改由自己的主機散佈，需另行保存原始碼。
 - Electron 45.8.3：MIT，Chromium 的第三方授權隨附在視窗目錄。
-- Noto Sans CJK、Noto Serif CJK：SIL OFL 1.1，見 [Noto-CJK-OFL.txt](Noto-CJK-OFL.txt)。
+- Python 套件：各自的授權在 `components/runtime/` 下的 `*.dist-info`。
+- Noto Sans CJK（Sans2.004）、Noto Serif CJK（Serif2.003）：SIL OFL 1.1，見 [Noto-CJK-OFL.txt](Noto-CJK-OFL.txt)。
 - Outfit：SIL OFL 1.1，見 [Outfit-OFL.txt](Outfit-OFL.txt)。
 - Windows 的 Visual C++ 執行階段 DLL：原型取自建置機，正式發佈前改用可再散佈套件中的檔案。

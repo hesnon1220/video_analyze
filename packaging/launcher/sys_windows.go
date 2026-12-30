@@ -349,3 +349,7 @@ func (g *group) kill() {
 }
 
 func pythonPath(rt string) string { return filepath.Join(rt, "python.exe") }
+
+func diskAt(dir string) DiskInfo { return windowsDisk(dir) }
+
+func hideWindow(cmd *exec.Cmd) { prepareChild(cmd) }

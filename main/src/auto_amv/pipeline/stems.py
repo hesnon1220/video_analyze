@@ -150,7 +150,7 @@ def isolate_vocals(
                     return cached
                 except (MediaProbeError, OSError) as exc:
                     check()
-                    logger.warning("vocal isolation on %s failed (%s)", device, type(exc).__name__)
+                    logger.warning("vocal isolation on %s failed (%s)", device, type(exc).__name__, extra={"report": True})
                     if isinstance(exc, _SeparationTimeout):
                         break
         logger.warning("vocal isolation unavailable, fallback to mix")

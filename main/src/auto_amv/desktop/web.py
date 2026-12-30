@@ -5,10 +5,11 @@ import mimetypes
 import secrets
 import threading
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
+from pydantic import BaseModel, Field
 
 from auto_amv.api.security import apply_session_cookie, request_authenticated, token_matches
 from auto_amv.core.paths import PathSandboxError, ensure_within
@@ -128,7 +129,39 @@ class DesktopGuard:
             await too_large(scope, receive, send)
 
 
-def mount_frontend(app: FastAPI, settings: Settings) -> None:
+class StoragePath(BaseModel):
+    path: str = Field(max_length=1024)
+
+
+def _mount_storage(app: FastAPI, busy: Callable[[], bool]) -> None:
+    from auto_amv.desktop import storage
+
+    def call(action):
+        if storage.current is None:
+            raise HTTPException(status_code=404, detail="Not Found")
+        try:
+            return action(storage.current)
+        except storage.StorageError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.get("/api/desktop/storage")
+    def storage_status():
+        return call(lambda s: s.status())
+
+    @app.post("/api/desktop/storage/pick")
+    def storage_pick():
+        return call(lambda s: s.pick())
+
+    @app.post("/api/desktop/storage/check")
+    def storage_check(body: StoragePath):
+        return call(lambda s: s.check(body.path))
+
+    @app.post("/api/desktop/storage")
+    def storage_move(body: StoragePath):
+        return call(lambda s: s.move(body.path, busy))
+
+
+def mount_frontend(app: FastAPI, settings: Settings, busy: Callable[[], bool] = lambda: False) -> None:
     root = Path(settings.frontend_dir).resolve()
     index = root / "index.html"
     if not index.is_file():
@@ -143,6 +176,8 @@ def mount_frontend(app: FastAPI, settings: Settings) -> None:
             from auto_amv.desktop import preflight
 
             return preflight.report()
+
+        _mount_storage(app, busy)
 
     if settings.is_desktop and settings.access_token:
         @app.get(ENTER_PATH, include_in_schema=False)
@@ -182,4 +217,7 @@ def mount_frontend(app: FastAPI, settings: Settings) -> None:
                 target = candidate
             elif candidate.suffix or asset.startswith("assets/"):
                 raise HTTPException(status_code=404, detail="Not Found")
+        if target == index and settings.is_desktop:
+            page = index.read_text(encoding="utf-8").replace("<head>", '<head><meta name="autoamv-desktop" content="1">', 1)
+            return Response(page, media_type="text/html", headers={"cache-control": "no-cache"})
         return FileResponse(target, media_type=MIME.get(target.suffix.lower()))

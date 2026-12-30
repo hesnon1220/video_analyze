@@ -199,7 +199,7 @@ def _load_detector(config: dict[str, Any]) -> Optional[PersonDetector]:
             try:
                 _detectors[key] = PersonDetector(path, use_gpu)
             except Exception as exc:
-                logger.warning("person detector failed to load (%s), fallback to center scoring", type(exc).__name__)
+                logger.warning("person detector failed to load (%s), fallback to center scoring", type(exc).__name__, extra={"report": True})
                 return None
         return _detectors[key]
 
@@ -208,7 +208,7 @@ def _person_score(detector: PersonDetector, frame: np.ndarray) -> Optional[float
     try:
         boxes = detector.detect(frame)
     except Exception as exc:
-        logger.warning("person detection failed: %s", type(exc).__name__)
+        logger.warning("person detection failed: %s", type(exc).__name__, extra={"report": True})
         return None
     height, width = frame.shape[:2]
     area = float(max(height * width, 1))

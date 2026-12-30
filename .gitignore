@@ -53,6 +53,8 @@ models/**
 !models/README.md
 output/
 logs/
+error-reports-data/
+reports-platform/
 temp/
 tmp/
 *.log

@@ -63,19 +63,20 @@ def load_layout(home: Path) -> Layout:
     home = Path(home).resolve()
     current = _read_state(home / "state" / "current.json")
     locations = _read_state(home / "state" / "locations.json")
+    storage = (home / locations["storage"]).resolve() if locations.get("storage") else home
 
     def component(kind: str) -> Path:
         name = str(current.get(kind) or "")
         if not name or name in {".", ".."} or any(c in name for c in "/\\:"):
             raise RuntimeError(f"state/current.json 缺少有效的 {kind} 元件")
-        path = home / "components" / kind / name
+        path = storage / "components" / kind / name
         if not path.is_dir():
             raise RuntimeError(f"找不到元件：{path}")
         return path
 
     def location(kind: str) -> Path:
         value = locations.get(kind)
-        return (home / value).resolve() if value else home / kind
+        return (home / value).resolve() if value else storage / kind
 
     return Layout(home, component("app"), component("runtime"), component("tools"),
                   location("userdata"), location("models"))
@@ -233,6 +234,22 @@ def _use_bundled_certificates() -> None:
             os.environ["SSL_CERT_FILE"] = str(bundle)
 
 
+def report_options(layout: Layout, host: Mapping[str, str], detected: Optional[dict]) -> dict:
+    """Shared with the native launcher, which reports failures that happen outside the backend."""
+    hardware = (detected or {}).get("hardware") or {}
+    system = hardware.get("os") or {}
+    context = {"runtime": layout.runtime.name, "launcher": str((detected or {}).get("launcher") or "")}
+    if system.get("name"):
+        context["os"] = str(system["name"])[:80]
+    if system.get("display"):
+        context["display"] = str(system["display"])[:20]
+    gpus = [g for g in hardware.get("gpus") or [] if isinstance(g, dict)]
+    if gpus:
+        context["gpu_model"] = ", ".join(f"{g.get('name', '')} {g.get('driver', '')}".strip() for g in gpus)[:160]
+    roots = [str(layout.home), str(layout.runtime.parents[2]), host.get("USERPROFILE", ""), host.get("HOME", "")]
+    return {"folder": layout.home / "state" / "error-reports", "context": context, "roots": roots}
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="autoamv")
     parser.add_argument("--home", type=Path, required=True)
@@ -242,6 +259,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--cpu-threads", type=int, default=0, help="limit worker threads (0 = automatic)")
     parser.add_argument("--selftest", type=Path, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--supervised", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--launcher", type=Path, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--folder-picker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--report-url", default="", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     extra = [f"--selftest={args.selftest.resolve()}"] if args.selftest else []
 
@@ -308,7 +328,23 @@ def main(argv: Optional[list[str]] = None) -> int:
     from auto_amv.core.settings import install_settings
     from auto_amv.desktop import web
 
-    install_settings(build_settings(layout, port, token, args.min_free_gb, 0))
+    settings = build_settings(layout, port, token, args.min_free_gb, 0)
+    if args.supervised and args.report_url:
+        from auto_amv.core import error_report
+
+        settings.error_report_url = args.report_url
+        error_report.desktop_options = report_options(layout, host, detected)
+    install_settings(settings)
+    from auto_amv.desktop import storage
+
+    restart = threading.Event()
+
+    def request_restart() -> None:
+        restart.set()
+        stop.set()
+
+    storage.current = storage.Storage(layout, args.launcher if args.supervised else None, host, request_restart,
+                                      picker=args.folder_picker, headless=args.headless)
     ticket = web.issue_ticket() if args.headless else ""
     from auto_amv.api.app import app
 
@@ -341,11 +377,18 @@ def main(argv: Optional[list[str]] = None) -> int:
             break
     if window is not None and window.poll() is None:
         window.terminate()
+        if restart.is_set():
+            try:
+                window.wait(10)
+            except subprocess.TimeoutExpired:
+                window.kill()
     server.should_exit = True
     thread.join(5)
     # Unfinished jobs stay marked as running and resume on the next start.
     if code == 0:
         machine.mark_stopped()
+        if restart.is_set():
+            code = storage.RESTART_CODE
     if not IS_WINDOWS and args.supervised and os.getpgrp() == os.getpid():
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         os.killpg(os.getpid(), signal.SIGTERM)

@@ -18,8 +18,10 @@ func supervise(ctx context.Context, ui *UI, home, data string, cur Current, args
 	// The parent-death signal on Linux belongs to the thread that started the child.
 	runtime.LockOSThread()
 
-	python := pythonPath(filepath.Join(home, "components", "runtime", cur.Runtime))
-	boot := filepath.Join(home, "components", "app", cur.App, "boot.py")
+	defer runtime.UnlockOSThread()
+	root := storageRoot(home)
+	python := pythonPath(filepath.Join(root, "components", "runtime", cur.Runtime))
+	boot := filepath.Join(root, "components", "app", cur.App, "boot.py")
 	cmd := exec.Command(python, append([]string{"-I", "-B", "-X", "utf8", boot}, args...)...)
 	cmd.Dir = home
 	prepareChild(cmd)
@@ -88,7 +90,10 @@ func supervise(ctx context.Context, ui *UI, home, data string, cur Current, args
 			var exit *exec.ExitError
 			if errors.As(err, &exit) {
 				g.kill()
-				return 1, fmt.Errorf("自動剪歌姬異常結束。\n%s\n\n詳細記錄：%s", tail(logPath), logPath)
+				if exit.ExitCode() == restartCode {
+					return restartCode, nil
+				}
+				return exit.ExitCode(), fmt.Errorf("自動剪歌姬異常結束。\n%s\n\n詳細記錄：%s", tail(logPath), logPath)
 			}
 			return 0, nil
 		}

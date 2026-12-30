@@ -222,7 +222,7 @@ def render_edit(
         except MediaProbeError as exc:
             if isinstance(config.get("subtitles"), dict):
                 raise
-            logger.warning("lyrics burn-in failed, continue without subtitles: %s", exc)
+            logger.warning("lyrics burn-in failed, continue without subtitles: %s", exc, extra={"report": True})
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_duration = total_frames / float(fps)

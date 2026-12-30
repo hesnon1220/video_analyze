@@ -40,12 +40,19 @@ def enter(link: str) -> str:
     raise SystemExit("entry link did not redirect")
 
 
+def storage_root(home: Path) -> Path:
+    places = home / "state" / "locations.json"
+    chosen = json.loads(places.read_text(encoding="utf-8")).get("storage") if places.is_file() else None
+    return (home / chosen).resolve() if chosen else home
+
+
 class Client:
     def __init__(self, home: Path, cpu_threads: int = 0):
         ids = json.loads((home / "state" / "current.json").read_text(encoding="utf-8"))
-        runtime = home / "components" / "runtime" / ids["runtime"]
+        root = storage_root(home)
+        runtime = root / "components" / "runtime" / ids["runtime"]
         python = runtime / ("python.exe" if WINDOWS else "bin/python3")
-        boot = home / "components" / "app" / ids["app"] / "boot.py"
+        boot = root / "components" / "app" / ids["app"] / "boot.py"
         # Hostile host settings that the application must ignore.
         env = {**os.environ, "AUTO_AMV_ENV": "broken", "PYTHONHOME": str(home / "missing"),
                "PYTHONPATH": str(home / "missing")}
@@ -114,7 +121,8 @@ def main():
     parser.add_argument("--cpu-threads", type=int, default=0)
     args = parser.parse_args()
     home = args.home.resolve()
-    before = snapshot(home / "components")
+    root = storage_root(home)
+    before = snapshot(root / "components")
     client = Client(home, args.cpu_threads)
     try:
         health = client.call("/api/health", auth=False)
@@ -141,18 +149,18 @@ def main():
         record = client.wait(job)
         print(f"finished in {time.time() - started:.1f}s")
         print("result", json.dumps(record.get("result"), ensure_ascii=False)[:1500])
-        work = home / "userdata" / "output" / "jobs" / job / "work"
+        work = root / "userdata" / "output" / "jobs" / job / "work"
         assert (work / "render" / "lyrics.ass").is_file()
         assert "Noto Sans CJK" in (work / "render" / "lyrics.ass").read_text(encoding="utf-8")
         assert list(work.rglob("vocals.wav")), "vocals were not separated"
         plan = json.loads((work / "edit_decision.json").read_text(encoding="utf-8"))
-        assert all(Path(c["video_path"]).is_file() and home in Path(c["video_path"]).parents for c in plan["clips"])
+        assert all(Path(c["video_path"]).is_file() and root in Path(c["video_path"]).parents for c in plan["clips"])
         film = home.parent / f"smoke-{'rerender' if args.rerender else 'film'}.mp4"
         film.write_bytes(client.call(f"/api/jobs/{job}/download", raw=True))
         print("film", film, film.stat().st_size)
     finally:
         client.close()
-    changed = snapshot(home / "components") ^ before
+    changed = snapshot(root / "components") ^ before
     assert not changed, f"components were modified: {sorted(changed)[:5]}"
     print("SMOKE OK")
 

@@ -384,7 +384,7 @@ class PipelineRunner:
                     json.dumps(refine_report, ensure_ascii=False, indent=2), encoding="utf-8"
                 )
             except Exception as exc:
-                logger.warning("refine failed, keep rough cut: %s", exc)
+                logger.warning("refine failed, keep rough cut: %s", exc, extra={"report": True})
         if project_job:
             from auto_amv.pipeline.project_edit import record_initial_cuts
 
@@ -427,7 +427,7 @@ class PipelineRunner:
                         config=self.config,
                     )
             except Exception as exc:
-                logger.warning("timeline qa failed: %s", exc)
+                logger.warning("timeline qa failed: %s", exc, extra={"report": True})
         if output_path.exists():
             removed = cleanup_render_intermediates(work_dir / "render")
             if removed:
@@ -507,7 +507,7 @@ class PipelineRunner:
                     config=self.config,
                 )
             except Exception as exc:
-                logger.warning("timeline qa failed: %s", exc)
+                logger.warning("timeline qa failed: %s", exc, extra={"report": True})
         if output_path.exists():
             removed = cleanup_render_intermediates(work_dir / "render")
             if removed:

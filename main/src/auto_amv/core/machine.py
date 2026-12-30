@@ -330,6 +330,10 @@ class Guard:
                     self._thread.join(2)
                     self.reason = ""
 
+    def busy(self) -> bool:
+        with self._lock:
+            return self._active > 0
+
     def report(self) -> dict[str, Any]:
         self.refresh()
         return {"machine": asdict(self.machine), "limits": asdict(self.limits)}

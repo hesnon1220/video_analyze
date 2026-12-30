@@ -25,25 +25,30 @@ REPO = HERE.parent
 WINDOWS = sys.platform == "win32"
 PY_TAG, PY_VER, ELECTRON = "20261215", "3.11.18", "45.8.3"
 PY_URL = f"https://github.com/astral-sh/python-build-standalone/releases/download/{PY_TAG}/"
-FF_URL = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/"
+# BtbN keeps the last build of each month for two years.
+FF_URL = "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/"
+FF_NAME = "ffmpeg-n8.1.3-1018-g945159fc5b-"
 EL_URL = f"https://github.com/electron/electron/releases/download/v{ELECTRON}/"
 SOURCES = {
     True: {
         "python": (PY_URL + f"cpython-{PY_VER}+{PY_TAG}-x86_64-pc-windows-msvc-install_only_stripped.tar.gz",
                    "6d08094757f2f7a0dc7bd6f64bdbd4cab2210c4ba203344cd496b1d506c0379e"),
-        "ffmpeg": (FF_URL + "ffmpeg-n8.1-latest-win64-gpl-shared-8.1.zip", ""),
+        "ffmpeg": (FF_URL + FF_NAME + "win64-gpl-shared-8.1.zip",
+                   "c857d67074b27ebbe31f22aaffea840dbf471d199c141b7fa89f1f18c28c4022"),
         "electron": (EL_URL + f"electron-v{ELECTRON}-win32-x64.zip",
                      "ecd177071a451c969516cc945187ea1c9dcd5c95804c852081e8d36a994c7600"),
     },
     False: {
         "python": (PY_URL + f"cpython-{PY_VER}+{PY_TAG}-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
                    "5f30d27b1b62ad31d6a229d8da25a8d331fecde5ee64f8aef0ed53be0dadd0a3"),
-        "ffmpeg": (FF_URL + "ffmpeg-n8.1-latest-linux64-gpl-shared-8.1.tar.xz", ""),
+        "ffmpeg": (FF_URL + FF_NAME + "linux64-gpl-shared-8.1.tar.xz",
+                   "e74164b65c9ea1487ace76af2c1ff7b3b1476bd4d62bd584b0fd986e0a8f3222"),
         "electron": (EL_URL + f"electron-v{ELECTRON}-linux-x64.zip",
                      "274b637d90afc70e027efac2423161769b4ccc953c3af248d0287af6e6fe5d4c"),
     },
 }[WINDOWS]
-OUTFIT = ("https://raw.githubusercontent.com/google/fonts/main/ofl/outfit/Outfit%5Bwght%5D.ttf", "Outfit.ttf")
+OUTFIT = ("https://raw.githubusercontent.com/google/fonts/c6f965a0afa8fa6ceb9909884fc9a6c035b5a29f/"
+          "ofl/outfit/Outfit%5Bwght%5D.ttf", "Outfit.ttf")
 FONTS = [f"Noto{kind}CJK-{weight}.ttc" for kind in ("Sans", "Serif") for weight in ("Regular", "Bold")]
 MODELS = {
     "yolox_nano.onnx": "c789161ed43c8269fcd4e67c67eeeb4e80c622da2eb296a20bc6007bd18a0b7d",
@@ -62,6 +67,17 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def use_certifi() -> None:
+    """Some Windows certificate stores hold expired intermediates that break urllib."""
+    try:
+        import certifi
+    except ImportError:
+        return
+    import ssl
+    context = ssl.create_default_context(cafile=certifi.where())
+    urllib.request.install_opener(urllib.request.build_opener(urllib.request.HTTPSHandler(context=context)))
+
+
 def download(url: str, target: Path) -> None:
     print("download", url, flush=True)
     partial = target.with_name(target.name + ".part")
@@ -75,9 +91,6 @@ def fetch(cache: Path, kind: str) -> Path:
     target = cache / url.rsplit("/", 1)[1]
     if not target.is_file():
         download(url, target)
-        if not expected:
-            sums = urllib.request.urlopen(FF_URL + "checksums.sha256", timeout=60).read().decode()
-            expected = next(line.split()[0] for line in sums.splitlines() if line.endswith(target.name))
     if expected and sha256(target) != expected:
         raise SystemExit(f"checksum mismatch: {target}")
     return target
@@ -106,6 +119,15 @@ def write(path: Path, text: str, newline: str = "\n") -> None:
     path.write_bytes(text.replace("\n", newline).encode("utf-8"))
 
 
+def requirements(main: Path, gpu: bool) -> list[str]:
+    wanted = ["certifi"]
+    for name in ("requirements.txt", "requirements-subtitles.txt",
+                 "requirements-gpu.txt" if gpu else "requirements-optional.txt"):
+        lines = (line.split("#")[0].strip() for line in (main / name).read_text(encoding="utf-8").splitlines())
+        wanted += [line for line in lines if line and not line.startswith("pytest")]
+    return wanted
+
+
 def build_runtime(cache: Path, main: Path, runtime: Path, gpu: bool) -> None:
     done = runtime / ".complete"
     if done.exists() and done.read_bytes() == b"ok":
@@ -120,12 +142,7 @@ def build_runtime(cache: Path, main: Path, runtime: Path, gpu: bool) -> None:
             if (system / name).is_file():
                 shutil.copyfile(system / name, runtime / name)
 
-    def requirements(name: str) -> list[str]:
-        lines = (line.split("#")[0].strip() for line in (main / name).read_text(encoding="utf-8").splitlines())
-        return [line for line in lines if line and not line.startswith("pytest")]
-
-    wanted = requirements("requirements.txt") + requirements("requirements-subtitles.txt") + ["certifi"]
-    wanted += requirements("requirements-gpu.txt" if gpu else "requirements-optional.txt")
+    wanted = requirements(main, gpu)
     whisper = [item for item in wanted if item.startswith("faster-whisper")]
     pip = [str(python_exe(runtime)), "-I", "-m", "pip", "--disable-pip-version-check", "--no-cache-dir"]
     subprocess.run([*pip, "install", "-q", "--no-warn-script-location", "--only-binary", ":all:",
@@ -169,11 +186,24 @@ def build_tools(cache: Path, fonts: Path, tools: Path) -> None:
     shutil.copytree(HERE / "shell", tools / "shell" / "resources" / "app", dirs_exist_ok=True)
 
 
+def write_sources(notices: Path) -> None:
+    write(notices / "SOURCES.txt",
+          f"FFmpeg (GPL): {SOURCES['ffmpeg'][0]}\nSource and build scripts: https://github.com/BtbN/FFmpeg-Builds\n"
+          "The FFmpeg license is in components/tools/*/ffmpeg/LICENSE.txt.\n"
+          f"Python: {SOURCES['python'][0]}\nElectron: {SOURCES['electron'][0]}\n"
+          "Electron and Chromium licenses are in components/tools/*/shell/.\n"
+          "Python package licenses are in each *.dist-info folder under components/runtime/.\n")
+
+
 def build_app(main: Path, frontend: Path, app: Path, runtime: Path) -> None:
     shutil.rmtree(app, ignore_errors=True)
     shutil.copytree(main / "src", app / "main" / "src", ignore=SKIP)
     shutil.copytree(main / "configs", app / "main" / "configs")
     shutil.copytree(frontend, app / "frontend")
+    shutil.copytree(HERE / "licenses", app / "THIRD_PARTY_NOTICES")
+    write_sources(app / "THIRD_PARTY_NOTICES")
+    if (REPO / "LICENSE").is_file():
+        shutil.copyfile(REPO / "LICENSE", app / "LICENSE.txt")
     index = app / "frontend" / "index.html"
     html = re.sub(r'\s*<link[^>]*fonts\.(?:googleapis|gstatic)\.com[^>]*>', "", index.read_text(encoding="utf-8"))
     write(index, html.replace("</head>", '  <link rel="stylesheet" href="/desktop-fonts/fonts.css" />\n  </head>'))
@@ -236,6 +266,7 @@ def main() -> None:
     parser.add_argument("--gpu", action="store_true")
     parser.add_argument("--archive", action="store_true")
     args = parser.parse_args()
+    use_certifi()
     out, cache = args.out.resolve(), args.cache.resolve()
     cache.mkdir(parents=True, exist_ok=True)
     init = (args.main / "src" / "auto_amv" / "__init__.py").read_text(encoding="utf-8")
@@ -251,14 +282,12 @@ def main() -> None:
     build_models(args.models, out / "models")
     write(out / "state" / "current.json", json.dumps(ids, indent=2) + "\n")
     write_launcher(out, ids, args.launcher)
+    if (REPO / "LICENSE").is_file():
+        shutil.copyfile(REPO / "LICENSE", out / "LICENSE.txt")
     notices = out / "THIRD_PARTY_NOTICES"
     shutil.copytree(HERE / "licenses", notices, dirs_exist_ok=True)
     shutil.copyfile(parts["tools"] / "ffmpeg" / "LICENSE.txt", notices / "FFmpeg-LICENSE.txt")
-    write(notices / "SOURCES.txt",
-          f"FFmpeg (GPL): {SOURCES['ffmpeg'][0]}\nSource and build scripts: https://github.com/BtbN/FFmpeg-Builds\n"
-          f"Python: {SOURCES['python'][0]}\nElectron: {SOURCES['electron'][0]}\n"
-          "Electron and Chromium licenses are in components/tools/*/shell/.\n"
-          "Python package licenses are in each *.dist-info folder under components/runtime/.\n")
+    write_sources(notices)
     if args.archive:
         kind = "zip" if WINDOWS else "gztar"
         print(shutil.make_archive(str(out), kind, out.parent, out.name))

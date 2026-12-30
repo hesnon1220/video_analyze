@@ -12,6 +12,8 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from auto_amv import __version__
 from auto_amv.api.analysis import load_public_analysis
+from auto_amv.api.errors import mount_error_reporting
+from auto_amv.core import error_report
 from auto_amv.api.review import (
     ReviewError,
     commit_review_plan,
@@ -212,6 +214,7 @@ def create_app() -> FastAPI:
     settings.logs_dir.mkdir(parents=True, exist_ok=True)
     organize_output(settings.output_dir, settings.jobs_dir, settings.exports_dir)
     setup_logging(settings.logs_dir, settings.log_level)
+    error_report.setup(settings)
 
     store = JobStore(settings.jobs_dir)
     worker = JobWorker(settings, store)
@@ -231,6 +234,7 @@ def create_app() -> FastAPI:
         redoc_url=None,
         openapi_url="/openapi.json" if docs_url else None,
     )
+    mount_error_reporting(app)
     app.add_middleware(SecurityHeadersMiddleware, production=settings.is_production)
     app.add_middleware(AccessControlMiddleware, settings=settings)
     app.add_middleware(RateLimitMiddleware, settings=settings)
@@ -902,7 +906,8 @@ def create_app() -> FastAPI:
     if settings.frontend_dir is not None:
         from auto_amv.desktop.web import mount_frontend
 
-        mount_frontend(app, settings)
+        mount_frontend(app, settings, busy=lambda: any(
+            job.get("status") in {"queued", "running", "uploading"} for job in store.list_jobs(limit=200)))
     return app
 
 

@@ -102,6 +102,11 @@ app.whenReady().then(async () => {
     });
     if (choice === 0) event.preventDefault();
   });
+  win.webContents.on("render-process-gone", (_event, details) => {
+    if (details.reason === "clean-exit") return;
+    console.error(`WindowCrashError: renderer ${details.reason} (${details.exitCode})`);
+    app.exit(3);
+  });
   win.webContents.on("before-input-event", (_event, input) => {
     if (input.type === "keyDown" && input.key === "F5") win.webContents.reload();
   });

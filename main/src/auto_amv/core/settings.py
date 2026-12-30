@@ -58,6 +58,8 @@ class Settings(BaseSettings):
     models_root: Optional[Path] = None
     frontend_dir: Optional[Path] = None
     max_request_mb: int = 8192
+    # Where automatic error reports go. Empty turns reporting off.
+    error_report_url: str = ""
 
     @model_validator(mode="after")
     def _fallback_llm_key(self) -> "Settings":

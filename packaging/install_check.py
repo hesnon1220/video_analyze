@@ -1,6 +1,6 @@
 """Install from a local release folder through the native launcher, cutting one download midway.
 
-<python> packaging/install_check.py <launcher> <release dir> <empty target dir> [--runtime cpu]
+<python> packaging/install_check.py <launcher> <release dir> <empty target dir> [--runtime cpu] [--storage <dir>]
 """
 from __future__ import annotations
 
@@ -11,14 +11,21 @@ import json
 import os
 import re
 import shutil
+import sys
+import urllib.request
 import subprocess
 import threading
 from pathlib import Path
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from smoke_test import enter  # noqa: E402
+
+
 class Handler(http.server.SimpleHTTPRequestHandler):
     cut = False
     resumed = False
+    minimum = 20 << 20
 
     def log_message(self, *args):
         pass
@@ -39,11 +46,22 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.end_headers()
         with path.open("rb") as source:
             source.seek(start)
-            if not Handler.cut and size > 20 << 20:
+            if not Handler.cut and size >= Handler.minimum:
                 Handler.cut = True
-                self.wfile.write(source.read(8 << 20))
+                self.wfile.write(source.read(size // 3))
                 return
             shutil.copyfileobj(source, self.wfile, 1 << 20)
+
+
+def call(link: str, path: str, data=None):
+    link = link.strip()
+    assert "/desktop/enter" in link, "application did not start"
+    request = urllib.request.Request(link.split("/desktop/enter")[0] + path,
+                                     data=None if data is None else json.dumps(data).encode(),
+                                     headers={"Authorization": f"Bearer {enter(link)}",
+                                              "Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return json.loads(response.read())
 
 
 def main() -> None:
@@ -51,21 +69,38 @@ def main() -> None:
     for name in ("launcher", "release", "target"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--runtime", default="")
+    parser.add_argument("--storage", type=Path, help="install here, then move through the settings API")
     args = parser.parse_args()
+    Handler.minimum = max(p.stat().st_size for p in args.release.rglob("*") if p.is_file() and p.name != "manifest.json")
     args.target.mkdir(parents=True)
     exe = args.target / args.launcher.name
     shutil.copy(args.launcher, exe)
     os.chmod(exe, 0o755)
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=str(args.release)))
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    command = [str(exe.resolve()), "--headless", "--yes", "--source", f"http://127.0.0.1:{server.server_port}"]
+    # No --yes: an unattended start downloads on its own.
+    command = [str(exe.resolve()), "--headless", "--source", f"http://127.0.0.1:{server.server_port}"]
     if args.runtime:
         command += ["--runtime", args.runtime]
+    if args.storage:
+        command += ["--storage", str(args.storage.resolve())]
     proc = subprocess.Popen(command, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True)
     line = proc.stdout.readline()
-    proc.terminate()
-    proc.wait(30)
-    assert "/desktop/enter" in line, "installed application did not start"
+    try:
+        assert "/desktop/enter" in line, "installed application did not start"
+        if args.storage:
+            first = args.storage.resolve()
+            second = first.with_name(first.name + "-moved")
+            (first / "userdata" / "output" / "marker.txt").write_text("kept")
+            call(line, "/api/desktop/storage", {"path": str(second)})
+            status = call(proc.stdout.readline(), "/api/desktop/storage")
+            assert Path(status["path"]) == second, status
+            assert (second / "userdata" / "output" / "marker.txt").read_text() == "kept"
+            assert not first.exists() and not (args.target / "components").exists()
+            print("moved to", second)
+    finally:
+        proc.terminate()
+        proc.wait(30)
     assert Handler.cut and Handler.resumed, "download was not resumed"
     print("installed", json.loads((args.target / "state" / "current.json").read_text()))
     print("INSTALL OK")
