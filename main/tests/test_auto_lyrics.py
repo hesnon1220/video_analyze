@@ -507,16 +507,14 @@ def test_stem_cache_depends_on_audio_content(tmp_path, monkeypatch):
     first.write_bytes(b"first")
     calls = []
 
-    def separate(command, timeout, check, env, cancellable):
-        device = command[command.index("-d") + 1]
+    def separate(audio, output, weights, device, timeout, check):
         calls.append(device)
         if device == "cuda":
             from auto_amv.pipeline.probe import MediaProbeError
             raise MediaProbeError("gpu failed")
-        output = Path(command[command.index("-o") + 1])
-        output.mkdir(parents=True)
-        (output / "vocals.wav").write_bytes(b"vocals")
+        output.write_bytes(b"vocals")
 
+    monkeypatch.setattr(stems, "_find_weights", lambda config, check: tmp_path / "model.onnx")
     monkeypatch.setattr(stems, "_cuda_available", lambda: True)
     monkeypatch.setattr(stems, "_run_separation", separate)
     work = tmp_path / "work"

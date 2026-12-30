@@ -18,6 +18,7 @@ shutil.copy(ROOT.parent / "configs" / "default.yaml", _TEST_ROOT / "main" / "con
 os.environ["AUTO_AMV_ROOT"] = str(_TEST_ROOT)
 os.environ["AUTO_AMV_RECOVER_JOBS"] = "false"
 os.environ["AUTO_AMV_MIN_FREE_GB"] = "0"
+os.environ["AUTO_AMV_MODEL_DOWNLOAD"] = "false"
 atexit.register(shutil.rmtree, str(_TEST_ROOT), ignore_errors=True)
 
 

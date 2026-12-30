@@ -200,6 +200,8 @@ test("sidebar can collapse and shows a status list", async ({ page }) => {
   await expect(page.getByTestId("status-list")).toBeVisible();
   await expect(page.getByTestId("status-list")).toContainText("後端");
   await expect(page.getByTestId("status-list")).toContainText("FFmpeg");
+  await expect(page.getByTestId("status-list")).toContainText("人物偵測");
+  await expect(page.getByTestId("status-list")).toContainText("人聲分離");
   await page.getByTestId("sidebar-toggle").click();
   await expect(page.getByTestId("status-summary")).toBeVisible();
   await expect(page.getByTestId("nav-projects")).toHaveAttribute("aria-label", "專案管理");
