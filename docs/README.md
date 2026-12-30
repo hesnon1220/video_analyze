@@ -26,3 +26,4 @@
 | [20 桌面可執行版與自動更新規劃](20-desktop-distribution.md) | 進行中：可攜式桌面版、硬體檢測、簽章發佈、Git 觸發的自動更新與環境隔離 |
 | [21 接下來的開發](21-next-development.md) | 目前進度、待決定事項與後續開發順序 |
 | [22 錯誤自動回報](22-error-reporting.md) | 使用者端會回報哪些錯誤、送出哪些內容，以及如何關閉 |
+| [23 分析加速與 PyTorch 模型化規劃](23-gpu-analysis-plan.md) | 已實作、尚未發佈：縮短畫面分析時間、改用模型推論（GPU 版 PyTorch、CPU 版 ONNX Runtime）、GPU 運算工具比較、模型授權與實測結果 |

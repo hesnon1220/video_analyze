@@ -73,6 +73,8 @@ AutoAMV.exe / autoamv（原生啟動程式）
 
 `launcher`、`runtime-*`、`tools` 依平台分別建置。兩種 runtime 擇一安裝。推論引擎為 ONNX Runtime 與 CTranslate2，`runtime-cuda` 使用 CUDA 12。`runtime-cuda` 內的引擎也能以 CPU 執行，GPU 執行失敗時可直接退回 CPU。下載支援續傳。
 
+`v5.0.0` 起 `runtime-cuda` 加入 PyTorch 2.16 並改用 CUDA 13.2，`runtime-cpu` 仍不含 PyTorch。`models` 依 runtime 拆成 `models-cpu` 與 `models-cuda`，安裝後都記為 `models`。這需要啟動程式 1.5.0，舊版啟動程式會先替換自己。更新換上新的 CUDA runtime 時會重新檢查顯示卡，驅動低於 580 就改裝 CPU 版並在更新說明中告知原因。見 [23 分析加速與 PyTorch 模型化規劃](23-gpu-analysis-plan.md)。
+
 正式發佈採用線上版：下載檔只含啟動程式、說明與授權。Python、套件、FFmpeg、Electron、字型與模型在開啟後向原始發佈處下載，發佈主機只提供清單、`app` 與更新用的啟動程式。含全部元件的離線完整包保留給開發與測試。
 
 ```text
@@ -353,8 +355,9 @@ GitHub 儲存庫（原始碼）
 |------|--------------------|------|
 | 暫存檔 | `%TEMP%`、`/tmp` | `TEMP`、`TMP`、`TMPDIR` 指向 `userdata/tmp` |
 | Hugging Face 與其他模型下載工具 | 使用者家目錄 `.cache` | 設定 `HF_HOME`、`XDG_CACHE_HOME` |
-| numba、ONNX Runtime 等 | AppData 或家目錄 | 設定 `NUMBA_CACHE_DIR`，關閉函式庫的遙測 |
+| numba、ONNX Runtime 等 | AppData 或家目錄 | 設定 `NUMBA_CACHE_DIR`，關閉函式庫的遙測。Linux 版 ONNX Runtime 1.32 在匯入時就啟動遙測，因此先設定 `ORT_DISABLE_TELEMETRY=1` |
 | CUDA 編譯快取 | AppData | 設定 `CUDA_CACHE_PATH` |
+| PyTorch 快取 | 家目錄或暫存目錄 | `TORCH_HOME` 等指向 `userdata/cache`，核心快取跟著 `XDG_CACHE_HOME` 與 `TEMP` 留在 `userdata`。Windows 上不讓 PyTorch 搜尋主機安裝的 CUDA Toolkit |
 | fontconfig | `~/.cache/fontconfig` | 以 `FONTCONFIG_FILE` 指定隨附字型與私有快取 |
 | 其他讀取家目錄的函式庫 | `%USERPROFILE%`、`%APPDATA%`、`~/.config`、`~/.local/share` | 對後端子程序改指到 `userdata/cache` 之下，含 `XDG_CONFIG_HOME`、`XDG_DATA_HOME`、`XDG_STATE_HOME` |
 | 瀏覽器資料 | 使用者的瀏覽器設定檔 | 視窗資料放在 `userdata/webview` |
@@ -551,6 +554,8 @@ Linux 沒有通用的付費執行檔簽章機制，做到這裡即可。
 
 #### 步驟 7：移除 PyTorch 並整理相容性
 
+2026-12-31 補充：`v5.0.0` 在 GPU 版重新導入 PyTorch 供新的分析模型使用，改用 CUDA 13.2（驅動 580 以上），語音辨識改在 CPU 執行。CPU 版維持 ONNX Runtime。Ultralytics 與 Demucs 不恢復。見 [23 分析加速與 PyTorch 模型化規劃](23-gpu-analysis-plan.md)。
+
 目前只有 Ultralytics 與 Demucs 需要 PyTorch。兩者都改用 ONNX 後：
 
 - 從 `develop/backend.Dockerfile` 與 requirements 移除 PyTorch、torchvision、torchaudio。
@@ -713,9 +718,10 @@ RTX 3060 Ti，驅動 591.74，CUDA 12.9、cuDNN 9.29。
 | 分析執行緒 | 取可用邏輯核心的一半，保留一個實體核心，最多 4 條；傳統硬碟最多 3 條，使用電池最多 2 條。手動設定最多 6 條，且不超過可用核心的一半 |
 | 記憶體 | 先保留總量的 15%（1.5 到 4 GB）給系統，其餘每 GB 約配一條執行緒。可用量不足 1.5 GB 不開跑；不足 3 GB 略過人聲分離，改用原始音樂 |
 | FFmpeg | 解碼、濾鏡與編碼各限制為可用核心的一半，最多 8 條，並受記憶體限制 |
-| 優先權 | 後端與工具以較低優先權執行 |
+| 優先權 | 後端與工具以較低優先權執行。`v5.0.0` 起，Windows 在接上電源且有工作進行時，要求系統不對後端做省電節流 |
+| 分析模型 | `v5.0.0` 起，可用記憶體放不下 TransNetV2、Beat This! 或 SigLIP 2 時，該步驟改用原本的方法。用量見 [23 分析加速與 PyTorch 模型化規劃](23-gpu-analysis-plan.md) 第 11.2 節 |
 | 語音模型 | 模型需求超過可用記憶體或總記憶體的四分之一時，自動改用較小的模型 |
-| GPU | NVIDIA、運算能力 7.5 以上、驅動 550 以上、顯存 6 GB 以上。啟動時剩餘不足 1.5 GB 則該次改用 CPU |
+| GPU | NVIDIA、運算能力 7.5 以上、驅動 580 以上（4.x 為 550）、顯存 6 GB 以上。啟動時剩餘不足 1.5 GB 則該次改用 CPU |
 | 磁碟 | 開跑前依歌曲長度、解析度、幀率與素材大小估算，另保留磁碟總量的 3%（3 到 8 GB） |
 | 執行中監看 | 磁碟剩餘低於保留量的一半，或可用記憶體持續約 15 秒低於 0.5 到 1 GB，就停止工作並清掉渲染中間檔 |
 | 反覆當機 | 同一份工作連續兩次因程式或電腦異常中止而中斷，就不再自動繼續 |

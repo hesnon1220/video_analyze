@@ -40,17 +40,40 @@ pytest -q
 
 `install_requirements.py` 會以 `--no-deps` 安裝 faster-whisper，避免裝進用不到的 PyAV。直接對 `requirements-subtitles.txt` 執行 `pip install -r` 會把 PyAV 與 CPU 版 onnxruntime 一起裝進來。
 
-使用真實模型的測試預設略過。把 `AUTO_AMV_TEST_MODELS` 指向放有 `yolox_nano.onnx`、`UVR-MDX-NET-Voc_FT.onnx` 與 `auto_lyrics/faster-whisper-base/` 的目錄即可執行。
+使用真實模型的測試預設略過。把 `AUTO_AMV_TEST_MODELS` 指向放有 `yolox_nano.onnx`、`UVR-MDX-NET-Voc_FT.onnx`、`auto_lyrics/faster-whisper-base/` 與 `model_catalog.json` 所列檔案的目錄即可執行。裝有 PyTorch 時測試 PyTorch 後端，否則測試 ONNX 後端。其餘測試以假模型執行。
 
 ## 可選模型
 
-開發與正式映像會安裝 ONNX Runtime GPU 版（CUDA 12），並把 `models/` 掛進容器。人物偵測使用 YOLOX-Nano，人聲分離使用 UVR-MDX-NET Voc FT，兩者都在第一次使用時下載到 `models/cache/auto_lyrics/` 並驗證 SHA-256。設定 `AUTO_AMV_MODEL_DOWNLOAD=false` 可關閉下載。開關沿用 `AUTO_AMV_ENABLE_YOLO` 與 `AUTO_AMV_ENABLE_DEMUCS`。只要 CPU 版時，以 `--build-arg AUTO_AMV_RUNTIME=cpu` 建置映像。模型來源與授權見 `packaging/licenses/README.md`。
+開發與正式映像會安裝 PyTorch 2.16 與 ONNX Runtime GPU 版 1.32，兩者共用 CUDA 13，需要 NVIDIA 驅動 580 以上，並把 `models/` 掛進容器。人物偵測使用 YOLOX-Nano，人聲分離使用 UVR-MDX-NET Voc FT，兩者都在第一次使用時下載到 `models/cache/auto_lyrics/` 並驗證 SHA-256。設定 `AUTO_AMV_MODEL_DOWNLOAD=false` 可關閉下載。開關沿用 `AUTO_AMV_ENABLE_YOLO` 與 `AUTO_AMV_ENABLE_DEMUCS`。只要 CPU 版時，以 `--build-arg AUTO_AMV_RUNTIME=cpu` 建置映像。模型來源與授權見 `packaging/licenses/README.md`。
 
-以下資源規則適用於 Docker 版。Compose 會把本機 NVIDIA GPU 交給後端。設定頁可關閉 GPU 運算，並指定 CPU 核心數；`0` 表示自動分配，最多 4 條處理緒。手動指定時依填入的核心數。開跑前會確認輸出磁碟至少剩餘 40 GB。成片寫出後會清掉渲染中間檔，只留重出字幕需要的畫面與字幕檔。細節見 [15 運行瓶頸與設備負載](15-runtime-load-plan.md)。GPU 記憶體不足或關閉 GPU 時改回 CPU。Beat This!、TransNetV2 與 SongFormer 仍是可選能力，缺少時分別降級到 librosa 拍點、直方圖切鏡與能量段落。後端重載後會接回尚未完成的排隊或處理中工作，並沿用已寫出的分析結果。
+以下資源規則適用於 Docker 版。Compose 會把本機 NVIDIA GPU 交給後端。設定頁可關閉 GPU 運算，並指定 CPU 核心數；`0` 表示自動分配，最多 4 條處理緒。手動指定時依填入的核心數。開跑前會確認輸出磁碟至少剩餘 40 GB。成片寫出後會清掉渲染中間檔，只留重出字幕需要的畫面與字幕檔。細節見 [15 運行瓶頸與設備負載](15-runtime-load-plan.md)。GPU 記憶體不足或關閉 GPU 時改回 CPU。SongFormer 只保留介面，歌曲段落仍由能量判斷。後端重載後會接回尚未完成的排隊或處理中工作，並沿用已寫出的分析結果。
 
 LLM 導演讀設定頁保存的 Key，或 `AUTO_AMV_LLM_API_KEY`、`OPENAI_API_KEY`。沒有 Key 時自動使用規則剪輯表。前端 E2E 見 [13 LLM、設定與前端驗收](13-llm-settings-frontend.md)。
 
-Ultralytics、Demucs、PyTorch、pykakasi、PyAV 與 mutagen 已替換或移除。從舊版更新後需以 `--build` 重建後端映像。替換步驟、測試標準與結果見 [20 桌面可執行版與自動更新規劃](20-desktop-distribution.md) 第 11.1 節。
+Ultralytics、Demucs、pykakasi、PyAV 與 mutagen 已替換或移除。從舊版更新後需以 `--build` 重建後端映像。替換步驟、測試標準與結果見 [20 桌面可執行版與自動更新規劃](20-desktop-distribution.md) 第 11.1 節。
+
+### 分析模型
+
+`v5.0.0` 起，文字檢查、拍點、場景偵測與鏡頭描述改用模型。設計與量測見 [23 分析加速與 PyTorch 模型化規劃](23-gpu-analysis-plan.md)。
+
+- `configs/default.yaml` 的 `features.text_detect`、`beat_this`、`transnet`、`semantic` 可設 `auto`、`on`、`off`，使用者在「設定 > 分析模型」調整。`auto` 的規則在 `core/model_features.py`。`/api/health` 的 `capabilities` 中這四項表示下一次分析是否會使用該模型。
+- 缺少權重或推論失敗時改回原本的規則式方法。原因經 `inference.note()` 寫入 `work/analysis_notes.json` 並顯示在介面上。
+- 各階段耗時記在 `work/runtime_profile.json`，共用解碼記為 `decode`。
+- 桌面版載入模型前以 `core/machine.py` 的 `can_load_model()` 檢查可用記憶體，不足時改走降級路徑。新增模型時把實測用量加進 `ANALYSIS_MODELS`。
+- 第一部影片的切鏡解碼會在音訊分析期間提前開始。`scenes` 階段只記等待的時間，這段成本有一部分反映在 `demucs` 與 `rhythm`。
+
+| 位置 | 內容 |
+|------|------|
+| `pipeline/inference.py` | 模型清單、下載與驗證、ONNX 後端、降級提示 |
+| `pipeline/torch_runtime.py` | PyTorch 後端。只有 GPU 版有 PyTorch，其他模組不要在頂層匯入 `torch` |
+| `pipeline/models/` | TransNetV2、Beat This!、SigLIP 2 的網路結構 |
+| `pipeline/frame_reader.py` | 以 FFmpeg 順序解碼，時間取自實際時間戳 |
+| `pipeline/video_analysis.py` | 一部影片的完整分析流程 |
+| `pipeline/text_detect.py`、`shot_model.py`、`beats.py` | 文字、切鏡與拍點的前後處理 |
+| `pipeline/semantic.py`、`embeddings.py` | 語意標籤、向量存取與選鏡分數 |
+| `packaging/models/` | 權重轉換與標籤表 |
+
+修改 `packaging/models/tags.py` 後執行 `build_tags.py` 更新 `semantic_tags.npz`。更換 SigLIP 權重時要改 `semantic.MODEL_ID`，舊向量才不會混用。選鏡權重在 `editing` 下以 `semantic_` 開頭的欄位。
 
 ## 桌面版
 
@@ -88,7 +111,7 @@ Ultralytics、Demucs、PyTorch、pykakasi、PyAV 與 mutagen 已替換或移除�
 | `desktop/relocate.py` | 資料夾搬移後改寫已存的路徑 |
 | `core/machine.py` | 依電腦環境計算資源上限並監看 |
 | `core/portable.py` | 子程序、隨附工具與跨平台檔案操作 |
-| `pipeline/inference.py` | ONNX Runtime、CUDA 與模型下載 |
+| `pipeline/inference.py`、`torch_runtime.py` | ONNX Runtime、PyTorch、CUDA 與模型下載 |
 
 ### 開發規則
 
@@ -103,7 +126,8 @@ Ultralytics、Demucs、PyTorch、pykakasi、PyAV 與 mutagen 已替換或移除�
 - 長時間運算定期呼叫 `check_cancelled()`。新增耗資源的背景工作時，比照 `jobs/worker.py` 使用 `guard.check_start()`、`guard.working()` 與 `guard_scope()`。
 - 新增平行運算或大型模型時，在 `core/machine.py` 加入上限。`active_guard()` 在 Docker 版為 `None`，此時維持原有行為。
 - 桌面版不讀環境變數與 `.env`。新增的 `Settings` 欄位若在桌面版需要不同的值，寫在 `desktop/launcher.py` 的 `build_settings()`。
-- 新增 ONNX 模型時以 `ModelSpec` 記錄來源與 SHA-256，並更新 `packaging/licenses/README.md`。要在安裝時一併下載的模型，也加進 `packaging/build_release.py` 的 `MODELS`。
+- 新增模型時以 `ModelSpec` 或 `pipeline/model_catalog.json` 記錄來源與 SHA-256，並更新 `packaging/licenses/README.md`。要在安裝時一併下載的模型，也加進 `packaging/build_release.py` 的模型清單。
+- 模型推論經 `inference.open_model()` 取得，用完呼叫 `close()`。CPU 版沒有 PyTorch，新模型要同時提供 ONNX 檔。
 - 相依套件必須提供 wheel。更換 FFmpeg、字型等外部元件時，使用固定版本的網址並更新 SHA-256。
 - 修改 `requirements*.txt` 後，在兩個平台執行 `build_release.py --relock` 並提交 `packaging/locks/`。更換 runtime 會讓使用者重新下載數百 MB 到數 GB。
 - 舊版讀不懂新的資料格式時，把 `desktop/updates.py` 的 `DATA_SCHEMA` 加一，並放在大版本。更新前只備份 `output/` 底下的 JSON 檔。
@@ -111,6 +135,7 @@ Ultralytics、Demucs、PyTorch、pykakasi、PyAV 與 mutagen 已替換或移除�
 - `components/`、`models/`、`userdata/` 不一定在啟動程式旁邊，一律經 `Layout` 取得。
 - 只有桌面版才有的介面，以 `isDesktop()` 判斷是否顯示。
 - 加入相依套件前確認授權，不引入在同一程序內載入的 GPL、AGPL 元件。
+- 加入模型前分別確認程式碼、權重與內部骨幹模型的授權，不採用非商業、僅限研究或未標示授權的項目。原則見 [23 分析加速與 PyTorch 模型化規劃](23-gpu-analysis-plan.md) 第 7 節。
 - 前端只連同源 API，不載入外部腳本、字型或圖片，否則會被桌面版的內容安全政策擋下。
 - Go 啟動程式只用標準函式庫，並以 `CGO_ENABLED=0` 建置。
 - 只供開發使用的啟動參數放在 `flags_dev.go`；視窗外殼中的開發用程式碼以 `// <dev-only>` 與 `// </dev-only>` 包住，發佈時會移除。

@@ -4,7 +4,7 @@
 
 在本機配置調整前，先不要建立 GCP 機器。
 
-本文的量測使用舊版的 Demucs 與 YOLO。兩者已改為 UVR MDX-Net 與 YOLOX，新的比較與桌面版的資源規則見 [20 桌面可執行版與自動更新規劃](20-desktop-distribution.md) 第 11 節。
+本文的量測使用舊版的 Demucs 與 YOLO。兩者已改為 UVR MDX-Net 與 YOLOX，新的比較與桌面版的資源規則見 [20 桌面可執行版與自動更新規劃](20-desktop-distribution.md) 第 11 節。`v5.0.0` 改用共用解碼與模型推論後，各階段耗時已大幅改變，新的量測見 [23 分析加速與 PyTorch 模型化規劃](23-gpu-analysis-plan.md) 第 11 節。PyTorch 最多使用 80% 顯存並保留 0.5 GB，不足時先減半批次再退回 CPU。桌面版在載入 TransNetV2、Beat This! 與 SigLIP 2 前檢查可用記憶體，放不下時該步驟改用原本的方法；提前解碼影片也只在記憶體有餘裕時進行。
 
 ## 1. 本機容量
 
