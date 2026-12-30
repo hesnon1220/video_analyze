@@ -203,9 +203,9 @@ def check_install(exe: Path, assets: Path, work: Path, runtime: str, version: st
 
 
 class Session:
-    def __init__(self, exe: Path, log: Path):
-        # The source is unreachable: an installed app must start without it.
-        self.proc = start(exe, log, "--source", "http://127.0.0.1:9")
+    def __init__(self, exe: Path, log: Path, source: str = "http://127.0.0.1:9"):
+        # By default the source is unreachable: an installed app must start without it.
+        self.proc = start(exe, log, "--source", source)
         line = self.proc.stdout.readline().strip()
         assert "/desktop/enter" in line, log.read_text("utf-8", "replace")[-2000:]
         self.host, _, rest = line.removeprefix("http://").partition("/")
@@ -237,7 +237,8 @@ class Session:
 def check_access(s: Session) -> None:
     print("access control")
     assert s.call("/api/session") == {"auth_required": True, "authenticated": False}
-    for path in ("/api/jobs", "/api/settings", "/api/desktop/storage", "/api/desktop/environment"):
+    for path in ("/api/jobs", "/api/settings", "/api/desktop/storage", "/api/desktop/environment",
+                 "/api/desktop/updates"):
         assert s.request(path)[0] == 401, path
     assert s.request("/api/jobs", headers={"Authorization": "Bearer wrong"})[0] == 401
     assert s.request("/api/login", {"token": "wrong"})[0] == 401
@@ -267,9 +268,9 @@ def check_startup(s: Session, exe: Path, version: str) -> None:
     environment = s.call("/api/desktop/environment")
     assert not environment.get("problems"), environment["problems"]
     assert s.call("/api/desktop/storage")["can_change"]
-    assert not s.call("/api/error-reports")["configured"], "error reporting is on"
+    assert not s.call("/api/error-reports")["configured"], "error reporting is built into the launcher"
     assert b'name="autoamv-desktop"' in s.call("/")
-    ok(f"version {version}, components healthy, error reporting off")
+    ok(f"version {version}, components healthy, no built-in report address")
     code, _ = run(exe)
     assert code == 1 and s.proc.poll() is None
     ok("second instance refused")
@@ -301,6 +302,49 @@ def check_llm(s: Session) -> None:
     assert not s.call("/api/health")["capabilities"]["llm"]
     ok("reset disables LLM")
     server.shutdown()
+
+
+def check_window(home: Path, version: str) -> None:
+    """Electron must load the window code that ships with the application."""
+    current = json.loads((home / "state" / "current.json").read_text())
+    shell = home / "components" / "tools" / current["tools"] / "shell"
+    assert (shell / "resources" / "default_app.asar").is_file(), "Electron cannot start without its resources"
+    if WINDOWS:
+        # Without an address the window code exits with 2 before opening anything.
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("AUTOAMV_", "ELECTRON_"))}
+        done = subprocess.run([str(shell / "electron.exe"), str(home / "components" / "app" / version / "shell")],
+                              env=env, capture_output=True, timeout=60, stdin=subprocess.DEVNULL)
+        assert done.returncode == 2, f"window code did not load: exit {done.returncode}"
+    ok("window code can be loaded")
+
+
+def check_updates(exe: Path, work: Path, manifest: dict) -> None:
+    print("updates")
+    version = manifest["version"]
+    entry = manifest["launchers"][PLATFORM]
+    assert hashlib.sha256(exe.read_bytes()).hexdigest() == entry["sha256"], "launcher differs from the manifest"
+    done = subprocess.run([str(exe), "--version"], capture_output=True, text=True, timeout=30,
+                          stdin=subprocess.DEVNULL)
+    assert done.stdout.strip() == entry["version"], done.stdout
+    assert (exe.parent / "components" / "app" / version / "shell" / "package.json").is_file()
+    ok(f"launcher {entry['version']} matches the manifest")
+    check_window(exe.parent, version)
+
+    s = Session(exe, work / "run.log", f"http://127.0.0.1:9/v{version}")
+    try:
+        s.cookie = s.request(s.entry)[2].getheader("Set-Cookie").split(";")[0]
+        deadline = time.time() + 60
+        while (status := s.call("/api/desktop/updates"))["state"] == "checking":
+            assert time.time() < deadline, status
+            time.sleep(0.5)
+        assert status["supported"] and status["current"] == version and status["mode"] == "auto", status
+        assert status["state"] == "error" and s.proc.poll() is None, status
+        assert s.request("/api/desktop/updates/apply", {})[0] == 409
+        assert s.call("/api/desktop/updates/mode", {"mode": "notify"})["mode"] == "notify"
+        s.call("/api/desktop/updates/mode", {"mode": "auto"})
+        ok("update checks run and an unreachable source is harmless")
+    finally:
+        stop(s.proc)
 
 
 def serve_llm():
@@ -342,6 +386,7 @@ def main() -> None:
         ok("session ends with the app")
     finally:
         stop(again.proc)
+    check_updates(exe, work, manifest)
     print("RELEASE CHECK OK")
 
 

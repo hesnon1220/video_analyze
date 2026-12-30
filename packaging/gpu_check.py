@@ -14,7 +14,8 @@ from pathlib import Path
 
 def main() -> int:
     home, video, audio = (Path(a).resolve() for a in sys.argv[1:4])
-    sys.path.insert(0, str(next((home / "components" / "app").iterdir()) / "main" / "src"))
+    app = json.loads((home / "state" / "current.json").read_text(encoding="utf-8"))["app"]
+    sys.path.insert(0, str(home / "components" / "app" / app / "main" / "src"))
     from auto_amv.desktop import launcher
 
     layout = launcher.load_layout(home)

@@ -57,7 +57,7 @@ def start(home: Path, log) -> Client:
     client = Client.__new__(Client)
     exe = home / ("AutoAMV.exe" if WINDOWS else "autoamv")
     began = time.time()
-    client.proc = subprocess.Popen([str(exe), "--headless", "--cpu-threads", "2"], stdout=subprocess.PIPE,
+    client.proc = subprocess.Popen([str(exe), "--headless", "--source", "http://127.0.0.1:9", "--cpu-threads", "2"], stdout=subprocess.PIPE,
                                    stderr=log, stdin=subprocess.DEVNULL, text=True)
     line = client.proc.stdout.readline().strip()
     if "/desktop/enter" not in line:

@@ -21,7 +21,8 @@ WINDOWS = sys.platform == "win32"
 def start_command(home: Path, python: Path, boot: Path) -> list[str]:
     native = home / ("AutoAMV.exe" if WINDOWS else "autoamv")
     if native.is_file() and native.read_bytes()[:2] != b"#!":
-        return [str(native)]
+        # A flat local source keeps a release launcher from updating itself during the test.
+        return [str(native), "--source", "http://127.0.0.1:9"]
     return [str(python), "-I", "-B", "-X", "utf8", str(boot)]
 
 

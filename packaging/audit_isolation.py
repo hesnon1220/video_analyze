@@ -6,6 +6,7 @@ Run with the bundled Python:
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import struct
 import subprocess
@@ -106,7 +107,7 @@ def inside(path: str, root: Path) -> bool:
 
 def main() -> int:
     home, audio = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
-    app = next((home / "components" / "app").iterdir())
+    app = home / "components" / "app" / json.loads((home / "state" / "current.json").read_text(encoding="utf-8"))["app"]
     sys.path.insert(0, str(app / "main" / "src"))
     from auto_amv.desktop import launcher
 
