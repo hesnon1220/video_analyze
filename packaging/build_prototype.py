@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -56,6 +57,12 @@ MODELS = {
 }
 VC_RUNTIME = ("msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "msvcp140_atomic_wait.dll",
               "msvcp140_codecvt_ids.dll", "vcruntime140.dll", "vcruntime140_1.dll", "concrt140.dll")
+# Microsoft Visual C++ Redistributable 14.52.37025. The installer is never run; DLLs are unpacked from it.
+VC_REDIST = ("https://download.visualstudio.microsoft.com/download/pr/c5d455ba-0384-409f-a5c4-c8faba4b0205/"
+             "7ACA0477C32519E54D888102ECF02495C8C05F83D61858A73BF75958DDC29835/VC_redist.x64.exe",
+             "7aca0477c32519e54d888102ecf02495c8c05f83d61858a73bf75958ddc29835")
+if WINDOWS:
+    SOURCES["vcredist"] = VC_REDIST
 SKIP = shutil.ignore_patterns("__pycache__", "*.pyc", ".cache")
 
 
@@ -128,6 +135,37 @@ def requirements(main: Path, gpu: bool) -> list[str]:
     return wanted
 
 
+def vc_runtime(cache: Path) -> dict[str, bytes]:
+    """Unpack the DLLs from Microsoft's installer the same way the launcher does."""
+    data = fetch(cache, "vcredist").read_bytes()
+    expand = str(Path(os.environ["SYSTEMROOT"]) / "System32" / "expand.exe")
+    with tempfile.TemporaryDirectory(dir=cache) as temp:
+        work = Path(temp)
+
+        def unpack(cab: str, pattern: str, into: str) -> Path:
+            (work / into).mkdir()
+            subprocess.run([expand, f"-F:{pattern}", cab, into], cwd=work, capture_output=True)
+            return work / into
+
+        at, count = 0, 0
+        while (at := data.find(b"MSCF\0\0\0\0", at)) >= 0 and len(data) - at >= 36:
+            size = struct.unpack_from("<I", data, at + 8)[0]
+            if size < 36 or size > len(data) - at or data[at + 24:at + 26] != b"\x03\x01":
+                at += 8
+                continue
+            (work / f"o{count}.cab").write_bytes(data[at:at + size])
+            at += size
+            for inner in sorted(unpack(f"o{count}.cab", "*", f"o{count}").iterdir()):
+                with inner.open("rb") as handle:
+                    if handle.read(8) != b"MSCF\0\0\0\0":
+                        continue
+                found = unpack(f"o{count}\\{inner.name}", "*.dll_amd64", f"i{count}-{inner.name}")
+                if (found / f"{VC_RUNTIME[0]}_amd64").is_file():
+                    return {name: (found / f"{name}_amd64").read_bytes() for name in VC_RUNTIME}
+            count += 1
+    raise SystemExit("Visual C++ runtime not found in the redistributable")
+
+
 def build_runtime(cache: Path, main: Path, runtime: Path, gpu: bool) -> None:
     done = runtime / ".complete"
     if done.exists() and done.read_bytes() == b"ok":
@@ -137,10 +175,8 @@ def build_runtime(cache: Path, main: Path, runtime: Path, gpu: bool) -> None:
         extract(fetch(cache, "python"), Path(temp))
         os.replace(Path(temp) / "python", runtime)
     if WINDOWS:
-        system = Path(os.environ["SYSTEMROOT"]) / "System32"
-        for name in VC_RUNTIME:
-            if (system / name).is_file():
-                shutil.copyfile(system / name, runtime / name)
+        for name, body in vc_runtime(cache).items():
+            (runtime / name).write_bytes(body)
 
     wanted = requirements(main, gpu)
     whisper = [item for item in wanted if item.startswith("faster-whisper")]
@@ -192,13 +228,28 @@ def write_sources(notices: Path) -> None:
           "The FFmpeg license is in components/tools/*/ffmpeg/LICENSE.txt.\n"
           f"Python: {SOURCES['python'][0]}\nElectron: {SOURCES['electron'][0]}\n"
           "Electron and Chromium licenses are in components/tools/*/shell/.\n"
-          "Python package licenses are in each *.dist-info folder under components/runtime/.\n")
+          "Python package licenses are in each *.dist-info folder under components/runtime/.\n"
+          + (f"Microsoft Visual C++ Redistributable: {VC_REDIST[0]}\n"
+             "License terms: https://aka.ms/VCRedistLicense\n" if WINDOWS else ""))
 
 
-def build_app(main: Path, frontend: Path, app: Path, runtime: Path) -> None:
+def stamp_version(app: Path, version: str) -> None:
+    """Write the release version into the packaged copy, leaving the source tree alone."""
+    for name, pattern, new in (("src/auto_amv/__init__.py", r'(?m)^__version__ = ".+?"', f'__version__ = "{version}"'),
+                               ("configs/default.yaml", r"(?m)^  version: .*$", f'  version: "{version}"')):
+        path = app / "main" / name
+        text, count = re.subn(pattern, new, path.read_text(encoding="utf-8"), count=1)
+        if not count:
+            raise SystemExit(f"no version found in {name}")
+        write(path, text)
+
+
+def build_app(main: Path, frontend: Path, app: Path, runtime: Path, version: str = "") -> None:
     shutil.rmtree(app, ignore_errors=True)
     shutil.copytree(main / "src", app / "main" / "src", ignore=SKIP)
     shutil.copytree(main / "configs", app / "main" / "configs")
+    if version:
+        stamp_version(app, version)
     shutil.copytree(frontend, app / "frontend")
     shutil.copytree(HERE / "licenses", app / "THIRD_PARTY_NOTICES")
     write_sources(app / "THIRD_PARTY_NOTICES")
@@ -214,7 +265,7 @@ def build_app(main: Path, frontend: Path, app: Path, runtime: Path) -> None:
           "from auto_amv.desktop.launcher import main\n\n"
           "sys.exit(main(['--home', str(here.parents[2]), *sys.argv[1:]]))\n")
     subprocess.run([str(python_exe(runtime)), "-I", "-m", "compileall", "-q",
-                    "--invalidation-mode", "unchecked-hash", str(app / "main" / "src")], check=True)
+                    "--invalidation-mode", "unchecked-hash", "-s", str(app), str(app / "main" / "src")], check=True)
 
 
 def build_models(source: Path, target: Path) -> None:

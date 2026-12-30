@@ -135,6 +135,7 @@ app.whenReady().then(async () => {
   }, 2000).unref();
 
   await win.loadURL(url + "/");
+  // <dev-only> Removed from release builds.
   const selftest = process.argv.find((arg) => arg.startsWith("--selftest="));
   if (selftest) {
     require(selftest.slice("--selftest=".length))({ app, win, url }).catch((error) => {
@@ -142,6 +143,7 @@ app.whenReady().then(async () => {
       app.exit(1);
     });
   }
+  // </dev-only>
 });
 
 app.on("window-all-closed", () => app.quit());

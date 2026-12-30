@@ -1,19 +1,20 @@
 """Create an online release: a tiny download for users and a manifest for the launcher.
 
-python packaging/build_release.py --out <dir> --cache <dir> --frontend <dist> --launcher <exe> [--runtime cpu cuda]
+python packaging/build_release.py --out <dir> --cache <dir> --frontend <dist> --launcher <exe> [--tag v4.0.0] [--runtime cpu cuda]
 
 Run it on the target platform. <out>/download holds what users receive. <out>/server holds what
 the release host serves: the application, a few small files and manifest.json. Python, packages,
 FFmpeg, Electron, fonts and models are fetched by the launcher from their publishers.
+Files in <out>/server sit side by side because GitHub release assets cannot have folders.
 """
 from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 import hashlib
 import io
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -30,7 +31,9 @@ import build_prototype as proto  # noqa: E402
 from pack_components import pack  # noqa: E402
 
 PLATFORM = "windows-x64" if proto.WINDOWS else "linux-x64"
-MIN_LAUNCHER = "1.1.0"
+MIN_LAUNCHER = "1.3.0"
+TAG = re.compile(r"v(\d+\.\d+\.\d+(?:-([0-9A-Za-z]+)(?:\.[0-9A-Za-z]+)*)?)")
+REPO_SLUG = "hesnon1220/video_analyze"
 NOTO = "https://raw.githubusercontent.com/notofonts/noto-cjk/"
 WHISPER = "https://huggingface.co/Systran/faster-whisper-base/resolve/ebe41f70d5b6dfa9166e2c581c45c9c0cfc57b66/"
 
@@ -153,8 +156,7 @@ def hosted(server: Path, name: str, content: dict[str, bytes]) -> tuple[dict, in
             z.writestr(info, content[path])
     body = buffer.getvalue()
     digest = hashlib.sha256(body).hexdigest()
-    rel = f"{PLATFORM}/extra/{name}-{digest[:12]}.zip"
-    (server / rel).parent.mkdir(parents=True, exist_ok=True)
+    rel = f"{PLATFORM}-{name}-{digest[:12]}.zip"
     (server / rel).write_bytes(body)
     return {"url": rel, "sha256": digest, "size": len(body), "format": "zip"}, sum(map(len, content.values()))
 
@@ -185,7 +187,7 @@ def resolve_wheels(python: Path, main: Path, gpu: bool, work: Path) -> list[tupl
     return sorted(found.items())
 
 
-def runtime_component(kind, python, main, cache, server, work, known) -> dict:
+def runtime_component(kind, python, main, cache, work, known) -> dict:
     items = [upstream(cache, "python")]
     items[0][0]["strip"] = 1
     wheels = resolve_wheels(python, main, kind == "cuda", work)
@@ -201,27 +203,44 @@ def runtime_component(kind, python, main, cache, server, work, known) -> dict:
                                 "onnxruntime/capi/libonnxruntime_providers_tensorrt"]
         items.append((entry, installed))
     if proto.WINDOWS:
-        system = Path(os.environ["SYSTEMROOT"]) / "System32"
-        dlls = {n: (system / n).read_bytes() for n in proto.VC_RUNTIME if (system / n).is_file()}
-        items.append(hosted(server, "vcruntime", dlls))
+        url, digest = proto.VC_REDIST
+        entry = {"url": url, "sha256": digest, "size": proto.fetch(cache, "vcredist").stat().st_size,
+                 "format": "vcredist", "include": list(proto.VC_RUNTIME)}
+        items.append((entry, sum(map(len, proto.vc_runtime(cache).values()))))
     return component(f"runtime-{kind}", kind, items, compile=True)
 
 
-def tools_component(cache: Path, server: Path) -> dict:
+def shell_code(dev: bool) -> dict[str, bytes]:
+    code = {}
+    for p in (proto.HERE / "shell").iterdir():
+        text = p.read_text(encoding="utf-8")
+        if not dev:
+            text = re.sub(r"[ \t]*// <dev-only>.*?// </dev-only>\n", "", text, flags=re.S)
+            if "selftest" in text:
+                raise SystemExit(f"development code left in {p.name}")
+        code[f"shell/resources/app/{p.name}"] = text.encode()
+    return code
+
+
+def tools_component(cache: Path, server: Path, dev: bool = False) -> dict:
     keep = ["bin/", "LICENSE.txt"] if proto.WINDOWS else ["bin/", "lib/", "LICENSE.txt"]
     ffmpeg = upstream(cache, "ffmpeg", dest="ffmpeg", strip=1, include=keep,
                       exclude=["bin/ffplay", "lib/pkgconfig/"])
     shell = upstream(cache, "electron", dest="shell", exclude=["resources/default_app.asar"])
-    code = {f"shell/resources/app/{p.name}": p.read_bytes() for p in (proto.HERE / "shell").iterdir()}
+    code = shell_code(dev)
     return component("tools", "tools", [ffmpeg, shell, *[(d, d["size"]) for d in files(FONTS)],
                                         hosted(server, "shell", code)])
 
 
-def user_download(out: Path, launcher: Path) -> Path:
+def user_download(out: Path, launcher: Path, version: str) -> Path:
     """The only file users download: the launcher and two text files."""
     start = "AutoAMV.exe" if proto.WINDOWS else "autoamv"
     newline = "\r\n" if proto.WINDOWS else "\n"
-    readme = (f"自動剪歌姬\n\n執行 {start}。第一次開啟時可選擇檔案存放位置，之後會自動從網路下載所需元件。\n"
+    note = ("若 Windows 顯示「Windows 已保護您的電腦」，請按「其他資訊」再按「仍要執行」。\n"
+            "首次安裝會從 Microsoft 下載 Visual C++ 執行階段元件，授權條款：https://aka.ms/VCRedistLicense\n"
+            if proto.WINDOWS else "")
+    readme = (f"自動剪歌姬 {version}\n\n請先解壓縮到可寫入的資料夾。\n"
+              f"執行 {start}。第一次開啟時可選擇檔案存放位置，之後會自動從網路下載所需元件。\n{note}"
               "日後可在「設定 > 存放位置」變更。\n"
               f"命令列可加上 --storage <資料夾> 指定位置。\n"
               "若此版本已設定錯誤回報，發生錯誤時會自動把錯誤內容傳給維護者，可在「設定 > 錯誤回報」關閉。\n\n"
@@ -247,48 +266,116 @@ def user_download(out: Path, launcher: Path) -> Path:
     return target
 
 
+def git(*args: str) -> str:
+    try:
+        done = subprocess.run(["git", "-c", "safe.directory=*", "-C", str(proto.REPO), *args],
+                              capture_output=True, text=True)
+    except OSError:
+        return ""
+    return done.stdout.strip() if done.returncode == 0 else ""
+
+
+def release_version(tag: str, main: Path) -> tuple[str, str]:
+    """Version and channel from the tag, or from the tag on HEAD. Untagged builds use the source version."""
+    if not tag:
+        tag = next((t for t in git("tag", "--points-at", "HEAD", "--sort=-v:refname").split() if TAG.fullmatch(t)), "")
+    if not tag:
+        init = (main / "src" / "auto_amv" / "__init__.py").read_text(encoding="utf-8")
+        return re.search(r'__version__ = "(.+?)"', init).group(1), "stable"
+    found = TAG.fullmatch(tag)
+    if not found or len(found.group(1)) > 40:
+        raise SystemExit(f"tag must look like v4.0.0 or v4.0.0-alpha.2: {tag}")
+    return found.group(1), found.group(2) or "stable"
+
+
+def check_launcher(launcher: Path, tag: str, repo: str) -> None:
+    """Refuse to publish a launcher that would look for another release or trust another key."""
+    body = launcher.read_bytes()
+    source = f"https://github.com/{repo}/releases/download/{tag}".encode()
+    if source not in body:
+        raise SystemExit(f"{launcher} was not built with AUTOAMV_RELEASE={tag}")
+    for key in public_keys():
+        if key.encode() not in body:
+            raise SystemExit(f"{launcher} does not trust every key in release-keys.txt")
+
+
+def public_keys() -> list[str]:
+    lines = (proto.HERE / "release-keys.txt").read_text(encoding="utf-8").splitlines()
+    return [line.strip() for line in lines if line.strip() and not line.startswith("#")]
+
+
+def app_component(app: Path, server: Path, version: str, work: Path) -> dict:
+    built = pack(app, work, "app", version, PLATFORM, 512 << 20)
+    flat = []
+    for part in built["parts"]:
+        name = f"{PLATFORM}-{Path(part).name}"
+        if len(built["parts"]) == 1:
+            name = name.removesuffix(".000")
+        shutil.move(work / part, server / name)
+        flat.append(name)
+    return {**built, "parts": flat}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     for name in ("out", "cache", "frontend", "launcher"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--main", type=Path, default=proto.REPO / "main")
     parser.add_argument("--runtime", nargs="+", choices=["cpu", "cuda"], default=["cpu", "cuda"])
+    parser.add_argument("--tag", default="", help="release tag such as v4.0.0; defaults to the tag on HEAD")
+    parser.add_argument("--commit", default="", help="source commit, when git is unavailable")
+    parser.add_argument("--repo", default=REPO_SLUG, help="GitHub owner/name that hosts the release")
+    parser.add_argument("--dev", action="store_true",
+                        help="accept a development launcher and keep the window self-test")
     args = parser.parse_args()
     proto.use_certifi()
+    version, channel = release_version(args.tag, args.main)
+    if not args.dev:
+        if not args.tag:
+            raise SystemExit("pass --tag for a release, or --dev for a local test build")
+        check_launcher(args.launcher, args.tag, args.repo)
     out, cache = args.out.resolve(), args.cache.resolve()
     server = out / "server"
     server.mkdir(parents=True, exist_ok=True)
     cache.mkdir(parents=True, exist_ok=True)
     sizes = cache / "wheel-sizes.json"
     known = json.loads(sizes.read_text()) if sizes.is_file() else {}
-    init = (args.main / "src" / "auto_amv" / "__init__.py").read_text(encoding="utf-8")
-    version = re.search(r'__version__ = "(.+?)"', init).group(1)
-
-    with tempfile.TemporaryDirectory(dir=cache) as temp:
-        work = Path(temp)
-        proto.extract(proto.fetch(cache, "python"), work)
-        python = proto.python_exe(work / "python")
-        proto.build_app(args.main, args.frontend, work / "app", work / "python")
-        shutil.rmtree(server / PLATFORM, ignore_errors=True)
-        built = [pack(work / "app", server, "app", version, PLATFORM, 512 << 20), tools_component(cache, server),
-                 component("models", "base", [(d, d["size"]) for d in files(MODELS)], platform="any")]
-        try:
-            for kind in args.runtime:
-                built.append(runtime_component(kind, python, args.main, cache, server, work, known))
-        finally:
-            sizes.write_text(json.dumps(known))
+    commit = args.commit or git("rev-parse", "HEAD")
 
     manifest_path = server / "manifest.json"
     kept = []
     if manifest_path.is_file():
         old = json.loads(manifest_path.read_text(encoding="utf-8"))
         kept = [c for c in old["components"] if c["platform"] not in (PLATFORM, "any")]
-    manifest = {"version": version, "channel": "stable", "min_launcher": MIN_LAUNCHER, "components": kept + built}
-    manifest_path.write_text(json.dumps(manifest, indent=1), encoding="utf-8")
+        if kept and (old["version"] != version or old.get("commit", "") != commit):
+            raise SystemExit(f"{manifest_path} holds another release; use an empty --out")
+
+    with tempfile.TemporaryDirectory(dir=cache) as temp:
+        work = Path(temp)
+        proto.extract(proto.fetch(cache, "python"), work)
+        python = proto.python_exe(work / "python")
+        proto.build_app(args.main, args.frontend, work / "app", work / "python", version)
+        (server / "manifest.json.sig").unlink(missing_ok=True)
+        shutil.rmtree(server / PLATFORM, ignore_errors=True)
+        for stale in server.glob(f"{PLATFORM}-*"):
+            stale.unlink()
+        built = [app_component(work / "app", server, version, work / "packed"),
+                 tools_component(cache, server, args.dev),
+                 component("models", "base", [(d, d["size"]) for d in files(MODELS)], platform="any")]
+        try:
+            for kind in args.runtime:
+                built.append(runtime_component(kind, python, args.main, cache, work, known))
+        finally:
+            sizes.write_text(json.dumps(known))
+
+    manifest = {"version": version, "channel": channel, "commit": commit,
+                "published_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "min_launcher": MIN_LAUNCHER, "components": kept + built}
+    manifest_path.write_bytes(json.dumps(manifest, indent=1).encode())
     for c in built:
         own = c["size"] if "parts" in c else sum(d["size"] for d in c["downloads"] if "://" not in d["url"])
         print(f"{c['name']}: {c['size'] >> 20} MiB download, {own / 2**20:.1f} MiB from the release host")
-    print("built", user_download(out, args.launcher))
+    print("built", user_download(out, args.launcher, version))
 
 
 if __name__ == "__main__":
