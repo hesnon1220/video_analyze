@@ -50,6 +50,11 @@ class Layout:
     def shell(self) -> Path:
         return self.tools / "shell" / ("electron.exe" if IS_WINDOWS else "electron")
 
+    def shell_command(self) -> list[str]:
+        """Releases keep the window code with the application; older packages keep it beside Electron."""
+        code = self.app / "shell"
+        return [str(self.shell), str(code)] if (code / "package.json").is_file() else [str(self.shell)]
+
 
 def _read_state(path: Path) -> dict:
     try:
@@ -262,6 +267,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--launcher", type=Path, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--folder-picker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--report-url", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--updates", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--trial", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     extra = [f"--selftest={args.selftest.resolve()}"] if args.selftest else []
 
@@ -281,11 +288,31 @@ def main(argv: Optional[list[str]] = None) -> int:
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), lambda *_: stop.set())
     window = None
+    committed = threading.Event()
+    report_lock = threading.Lock()
+    report = {"url": args.report_url, "live": False}
+
+    def follow_reports(url: Optional[str] = None) -> None:
+        """The launcher may learn a new report address before or after startup."""
+        with report_lock:
+            if url is None:
+                report["live"] = True
+            else:
+                report["url"] = url
+            if report["live"]:
+                from auto_amv.core import error_report
+
+                error_report.retarget(report["url"])
 
     def listen(lifeline) -> None:
         """The launcher holds this pipe open; its end means the launcher is gone."""
         for line in lifeline:
-            if line.strip() == "focus" and window is not None and window.poll() is None:
+            line = line.strip()
+            if line == "commit":
+                committed.set()
+            elif line.split(" ")[0] == "report" and args.updates:
+                follow_reports(line[7:].strip())
+            elif line == "focus" and window is not None and window.poll() is None:
                 try:
                     window.stdin.write(b"focus\n")
                     window.stdin.flush()
@@ -329,7 +356,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     from auto_amv.desktop import web
 
     settings = build_settings(layout, port, token, args.min_free_gb, 0)
-    if args.supervised and args.report_url:
+    if args.supervised and (args.report_url or args.updates):
         from auto_amv.core import error_report
 
         settings.error_report_url = args.report_url
@@ -345,8 +372,14 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     storage.current = storage.Storage(layout, args.launcher if args.supervised else None, host, request_restart,
                                       picker=args.folder_picker, headless=args.headless)
+    from auto_amv.desktop import updates
+
+    updates.current = updates.Updates(layout.home, args.supervised and args.updates, request_restart, args.headless)
     ticket = web.issue_ticket() if args.headless else ""
     from auto_amv.api.app import app
+
+    if args.supervised and args.updates:
+        follow_reports()
 
     server = uvicorn.Server(uvicorn.Config(app, log_config=None, access_log=False, proxy_headers=False,
                                            timeout_graceful_shutdown=3, lifespan="off"))
@@ -357,13 +390,25 @@ def main(argv: Optional[list[str]] = None) -> int:
             return 1
         time.sleep(0.05)
 
+    if args.supervised and args.trial:
+        # Nobody uses this release until the launcher has confirmed the switch.
+        try:
+            updates.self_check(url, token)
+        except Exception as exc:
+            print(f"UpdateCheckError: {type(exc).__name__} {exc}", file=sys.stderr, flush=True)
+            os._exit(1)
+        print(f"{updates.CONTROL}ready {url}", flush=True)
+        while not committed.wait(0.1):
+            if stop.is_set():
+                os._exit(0)
+
     code = 0
     if args.headless:
         print(f"{url}/desktop/enter?token={ticket}", flush=True)
     else:
         # Outside the backend's group, so browsers it opens outlive the application.
         detach = {"creationflags": 0x01000000} if IS_WINDOWS else {"start_new_session": True}
-        window = subprocess.Popen([str(layout.shell), *extra], env=shell_environment(layout, host, url, token),
+        window = subprocess.Popen([*layout.shell_command(), *extra], env=shell_environment(layout, host, url, token),
                                   cwd=str(layout.userdata), stdin=subprocess.PIPE, **detach)
     while not stop.wait(0.3):
         if not thread.is_alive():

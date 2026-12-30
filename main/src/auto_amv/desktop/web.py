@@ -161,6 +161,34 @@ def _mount_storage(app: FastAPI, busy: Callable[[], bool]) -> None:
         return call(lambda s: s.move(body.path, busy))
 
 
+class UpdateMode(BaseModel):
+    mode: str = Field(max_length=20)
+
+
+def _mount_updates(app: FastAPI, busy: Callable[[], bool]) -> None:
+    from auto_amv.desktop import updates
+
+    def call(action):
+        if updates.current is None:
+            raise HTTPException(status_code=404, detail="Not Found")
+        try:
+            return action(updates.current)
+        except updates.UpdateError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.get("/api/desktop/updates")
+    def update_status():
+        return call(lambda u: u.status(busy))
+
+    @app.post("/api/desktop/updates/mode")
+    def update_mode(body: UpdateMode):
+        return call(lambda u: u.set_mode(body.mode))
+
+    @app.post("/api/desktop/updates/{action}")
+    def update_action(action: str):
+        return call(lambda u: u.act(action, busy))
+
+
 def mount_frontend(app: FastAPI, settings: Settings, busy: Callable[[], bool] = lambda: False) -> None:
     root = Path(settings.frontend_dir).resolve()
     index = root / "index.html"
@@ -178,6 +206,7 @@ def mount_frontend(app: FastAPI, settings: Settings, busy: Callable[[], bool] = 
             return preflight.report()
 
         _mount_storage(app, busy)
+        _mount_updates(app, busy)
 
     if settings.is_desktop and settings.access_token:
         @app.get(ENTER_PATH, include_in_schema=False)
