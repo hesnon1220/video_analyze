@@ -21,6 +21,7 @@ from starlette.datastructures import UploadFile
 
 from auto_amv.core.portable import replace_file, run_process as run_tool
 from auto_amv.api import review
+from auto_amv.api.analysis import load_analysis_notes, scene_tags
 from auto_amv.api.uploads import save_upload
 from auto_amv.core.exports import film_mime
 from auto_amv.core.media_types import AUDIO_EXTENSIONS, LYRICS_EXTENSIONS, VIDEO_EXTENSIONS
@@ -211,6 +212,7 @@ def create_router(service: ProjectService) -> APIRouter:
                         "parts": deepcopy(override.get("parts") or []),
                         "note": override.get("note") or "",
                         "caption": str(scene.get("caption") or ""),
+                        "tags": scene_tags(scene),
                         "shot_scale": str(scene.get("shot_scale") or ""),
                         "character_score": float(scene.get("character_score") or 0.0),
                         "used": indexes,
@@ -231,6 +233,7 @@ def create_router(service: ProjectService) -> APIRouter:
                 "pending": edit.materials_pending(directory),
                 "materials": result,
                 "affected_clips": sorted(set(affected_clips)),
+                "notes": load_analysis_notes(directory / "work"),
             }
         )
 
@@ -719,11 +722,31 @@ def create_router(service: ProjectService) -> APIRouter:
         project["status_explicit"] = False
         return updated
 
+    def catch_up_lyrics(project_id: str, payload: dict[str, Any], request: Request) -> None:
+        """Encode edited lyrics before replanning, without holding the lock during inference."""
+        from auto_amv.pipeline import embeddings
+
+        try:
+            with LOCK:
+                _, job, directory = editable_context(project_id, payload, request)
+                work = directory / "work"
+                if not (work / embeddings.FOLDER).is_dir():
+                    return
+                lyrics = review.load_lyrics(directory)
+                if not embeddings.lyrics_pending(work, lyrics):
+                    return
+                videos = review.load_raw_videos(directory)
+            config, _ = service.worker._job_config(job)
+        except Exception:
+            return  # The locked section reports the actual problem.
+        embeddings.catch_up_lyrics(work, videos, lyrics, config, download=False)
+
     @router.post("/{project_id}/replan")
     async def replan(project_id: str, request: Request):
         payload = await body_of(request, optional=True)
 
         def run():
+            catch_up_lyrics(project_id, payload, request)
             with LOCK:
                 project, job, directory = editable_context(project_id, payload, request)
                 mode = payload.get("mode") or "cuts"
@@ -791,6 +814,8 @@ def create_router(service: ProjectService) -> APIRouter:
         payload = await body_of(request, optional=True)
 
         def run():
+            if payload.get("apply_pending"):
+                catch_up_lyrics(project_id, payload, request)
             with LOCK:
                 project, job, directory = editable_context(project_id, payload, request)
                 cuts = edit.get_cuts(directory, persist=False)

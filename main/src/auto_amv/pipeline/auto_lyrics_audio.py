@@ -281,6 +281,10 @@ class Recognizer:
         self.model = None
         self.device = "cpu"
         self.path: Path | None = None
+        # CTranslate2 needs CUDA 12. The CUDA 13 runtime recognizes speech on the CPU at full precision.
+        self.full_precision = inference.cuda_major() >= 13
+        if self.full_precision:
+            self.gpu = False
 
     def _load(self, device: str):
         _ensure_whisper_importable()
@@ -290,7 +294,8 @@ class Recognizer:
         self.check()
         name, path = resolve_model(self.config, self.options)
         if machine.active_guard() is not None:
-            fitted = machine.fit_speech_model(name, device, inference.cuda_free_memory() if device == "cuda" else None)
+            fitted = machine.fit_speech_model(name, "cpu-float32" if self.full_precision else device,
+                                              inference.cuda_free_memory() if device == "cuda" else None)
             if fitted != name:
                 self.warn(f"記憶體不足以執行 {name} 語音模型，已改用 {fitted}")
                 name, path = resolve_model(self.config, {**self.options, "asr_model": fitted})
@@ -324,7 +329,7 @@ class Recognizer:
                 _models[key] = WhisperModel(
                     str(path),
                     device=device,
-                    compute_type="float16" if device == "cuda" else "int8",
+                    compute_type="float16" if device == "cuda" else "float32" if self.full_precision else "int8",
                     cpu_threads=max(0, self.threads),
                     local_files_only=True,
                 )

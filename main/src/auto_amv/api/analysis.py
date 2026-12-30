@@ -4,6 +4,25 @@ import json
 from pathlib import Path
 from typing import Any, Optional
 
+from auto_amv.core.project_io import public_data
+
+
+def load_analysis_notes(work_dir: Path) -> list[str]:
+    """Notices the pipeline left for the user, such as a model falling back to the CPU."""
+    notes = _text_list(_read_json(work_dir / "analysis_notes.json"), limit=50, length=300)
+    return public_data(notes)
+
+
+def scene_tags(scene: dict[str, Any]) -> list[str]:
+    return _text_list(scene.get("tags"), limit=20, length=40)
+
+
+def _text_list(value: Any, limit: int, length: int) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    items = (item.strip()[:length] for item in value if isinstance(item, str))
+    return list(dict.fromkeys(item for item in items if item))[:limit]
+
 
 def load_public_analysis(job_dir: Path) -> Optional[dict[str, Any]]:
     work_dir = job_dir / "work"
@@ -27,6 +46,7 @@ def load_public_analysis(job_dir: Path) -> Optional[dict[str, Any]]:
                 "character_method": _character_method(item_scenes),
                 "scene_method": _scene_method(item_scenes),
                 "caption_source": _caption_source(item_scenes),
+                "text_method": _text_method(item, item_scenes),
                 "content_start": (item.get("content_window") or {}).get("start"),
                 "content_end": (item.get("content_window") or {}).get("end"),
             }
@@ -43,6 +63,7 @@ def load_public_analysis(job_dir: Path) -> Optional[dict[str, Any]]:
                     "motion": scene.get("motion"),
                     "caption": scene.get("caption"),
                     "scene_method": scene.get("scene_method"),
+                    "tags": scene_tags(scene),
                 }
             )
 
@@ -87,6 +108,7 @@ def load_public_analysis(job_dir: Path) -> Optional[dict[str, Any]]:
             }
             for item in ((rhythm or {}).get("sections") or [])
         ],
+        "notes": load_analysis_notes(work_dir),
         "videos": videos,
         "scenes": public_scenes,
         "clips": clips,
@@ -132,8 +154,19 @@ def _caption_source(scenes: list[dict[str, Any]]) -> str:
     sources.discard("")
     if "vlm" in sources:
         return "vlm"
+    if "siglip" in sources:
+        return "siglip"
     if "heuristic" in sources:
         return "heuristic"
+    return "none"
+
+
+def _text_method(video: dict[str, Any], scenes: list[dict[str, Any]]) -> str:
+    # The pipeline may record the method for the whole video or for each scene.
+    methods = {str(item.get("text_method") or "") for item in (video, *scenes)}
+    for method in ("ppocr", "rules"):
+        if method in methods:
+            return method
     return "none"
 
 
@@ -153,5 +186,5 @@ def _read_json(path: Path) -> Any:
         return None
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return None

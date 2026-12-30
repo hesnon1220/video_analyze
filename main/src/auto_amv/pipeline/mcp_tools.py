@@ -3,14 +3,13 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable
 
-from auto_amv.pipeline.captions import describe_scenes
+
 from auto_amv.pipeline.composer import render_edit
 from auto_amv.pipeline.director import direct_edit
 from auto_amv.pipeline.edit_schema import ALLOWED_TRANSITIONS, EditSchemaError, validate_edit
-from auto_amv.pipeline.features import score_scenes
 from auto_amv.pipeline.fit_score import public_fit_score, score_edit
 from auto_amv.pipeline.lyrics import parse_lyrics
-from auto_amv.pipeline.oped import clip_scenes_to_window, detect_content_windows
+from auto_amv.pipeline.oped import detect_content_windows
 from auto_amv.pipeline.refine import (
     adjust_edit,
     drop_spikes,
@@ -20,10 +19,8 @@ from auto_amv.pipeline.refine import (
     resize_clip,
 )
 from auto_amv.pipeline.rhythm import analyze_rhythm
-from auto_amv.pipeline.scene_detector import detect_scenes
-from auto_amv.pipeline.similarity import assign_scene_groups, drop_interstitial_scenes
 from auto_amv.pipeline.timeline_qa import inspect_timeline, public_timeline_qa
-from auto_amv.pipeline.vectors import attach_scene_vectors
+from auto_amv.pipeline.video_analysis import VideoAnalyzer
 
 ToolFn = Callable[..., Any]
 
@@ -113,37 +110,35 @@ def tool_descriptions() -> dict[str, str]:
 
 def _analyze_music(payload: dict[str, Any]) -> dict[str, Any]:
     audio_path = _job_file(payload, "audio_path")
-    return analyze_rhythm(audio_path, payload.get("config") or {})
+    return analyze_rhythm(audio_path, _config(payload))
+
+
+def _config(payload: dict[str, Any]) -> dict[str, Any]:
+    """The caller's config, with storage locations confined to the job directory."""
+    config = dict(payload.get("config") or {})
+    runtime = dict(config.get("runtime") or {})
+    runtime.pop("work_dir", None)
+    if payload.get("job_dir"):
+        root = Path(payload["job_dir"]).resolve()
+        if root.is_dir():
+            runtime["work_dir"] = str(_job_dir(payload, "work_dir") if payload.get("work_dir") else root / "work")
+    config["runtime"] = runtime
+    return config
 
 
 def _analyze_video(payload: dict[str, Any]) -> list[dict[str, Any]]:
     video_path = _job_file(payload, "video_path")
-    config = payload.get("config") or {}
+    config = _config(payload)
     window = detect_content_windows([video_path], config)[0]
-    scenes = detect_scenes(
-        video_path,
-        config,
-        start_time=float(window["start"]),
-        end_time=float(window["end"]),
-    )
-    scenes = clip_scenes_to_window(scenes, float(window["start"]), float(window["end"]))
-    scenes = score_scenes(video_path, scenes, config)
-    scenes = drop_interstitial_scenes(scenes)
-    scenes = describe_scenes(video_path, scenes)
-    threshold = float((config.get("editing") or {}).get("static_motion", 0.025))
-    for scene in scenes:
-        if "motion" in scene:
-            scene["static"] = float(scene.get("motion") or 0.0) < threshold
-    scenes = assign_scene_groups(scenes, config)
-    scenes = attach_scene_vectors(scenes, 0, 1, window)
-    return scenes
+    with VideoAnalyzer(config, Path(config["runtime"]["work_dir"])) as analyzer:
+        return analyzer.analyze(video_path, window, allow_empty=True)
 
 
 def _propose_edit(payload: dict[str, Any]) -> dict[str, Any]:
     return direct_edit(
         videos=payload.get("videos") or [],
         rhythm=payload.get("rhythm") or {},
-        config=payload.get("config") or {},
+        config=_config(payload),
         lyrics=payload.get("lyrics") or [],
         allow_llm=False,
     )
@@ -199,7 +194,7 @@ def _render(payload: dict[str, Any]) -> dict[str, Any]:
         audio_path=_job_file(payload, "audio_path"),
         work_dir=_job_dir(payload, "work_dir"),
         output_path=_job_file(payload, "output_path", must_exist=False),
-        config=payload.get("config") or {},
+        config=_config(payload),
         allowed_roots=[_job_dir(payload, "job_dir")],
         lyrics=payload.get("lyrics"),
     )
@@ -219,7 +214,7 @@ def _score_edit(payload: dict[str, Any]) -> dict[str, Any]:
             payload.get("videos") or [],
             payload.get("rhythm") or {},
             audio_path=_optional_audio(payload),
-            config=payload.get("config") or {},
+            config=_config(payload),
         )
     )
 
@@ -230,7 +225,7 @@ def _adjust_edit(payload: dict[str, Any]) -> dict[str, Any]:
         payload.get("videos") or [],
         payload.get("rhythm") or {},
         score=payload.get("score"),
-        config=payload.get("config") or {},
+        config=_config(payload),
         audio_path=_optional_audio(payload),
     )
     validated = validate_edit(plan, payload.get("videos") or [], payload.get("duration"))
@@ -242,7 +237,7 @@ def _refine_edit(payload: dict[str, Any]) -> dict[str, Any]:
         payload.get("plan") or {},
         payload.get("videos") or [],
         payload.get("rhythm") or {},
-        config=payload.get("config") or {},
+        config=_config(payload),
         audio_path=_optional_audio(payload),
     )
     return {"plan": result["plan"], "score": result["score"]}
@@ -256,6 +251,7 @@ def _replace_clip(payload: dict[str, Any]) -> dict[str, Any]:
         int(payload.get("index")),
         str(payload.get("video_id") or ""),
         int(payload.get("scene_id")),
+        config=_config(payload),
     )
     return validate_edit(plan, payload.get("videos") or [], payload.get("duration"))
 
@@ -276,7 +272,7 @@ def _drop_spikes(payload: dict[str, Any]) -> dict[str, Any]:
         payload.get("plan") or {},
         payload.get("videos") or [],
         score=payload.get("score"),
-        config=payload.get("config") or {},
+        config=_config(payload),
     )
     if payload.get("score") is None:
         scored = score_edit(
@@ -284,13 +280,13 @@ def _drop_spikes(payload: dict[str, Any]) -> dict[str, Any]:
             payload.get("videos") or [],
             payload.get("rhythm") or {},
             audio_path=_optional_audio(payload),
-            config=payload.get("config") or {},
+            config=_config(payload),
         )
         plan, actions = drop_spikes(
             payload.get("plan") or {},
             payload.get("videos") or [],
             score=scored,
-            config=payload.get("config") or {},
+            config=_config(payload),
         )
     validated = validate_edit(plan, payload.get("videos") or [], payload.get("duration"))
     return {"plan": validated, "actions": actions}
@@ -317,7 +313,7 @@ def _inspect_timeline(payload: dict[str, Any]) -> dict[str, Any]:
         audio_path=audio_path,
         plan=plan,
         rhythm=rhythm,
-        config=payload.get("config") or {},
+        config=_config(payload),
     )
     return public_timeline_qa(report)
 

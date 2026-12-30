@@ -21,6 +21,22 @@ def host(cpus=16, cores=8, total=32, free=20, **extra):
     return Machine(cpus, cores, int(total * GIB), int(free * GIB), 1000 * GIB, 300 * GIB, **extra)
 
 
+@pytest.mark.parametrize("battery, expected", [(False, [False, True]), (True, [])])
+def test_throttling_is_lifted_only_on_mains_power(monkeypatch, battery, expected):
+    calls = []
+    monkeypatch.setattr(machine, "IS_WINDOWS", True)
+    monkeypatch.setattr(machine, "read_battery", lambda: battery)
+    monkeypatch.setattr(machine, "_power_throttling", lambda managed: calls.append(managed) or True)
+    with machine.full_speed():
+        assert calls == expected[:1]
+    assert calls == expected
+
+
+def test_throttling_call_is_accepted():
+    assert machine._power_throttling(False) == machine.IS_WINDOWS
+    assert machine._power_throttling(True) == machine.IS_WINDOWS
+
+
 def test_limits_follow_the_machine():
     strong = plan_limits(host())
     assert (strong.workers, strong.max_workers, strong.tool_threads) == (4, 6, 8)

@@ -13,10 +13,28 @@ def detect_sections(rhythm: dict[str, Any], config: Optional[dict[str, Any]] = N
         modeled = _songformer_sections(rhythm)
         if modeled:
             return {"sections": modeled, "structure_source": "songformer"}
+    sections = _heuristic_sections(rhythm, duration)
+    downbeats = [float(t) for t in rhythm.get("downbeat_times") or []]
+    if len(downbeats) >= 4:
+        return {"sections": snap_to_downbeats(sections, downbeats), "structure_source": "heuristic+downbeats"}
     return {
-        "sections": _heuristic_sections(rhythm, duration),
+        "sections": sections,
         "structure_source": "heuristic",
     }
+
+
+def snap_to_downbeats(sections: list[dict[str, Any]], downbeats: list[float]) -> list[dict[str, Any]]:
+    """Move inner boundaries to the nearest bar line when one is close enough."""
+    gaps = sorted(b - a for a, b in zip(downbeats, downbeats[1:]))
+    reach = min(2.5, gaps[len(gaps) // 2] * 0.75)
+    result = [dict(item) for item in sections]
+    for left, right in zip(result, result[1:]):
+        edge = float(left["end"])
+        nearest = min(downbeats, key=lambda t: abs(t - edge))
+        if abs(nearest - edge) <= reach and nearest - float(left["start"]) >= 1.0 \
+                and float(right["end"]) - nearest >= 1.0:
+            left["end"] = right["start"] = round(nearest, 3)
+    return result
 
 
 def section_at(sections: list[dict[str, Any]], timestamp: float) -> Optional[dict[str, Any]]:

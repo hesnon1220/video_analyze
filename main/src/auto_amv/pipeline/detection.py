@@ -27,8 +27,7 @@ def score_characters(
     scenes: list[dict[str, Any]],
     config: dict[str, Any],
 ) -> list[dict[str, Any]]:
-    runtime = config.get("runtime") or {}
-    detector = _load_detector(config) if runtime.get("enable_yolo") else None
+    detector = load_detector(config)
 
     def process_chunk(path: Path, chunk: list[dict[str, Any]]) -> list[dict[str, Any]]:
         capture = cv2.VideoCapture(str(path))
@@ -41,35 +40,38 @@ def score_characters(
                 mid = (float(scene["start_time"]) + float(scene["end_time"])) / 2
                 capture.set(cv2.CAP_PROP_POS_MSEC, mid * 1000)
                 ok, frame = capture.read()
-                if not ok or frame is None:
-                    scored.append(
-                        {
-                            **scene,
-                            "character_score": 0.2,
-                            "character_method": "none",
-                        }
-                    )
-                    continue
-                center_score = score_character_frame(frame)
-                method = "center"
-                character_score = center_score
-                if detector is not None:
-                    person_score = _person_score(detector, frame)
-                    if person_score is not None:
-                        character_score = round(0.35 * center_score + 0.65 * person_score, 4)
-                        method = "yolox"
-                scored.append(
-                    {
-                        **scene,
-                        "character_score": character_score,
-                        "character_method": method,
-                    }
-                )
+                scored.append({**scene, **character_fields(frame if ok else None, detector)})
         finally:
             capture.release()
         return scored
 
     return map_scene_chunks(video_path, scenes, process_chunk, scene_workers(config))
+
+
+def load_detector(config: dict[str, Any]) -> Optional["PersonDetector"]:
+    return _load_detector(config) if (config.get("runtime") or {}).get("enable_yolo") else None
+
+
+def character_fields(frame: Optional[np.ndarray], detector: Optional["PersonDetector"]) -> dict[str, Any]:
+    if frame is None:
+        return {"character_score": 0.2, "character_method": "none"}
+    center_score = score_character_frame(frame)
+    if detector is not None:
+        person_score = _person_score(detector, frame)
+        if person_score is not None:
+            return {"character_score": round(0.35 * center_score + 0.65 * person_score, 4),
+                    "character_method": "yolox"}
+    return {"character_score": center_score, "character_method": "center"}
+
+
+def blend_presence(scene: dict[str, Any]) -> dict[str, Any]:
+    """Let the semantic reading of whether people are present support the character score."""
+    presence = scene.get("presence")
+    if presence is None or scene.get("character_method") in (None, "none"):
+        return scene
+    weight = 0.25 if scene["character_method"] == "yolox" else 0.5
+    score = (1 - weight) * float(scene["character_score"]) + weight * float(presence)
+    return {**scene, "character_score": round(score, 4)}
 
 
 def score_character_frame(frame: np.ndarray) -> float:

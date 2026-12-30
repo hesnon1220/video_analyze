@@ -316,6 +316,7 @@ def resolve_draft(directory: Path, config: dict[str, Any]) -> dict[str, Any]:
     locked = locked_indexes(directory)
     render = config.get("render") or {}
     fade = max(float(render.get("crossfade_sec", 0.5)), 0.2)
+    stored_text = edit._StoredText(config)
 
     # A clip shorter than two fades cannot crossfade. Drop that dissolve and continue.
     for index in range(1, len(clips)):
@@ -417,6 +418,7 @@ def resolve_draft(directory: Path, config: dict[str, Any]) -> dict[str, Any]:
             current_part = edit.clip_part(clip, scene)
             if current_part is not None:
                 parts.sort(key=lambda pair: pair[0] != current_part)
+        fallback = None
         for _, part in parts:
             start, end = float(part["start_time"]), float(part["end_time"])
             preferred = float(clip.get("source_start") or 0.0) if same_scene else None
@@ -424,6 +426,9 @@ def resolve_draft(directory: Path, config: dict[str, Any]) -> dict[str, Any]:
             fitted = _fit_range(start, end, need, head, tail, preferred, preferred_duration)
             if fitted is None:
                 continue
+            clear = True
+            if not (same_scene and (clip.get("manual_source") or clip.get("draft_source"))):
+                fitted, clear = stored_text.place(scene, start + head, end - tail, fitted)
             source, take, rate = fitted
             result = dict(clip)
             result.update(
@@ -445,8 +450,10 @@ def resolve_draft(directory: Path, config: dict[str, Any]) -> dict[str, Any]:
                         "vector": scene.get("vector"),
                     }
                 )
-            return result
-        return None
+            if clear:
+                return result
+            fallback = fallback or result
+        return fallback
 
     def conflicts_with(candidate: dict[str, Any], chosen: dict[str, Any]) -> bool:
         key = edit.key_of(candidate)
@@ -551,6 +558,13 @@ def resolve_draft(directory: Path, config: dict[str, Any]) -> dict[str, Any]:
             continue
         candidates.append((video_id, scene_id, scene))
 
+    semantic = edit._semantic_index(config, videos, work) if unresolved else None
+    blend = 0.0
+    if semantic is not None:
+        from auto_amv.pipeline.fit_score import blend_similarity, semantic_blend
+
+        blend = semantic_blend(config)
+
     def search(index: int, head: float, tail: float) -> Optional[dict[str, Any]]:
         clip = clips[index]
         segment = segment_of(index)
@@ -571,7 +585,19 @@ def resolve_draft(directory: Path, config: dict[str, Any]) -> dict[str, Any]:
                 score += 1.0
             if scene.get("material_status") == "preferred":
                 score += 2.0
-            if original_vector is not None and scene.get("vector") is not None:
+            if blend > 0:
+                from auto_amv.pipeline.vectors import cosine_similarity
+
+                try:
+                    similarity = cosine_similarity(original_vector, scene.get("vector"))
+                except (TypeError, ValueError):
+                    similarity = None
+                similarity = blend_similarity(
+                    similarity, semantic, clip, {"video_id": video_id, "scene_id": scene_id}, blend
+                )
+                if similarity is not None:
+                    score += 0.5 * float(similarity)
+            elif original_vector is not None and scene.get("vector") is not None:
                 from auto_amv.pipeline.vectors import cosine_similarity
 
                 try:
@@ -580,6 +606,9 @@ def resolve_draft(directory: Path, config: dict[str, Any]) -> dict[str, Any]:
                         score += 0.5 * float(similarity)
                 except (TypeError, ValueError):
                     pass
+            penalty = edit._small_text_penalty(scene, config)
+            if penalty:
+                score -= penalty
             ranked.append((score, video_id, scene_id))
         ranked.sort(key=lambda item: -item[0])
 

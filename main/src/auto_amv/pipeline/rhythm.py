@@ -7,6 +7,8 @@ import librosa
 import numpy as np
 
 from auto_amv.core.cancellation import check_cancelled
+from auto_amv.pipeline import beats as beat_model
+from auto_amv.pipeline import inference
 from auto_amv.pipeline.probe import probe_media
 from auto_amv.pipeline.structure import detect_sections
 
@@ -25,7 +27,16 @@ def analyze_rhythm(
     waveform, sr = librosa.load(str(source_path), sr=sample_rate, mono=True)
     duration = float(probe["duration"] or (len(waveform) / sr))
     check_cancelled()
-    beat_times, tempo_value, beat_source = _detect_beats(waveform, sr, hop_length, config)
+    isolated = source_path.resolve() != audio_path.resolve()
+    modeled = None
+    if inference.feature_on(config, "beat_this"):
+        # The model was trained on full mixes; isolated vocals carry little rhythm.
+        mix = librosa.load(str(audio_path), sr=beat_model.SAMPLE_RATE, mono=True)[0] if isolated else waveform
+        modeled = beat_model.track(mix, beat_model.SAMPLE_RATE if isolated else sr, config)
+    if modeled:
+        beat_times, tempo_value, beat_source = modeled["beats"], modeled["bpm"], "beat_this"
+    else:
+        beat_times, tempo_value, beat_source = _detect_beats(waveform, sr, hop_length, config)
     check_cancelled()
     onset_env = librosa.onset.onset_strength(y=waveform, sr=sr, hop_length=hop_length)
     onset_frames = librosa.onset.onset_detect(
@@ -39,7 +50,6 @@ def analyze_rhythm(
     check_cancelled()
     vocal_activity = _vocal_activity(waveform, sr, hop_length)
 
-    isolated = source_path.resolve() != audio_path.resolve()
     rhythm = {
         "duration": duration,
         "sample_rate": sr,
@@ -54,6 +64,8 @@ def analyze_rhythm(
         "vocals_isolated": isolated,
         "beat_source": beat_source,
     }
+    if modeled:
+        rhythm["downbeat_times"] = [round(float(item), 3) for item in modeled["downbeats"]]
     features = config.get("features") or {}
     if features.get("structure", True):
         check_cancelled()
@@ -72,35 +84,10 @@ def _detect_beats(
     hop_length: int,
     config: dict[str, Any],
 ) -> tuple[list[float], float, str]:
-    runtime = config.get("runtime") or {}
-    if runtime.get("enable_beat_this"):
-        modeled = _beat_this_beats(waveform, sr)
-        if modeled is not None:
-            return modeled
     tempo, beat_frames = librosa.beat.beat_track(y=waveform, sr=sr, hop_length=hop_length)
     beat_times = librosa.frames_to_time(beat_frames, sr=sr, hop_length=hop_length)
     tempo_value = float(np.atleast_1d(tempo)[0]) if tempo is not None else 0.0
     return [float(item) for item in beat_times.tolist()], tempo_value, "librosa"
-
-
-def _beat_this_beats(waveform: np.ndarray, sr: int) -> Optional[tuple[list[float], float, str]]:
-    try:
-        from beat_this.inference import Audio2Beats  # type: ignore
-    except Exception:
-        return None
-    try:
-        tracker = Audio2Beats(checkpoint_path="final0", device="cpu")
-        beats, _downbeats = tracker(waveform, sr)
-        beat_times = [float(item) for item in list(beats)]
-        if len(beat_times) >= 2:
-            intervals = np.diff(beat_times)
-            bpm = 60.0 / float(np.median(intervals)) if len(intervals) else 0.0
-        else:
-            bpm = 0.0
-        return beat_times, bpm, "beat_this"
-    except Exception:
-        return None
-
 
 def _vocal_activity(waveform: np.ndarray, sr: int, hop_length: int) -> np.ndarray:
     spectrum = np.abs(librosa.stft(waveform, hop_length=hop_length))

@@ -110,6 +110,7 @@ def backend_environment(layout: Layout, host: Mapping[str, str]) -> dict[str, st
         "XDG_DATA_HOME": cache / "data", "XDG_STATE_HOME": cache / "state",
         "HF_HOME": cache / "huggingface", "NUMBA_CACHE_DIR": cache / "numba",
         "CUDA_CACHE_PATH": cache / "cuda", "MPLCONFIGDIR": cache / "matplotlib",
+        "TORCH_HOME": cache / "torch",
     }
     if IS_WINDOWS:
         system = Path(host.get("SYSTEMROOT") or host.get("SystemRoot") or r"C:\Windows")
@@ -133,11 +134,17 @@ def backend_environment(layout: Layout, host: Mapping[str, str]) -> dict[str, st
         "PATH": os.pathsep.join(map(str, search)),
         "TEMP": tmp, "TMP": tmp, "TMPDIR": tmp,
         "FONTCONFIG_FILE": str(fontconfig),
-        "HF_HUB_DISABLE_TELEMETRY": "1", "DO_NOT_TRACK": "1",
+        "HF_HUB_DISABLE_TELEMETRY": "1", "ORT_DISABLE_TELEMETRY": "1", "DO_NOT_TRACK": "1",
         "AUTO_AMV_TOOLS_DIR": str(layout.ffmpeg_dir),
         "AUTO_AMV_FONTS_DIR": str(layout.fonts_dir),
         "AUTO_AMV_MODELS_ROOT": str(layout.models),
     })
+    try:
+        source = _read_state(layout.home / "state" / "models.json").get("base_url")
+    except (OSError, ValueError):
+        source = None
+    if isinstance(source, str) and source:
+        env["AUTO_AMV_MODEL_BASE_URL"] = source
     return env
 
 

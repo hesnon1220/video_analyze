@@ -34,23 +34,45 @@ def detect_scenes(
     start_time: float = 0.0,
     end_time: Optional[float] = None,
 ) -> list[dict[str, Any]]:
-    runtime = config.get("runtime") or {}
-    if runtime.get("enable_transnet"):
-        modeled = _transnet_scenes(video_path, config)
-        if modeled:
-            return trim_scene_tails(modeled, config)
-        logger.warning("TransNetV2 unavailable, fallback to histogram shot detection")
+    from auto_amv.pipeline import inference
+
+    if inference.feature_on(config, "transnet"):
+        model = inference.open_model("transnet", config, fallback="基本場景偵測")
+        if model is not None:
+            try:
+                modeled = model_scenes(model, video_path, config, start_time, end_time)
+            finally:
+                model.close()
+            if modeled:
+                return modeled
     return _histogram_scenes(video_path, config, start_time=start_time, end_time=end_time)
 
 
-def _transnet_scenes(video_path: Path, config: dict[str, Any]) -> list[dict[str, Any]]:
-    try:
-        import transnetv2  # type: ignore  # pragma: no cover - optional dependency
-    except Exception as exc:  # pragma: no cover
-        logger.warning("TransNetV2 import failed: %s", exc)
+def analysis_window(video_path: Path, start_time: float = 0.0,
+                    end_time: Optional[float] = None) -> tuple[float, float, float]:
+    """(start, end, fps) of the range to analyze."""
+    info = probe_media(video_path)
+    duration = float(info["duration"] or 0.0)
+    fps = float(info["fps"] or 24.0)
+    if duration <= 0:
+        raise ValueError(f"unable to read duration: {video_path.name}")
+    window_start = max(0.0, float(start_time or 0.0))
+    window_end = duration if end_time is None else min(duration, float(end_time))
+    if window_end <= window_start:
+        window_start, window_end = 0.0, duration
+    return window_start, window_end, fps
+
+
+def model_scenes(model, video_path: Path, config: dict[str, Any], start_time: float = 0.0,
+                 end_time: Optional[float] = None, decoded=None) -> list[dict[str, Any]]:
+    """Scenes found by TransNetV2, or an empty list when it failed."""
+    from auto_amv.pipeline import shot_model
+
+    window_start, window_end, _ = analysis_window(video_path, start_time, end_time)
+    transitions = shot_model.detect(model, video_path, config, window_start, window_end, decoded)
+    if transitions is None:
         return []
-    logger.warning("TransNetV2 adapter is reserved, fallback to histogram shot detection")
-    return []
+    return scenes_from_transitions(transitions, window_start, window_end, config, "transnet")
 
 
 def _histogram(frame: np.ndarray) -> np.ndarray:
@@ -358,6 +380,64 @@ def _read_samples(
     window_end: float,
     fps: float,
 ) -> list[_Frame]:
+    try:
+        return _read_timed_samples(video_path, config, window_start, window_end)[0]
+    except ValueError as exc:
+        logger.warning("timed decoding failed (%s), counting frames instead", exc)
+    return _read_counted_samples(video_path, config, window_start, window_end, fps)
+
+
+def _read_timed_samples(
+    video_path: Path,
+    config: dict[str, Any],
+    window_start: float,
+    window_end: float,
+) -> tuple[list[_Frame], list[float]]:
+    """Samples placed by real timestamps, plus the change between every pair of frames."""
+    from auto_amv.pipeline import frame_reader
+
+    settings = config.get("scene_detection", {})
+    sample_fps = float(settings.get("sample_fps", 6))
+    resize_width = int(settings.get("resize_width", 160))
+    stream = frame_reader.open_stream(video_path)
+    size = (resize_width, max(1, int(stream.height * resize_width / max(stream.width, 1))))
+    step = max(1, int(round(stream.fps / max(sample_fps, 1.0))))
+    samples: list[_Frame] = []
+    changes: list[float] = []
+    previous = None
+    for index, frame in frame_reader.read_frames(stream, size, window_start, window_end + 0.05,
+                                                 hardware=settings.get("hardware_decode")):
+        small = cv2.resize(frame, (32, 18), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+        changes.append(0.0 if previous is None else float(np.mean(np.abs(small - previous))))
+        previous = small
+        if index % step == 0:
+            samples.append(_features(frame, window_start + index / stream.fps))
+    if not samples:
+        raise frame_reader.DecodeError(f"no frames decoded: {Path(video_path).name}")
+    return samples, changes
+
+
+def _refine_from_changes(cuts: list[dict[str, Any]], changes: list[float], start: float,
+                         fps: float) -> dict[float, float]:
+    result: dict[float, float] = {}
+    for cut in cuts:
+        first = max(0, int(round((float(cut["begin"]) - start) * fps)))
+        last = min(len(changes) - 1, int(round((float(cut["time"]) - start) * fps)))
+        if last <= first:
+            continue
+        best = first + 1 + int(np.argmax(changes[first + 1:last + 1]))
+        if changes[best] > 0.005:
+            result[float(cut["time"])] = start + best / fps
+    return result
+
+
+def _read_counted_samples(
+    video_path: Path,
+    config: dict[str, Any],
+    window_start: float,
+    window_end: float,
+    fps: float,
+) -> list[_Frame]:
     settings = config.get("scene_detection", {})
     sample_fps = float(settings.get("sample_fps", 6))
     resize_width = int(settings.get("resize_width", 160))
@@ -502,36 +582,41 @@ def _histogram_scenes(
     settings = config.get("scene_detection", {})
     sample_fps = float(settings.get("sample_fps", 6))
     resize_width = int(settings.get("resize_width", 160))
-    min_scene_length = float(settings.get("min_scene_length", 1.2))
+    window_start, window_end, fps = analysis_window(video_path, start_time, end_time)
 
-    info = probe_media(video_path)
-    duration = float(info["duration"] or 0.0)
-    fps = float(info["fps"] or 24.0)
-    if duration <= 0:
-        raise ValueError(f"unable to read duration: {video_path.name}")
-
-    window_start = max(0.0, float(start_time or 0.0))
-    window_end = duration if end_time is None else min(duration, float(end_time))
-    if window_end <= window_start:
-        window_start = 0.0
-        window_end = duration
-
-    samples = _read_samples(video_path, config, window_start, window_end, fps)
+    changes: Optional[list[float]] = None
+    try:
+        samples, changes = _read_timed_samples(video_path, config, window_start, window_end)
+    except ValueError as exc:
+        logger.warning("timed decoding failed (%s), counting frames instead", exc)
+        samples = _read_counted_samples(video_path, config, window_start, window_end, fps)
     if not samples:
         return trim_scene_tails([_scene(0, window_start, window_end, "histogram")], config)
 
     transitions = _analyze_samples(samples, config)
-    refined = _refine_color_cuts(
-        video_path,
-        [item for item in transitions if not item["gradual"]],
-        fps,
-        sample_fps,
-        resize_width,
-    )
+    hard = [item for item in transitions if not item["gradual"]]
+    if changes is not None:
+        from auto_amv.pipeline import frame_reader
+
+        refined = _refine_from_changes(hard, changes, window_start, frame_reader.open_stream(video_path).fps)
+    else:
+        refined = _refine_color_cuts(video_path, hard, fps, sample_fps, resize_width)
     for item in transitions:
         if not item["gradual"] and item["time"] in refined:
             item["time"] = refined[item["time"]]
+    return scenes_from_transitions(transitions, window_start, window_end, config, "histogram")
 
+
+def scenes_from_transitions(
+    transitions: list[dict[str, Any]],
+    window_start: float,
+    window_end: float,
+    config: dict[str, Any],
+    method: str,
+) -> list[dict[str, Any]]:
+    """Apply the minimum length, tail trimming and dissolve handling shared by all detectors."""
+    settings = config.get("scene_detection", {})
+    min_scene_length = float(settings.get("min_scene_length", 1.2))
     accepted: list[dict[str, Any]] = []
     scene_start = window_start
     for item in transitions:
@@ -563,10 +648,10 @@ def _histogram_scenes(
             end = max(start + minimum, detected_end - tail_trim)
             if boundary is not None and boundary["gradual"]:
                 end = min(end, usable_end)
-            scene = _scene(len(scenes), start, end, "histogram")
+            scene = _scene(len(scenes), start, end, method)
             scene["detected_end_time"] = round(detected_end, 3)
         else:
-            scene = _scene(len(scenes), start, usable_end, "histogram")
+            scene = _scene(len(scenes), start, usable_end, method)
         if boundary is not None and boundary["gradual"]:
             scene["transition_end"] = round(float(boundary["end"]), 3)
 
@@ -578,7 +663,7 @@ def _histogram_scenes(
             scene_start = float(boundary["end"]) if boundary["gradual"] else detected_end
 
     if not scenes:
-        return trim_scene_tails([_scene(0, window_start, window_end, "histogram")], config)
+        return trim_scene_tails([_scene(0, window_start, window_end, method)], config)
     for index, scene in enumerate(scenes):
         scene["id"] = index
     return scenes

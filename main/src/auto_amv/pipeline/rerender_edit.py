@@ -12,8 +12,16 @@ from typing import Any, Callable, Optional
 from auto_amv.core.cancellation import check_cancelled
 from auto_amv.core.project_io import LOCK, read_json, write_json
 from auto_amv.pipeline import project_edit as edit
+from auto_amv.pipeline.director import public_tags
 from auto_amv.pipeline.edit_schema import validate_edit
 from auto_amv.pipeline.overrides import SPEED_MIN, apply_scene_overrides, handle_seconds
+from auto_amv.pipeline.planner import (
+    _duplicate_penalty,
+    _NearDuplicates,
+    _same_section,
+    _semantic_index,
+    _small_text_penalty,
+)
 from auto_amv.pipeline.similarity import scenes_are_duplicate
 
 logger = logging.getLogger(__name__)
@@ -107,6 +115,12 @@ def prepare_rerender(
     if not required and not use_llm:
         return plan
 
+    semantic = _semantic_index(config, videos, work)
+    duplicate_penalty = _duplicate_penalty(config) if semantic is not None else 0.0
+    duplicates = _NearDuplicates(semantic) if semantic is not None and duplicate_penalty else None
+    stored_text = edit._StoredText(config)
+    stored_lyrics = load_lyrics(directory) if semantic is not None else []
+
     protected: set[int] = set()
     for index, clip in enumerate(clips):
         seg = segment(index)
@@ -163,27 +177,32 @@ def prepare_rerender(
         return True
 
     def fit(index: int, key: tuple[str, int]) -> Optional[dict[str, Any]]:
+        return place(index, key)[0]
+
+    def place(index: int, key: tuple[str, int]) -> tuple[Optional[dict[str, Any]], bool]:
         entry = catalog.get(key)
         if entry is None or _excluded(entry[1]):
-            return None
+            return None, True
         video, scene = entry
         clip = clips[index]
         seg = segment(index)
         if not edit._preference_matches(seg, *key):
             # An explicit replacement overrides a preference for the rejected shot.
             if not (index in required and edit._preference_matches(seg, *edit.key_of(clip))):
-                return None
+                return None, True
         need = float(clip["timeline_end"]) - float(clip["timeline_start"])
         head, tail = handle_seconds(clips, index, config)
         attempts = [(head, tail)]
         if head or tail:
             attempts.append((min(head, 0.1), min(tail, 0.1)))
+        fallback = None
         for h, t in attempts:
             for part in edit.material_ranges(scene):
                 start, end = float(part["start_time"]), float(part["end_time"])
                 fitted = edit._fit(start + h, end - t, need)
                 if fitted is None:
                     continue
+                fitted, clear = stored_text.place(scene, start + h, end - t, fitted)
                 source, take, rate = fitted
                 result = dict(clip)
                 result.update(
@@ -201,14 +220,35 @@ def prepare_rerender(
                     }
                 )
                 if compatible(index, result):
-                    return result
-        return None
+                    if clear:
+                        return result, True
+                    fallback = fallback or result
+        return fallback, fallback is None
 
     def ranked(index: int, limit: int = 12) -> list[tuple[str, int]]:
         clip = clips[index]
         need = float(clip["timeline_end"]) - float(clip["timeline_start"])
         original = catalog.get(edit.key_of(clip))
         original_scene = original[1] if original else {}
+        span_scores = None
+        joins = []
+        near: set[int] = set()
+        if semantic is not None:
+            span_scores = semantic.span_scores(
+                stored_lyrics, float(clip["timeline_start"]), float(clip["timeline_end"])
+            )
+            for side in (index - 1, index + 1):
+                if 0 <= side < len(clips):
+                    other = semantic.row(*edit.key_of(clips[side]))
+                    flag = _same_section(clips[side].get("section"), clip.get("section"))
+                    if other is not None and flag is not None:
+                        joins.append((other, flag))
+            if duplicates is not None:
+                # The clip being replaced counts too, so its look-alike is not offered first.
+                for other_clip in clips:
+                    other = semantic.row(*edit.key_of(other_clip))
+                    if other is not None:
+                        near.update(duplicates.near(other))
         scored = []
         for key, (_, scene) in catalog.items():
             if _excluded(scene) or key == edit.key_of(clip):
@@ -227,15 +267,30 @@ def prepare_rerender(
                 seg = segment(index)
                 if seg.get("preferred_video_id") is not None or seg.get("preferred_scene_id") is not None:
                     score += 10.0
+            penalty = _small_text_penalty(scene, config)
+            if penalty:
+                score -= penalty
+            row = semantic.row(*key) if semantic is not None else None
+            if row is not None:
+                score += semantic.lyric_bonus(span_scores, row)
+                if joins:
+                    score += sum(semantic.flow_bonus(other, row, flag) for other, flag in joins) / len(joins)
+                if row in near:
+                    score -= duplicate_penalty
             scored.append((score, key))
         scored.sort(key=lambda item: -item[0])
         result = []
+        with_text = []
         for _, key in scored:
-            if fit(index, key) is not None:
+            fitted, clear = place(index, key)
+            if fitted is not None:
+                if not clear:
+                    with_text.append(key)
+                    continue
                 result.append(key)
                 if len(result) >= limit:
                     break
-        return result
+        return (result + with_text)[:limit] if with_text else result
 
     choices: dict[int, tuple[str, int]] = {}
     llm_used = False
@@ -276,6 +331,7 @@ def prepare_rerender(
                             "video_id": clip.get("video_id"),
                             "scene_id": clip.get("scene_id"),
                             "caption": clip.get("caption") or "",
+                            **public_tags((catalog.get(edit.key_of(clip)) or ({}, {}))[1]),
                         },
                         "candidates": [
                             {
@@ -285,6 +341,7 @@ def prepare_rerender(
                                 "mood": catalog[key][1].get("mood"),
                                 "shot_scale": catalog[key][1].get("shot_scale"),
                                 "duration": catalog[key][1].get("duration"),
+                                **public_tags(catalog[key][1]),
                             }
                             for key in candidates
                         ],

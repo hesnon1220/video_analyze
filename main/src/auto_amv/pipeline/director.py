@@ -182,6 +182,16 @@ def _public_scenes(videos: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     "shot_scale": scene.get("shot_scale"),
                     "mood": scene.get("mood"),
                     "caption": scene.get("caption"),
+                    **public_tags(scene),
                 }
             )
     return scenes
+
+
+def public_tags(scene: dict[str, Any]) -> dict[str, list[str]]:
+    """Scene tags for an LLM prompt, or nothing when the scene has none."""
+    tags = scene.get("tags")
+    if not isinstance(tags, (list, tuple)):
+        return {}
+    cleaned = [tag.strip()[:40] for tag in tags if isinstance(tag, str) and tag.strip()][:20]
+    return {"tags": cleaned} if cleaned else {}

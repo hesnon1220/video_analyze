@@ -19,6 +19,7 @@ def score_edit(
     audio_path: Optional[Path] = None,
     config: Optional[dict[str, Any]] = None,
     spectrum: Optional[dict[str, Any]] = None,
+    semantic_index: Optional[Any] = None,
 ) -> dict[str, Any]:
     settings = (config or {}).get("refine") or {}
     qa = (config or {}).get("timeline_qa") or {}
@@ -39,7 +40,13 @@ def score_edit(
     interval = _beat_interval(rhythm, beats)
 
     rhythm_score, rhythm_issues = _rhythm_score(clips, anchors, interval, tolerance)
-    continuity_score, continuity_issues = _continuity_score(clips)
+    if semantic_index is None:
+        semantic_index = load_semantic_index(config, videos)
+    blend = semantic_blend(config) if semantic_index is not None else 0.0
+    if blend > 0:
+        continuity_score, continuity_issues = _continuity_score(clips, semantic_index, blend)
+    else:
+        continuity_score, continuity_issues = _continuity_score(clips)
     frames = _sample_plan_frames(plan, videos, sample_width)
     islands = _flash_islands(frames, flash_max) if frames["times"] else []
     color_score, color_issues = _color_score(clips, frames, islands, tolerance)
@@ -134,13 +141,56 @@ def _rhythm_score(
     return 0.7 * cut_score + 0.3 * length_score, issues
 
 
-def _continuity_score(clips: list[dict[str, Any]]) -> tuple[float, list[dict[str, Any]]]:
+def load_semantic_index(config: Optional[dict[str, Any]], videos: list[dict[str, Any]]) -> Optional[Any]:
+    from auto_amv.pipeline.planner import _semantic_index
+
+    return _semantic_index(config, videos)
+
+
+def semantic_blend(config: Optional[dict[str, Any]]) -> float:
+    from auto_amv.pipeline.planner import _setting
+
+    return max(0.0, min(1.0, _setting(config, "semantic_blend", 0.4)))
+
+
+def blend_similarity(
+    similarity: Optional[float],
+    index: Optional[Any],
+    left: dict[str, Any],
+    right: dict[str, Any],
+    weight: float,
+) -> Optional[float]:
+    """Mix semantic similarity into the basic one. Pairs without vectors keep the basic value."""
+    if index is None or weight <= 0:
+        return similarity
+    raw = index.similarity(
+        index.row(left.get("video_id"), left.get("scene_id")),
+        index.row(right.get("video_id"), right.get("scene_id")),
+    )
+    if raw is None:
+        return similarity
+    # Map onto the range of the basic vectors: an average pair of this job scores 0.7,
+    # and a pair one deviation below average reaches the weak-continuity limit.
+    z = max(-2.0, min(2.0, (raw - index.mean) / index.std))
+    semantic = 0.7 + 0.15 * z
+    if similarity is None:
+        return semantic
+    return (1.0 - weight) * similarity + weight * semantic
+
+
+def _continuity_score(
+    clips: list[dict[str, Any]],
+    semantic_index: Optional[Any] = None,
+    blend: float = 0.0,
+) -> tuple[float, list[dict[str, Any]]]:
     if len(clips) < 2:
         return 1.0, []
     values = []
     issues = []
     for previous, current in zip(clips, clips[1:]):
         similarity = cosine_similarity(previous.get("vector"), current.get("vector"))
+        if semantic_index is not None:
+            similarity = blend_similarity(similarity, semantic_index, previous, current, blend)
         if similarity is None:
             values.append(0.5)
             continue

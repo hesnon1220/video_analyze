@@ -35,8 +35,11 @@ def describe_scenes(
     return map_scene_chunks(video_path, scenes, process_chunk, scene_workers(config))
 
 
+CAPTION_RATIOS = (0.15, 0.35, 0.5, 0.65, 0.85)
+
+
 def _sample_frames(capture: cv2.VideoCapture, start: float, end: float) -> list[np.ndarray]:
-    stamps = [start + (end - start) * ratio for ratio in (0.15, 0.35, 0.5, 0.65, 0.85)]
+    stamps = [start + (end - start) * ratio for ratio in CAPTION_RATIOS]
     frames = []
     for stamp in stamps:
         check_cancelled()
@@ -105,6 +108,9 @@ def _describe_frames(frames: list[np.ndarray]) -> dict[str, Any]:
         "caption_source": "heuristic",
         "static": motion < 0.018,
     }
+
+
+describe_frames = _describe_frames
 
 
 def _scale_text(shot_scale: str) -> str:

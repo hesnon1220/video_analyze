@@ -152,6 +152,7 @@ def build_project_config(
     snapshot: dict[str, Any],
     edit_mode: str,
     project_settings: dict[str, Any],
+    features: Optional[dict[str, str]] = None,
 ) -> dict[str, Any]:
     beats = int(project_settings.get("beats_per_cut") or 0)
     config = apply_style(deepcopy(snapshot), edit_mode, beats)
@@ -164,6 +165,9 @@ def build_project_config(
     except SettingsError:
         # Legacy snapshots may contain values outside newer validation rules.
         config = apply_pipeline_overlay(config, params)
+    if features is not None:
+        # Analysis models follow the current global settings, whatever the snapshot recorded.
+        config = apply_pipeline_overlay(config, {"features": features})
     return config
 
 

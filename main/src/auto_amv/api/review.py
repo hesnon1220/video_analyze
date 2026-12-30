@@ -397,6 +397,7 @@ def apply_review_edits(
                     index,
                     str(item["video_id"]),
                     int(item["scene_id"]),
+                    config=config,
                 )
             clips = [dict(clip) for clip in updated.get("clips") or []]
             if index < 0 or index >= len(clips):
@@ -892,6 +893,8 @@ def replan_review(job_dir: Path, config: Optional[dict[str, Any]] = None) -> dic
     lyrics = load_lyrics(job_dir)
     locked = locked_indexes(job_dir)
     runtime_config = dict(config or {})
+    # Planning reads stored vectors only; lyric lines without one use the basic matching.
+    runtime_config["runtime"] = {**(runtime_config.get("runtime") or {}), "work_dir": str(work_dir(job_dir))}
     runtime_config["review"] = {
         "clips": load_review_marks(job_dir, job_dir.name).get("clips") or [],
         "locked": sorted(locked),
@@ -968,6 +971,7 @@ def _replace_unfit_clips(
             index,
             replacement["video_id"],
             int(replacement["scene_id"]),
+            config=config,
         )
         clips = [dict(item) for item in replaced.get("clips") or []]
         unused = [

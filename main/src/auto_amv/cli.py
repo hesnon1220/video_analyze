@@ -63,8 +63,6 @@ def main() -> None:
         "enable_yolo": bool(settings.enable_yolo and args.character),
         "enable_demucs": bool(settings.enable_demucs or args.vocals),
         "enable_character": bool(args.character),
-        "enable_transnet": bool(features.get("transnet")),
-        "enable_beat_this": bool(features.get("beat_this")),
         "enable_songformer": bool(features.get("songformer")),
         "llm_api_key": llm["api_key"],
         "llm_base_url": llm["base_url"],

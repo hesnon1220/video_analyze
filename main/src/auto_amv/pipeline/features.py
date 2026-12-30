@@ -42,21 +42,7 @@ def score_scenes(
             for scene in chunk:
                 check_cancelled()
                 frames = _sample_scene_frames(capture, scene)
-                frame = representative_frame(frames)
-                features = _frame_features(frame) if frame is not None else _empty_features()
-                text_flags = scene_text_flags(frames, threshold=threshold)
-                item = {
-                    **scene,
-                    "features": features,
-                    "visual_score": features["visual_score"],
-                    "interstitial": scene_is_interstitial(frames),
-                    "text_score": text_flags["text_score"],
-                    "has_text": text_flags["has_text"],
-                    "text_version": TEXT_CHECK_VERSION,
-                }
-                if frame is not None:
-                    item["signature"] = signature_from_frame(frame)
-                scored.append(item)
+                scored.append({**scene, **quality_fields(frames), **rule_text_fields(frames, threshold)})
                 if progress and total:
                     with lock:
                         done += 1
@@ -85,15 +71,7 @@ def refresh_scene_text(
         try:
             for scene in chunk:
                 check_cancelled()
-                flags = scene_text_flags(_sample_scene_frames(capture, scene), threshold=threshold)
-                refreshed.append(
-                    {
-                        **scene,
-                        "text_score": flags["text_score"],
-                        "has_text": flags["has_text"],
-                        "text_version": TEXT_CHECK_VERSION,
-                    }
-                )
+                refreshed.append(with_text(scene, rule_text_fields(_sample_scene_frames(capture, scene), threshold)))
         finally:
             capture.release()
         return refreshed
@@ -101,11 +79,39 @@ def refresh_scene_text(
     return map_scene_chunks(video_path, scenes, process_chunk, scene_workers(config))
 
 
+QUALITY_RATIOS = (0.08, 0.22, 0.36, 0.5, 0.64, 0.78, 0.92)
+
+
+def quality_fields(frames: list[np.ndarray]) -> dict[str, Any]:
+    frame = representative_frame(frames)
+    features = _frame_features(frame) if frame is not None else _empty_features()
+    item: dict[str, Any] = {
+        "features": features,
+        "visual_score": features["visual_score"],
+        "interstitial": scene_is_interstitial(frames),
+    }
+    if frame is not None:
+        item["signature"] = signature_from_frame(frame)
+    return item
+
+
+def rule_text_fields(frames: list[np.ndarray], threshold: float) -> dict[str, Any]:
+    flags = scene_text_flags(frames, threshold=threshold)
+    return {"text_score": flags["text_score"], "has_text": flags["has_text"],
+            "text_version": TEXT_CHECK_VERSION, "text_method": "rules"}
+
+
+def with_text(scene: dict[str, Any], fields: dict[str, Any]) -> dict[str, Any]:
+    item = {k: v for k, v in scene.items() if k != "text_samples"}
+    item.update(fields)
+    return item
+
+
 def _sample_scene_frames(capture: cv2.VideoCapture, scene: dict[str, Any]) -> list[np.ndarray]:
     start = float(scene["start_time"])
     end = float(scene["end_time"])
     frames = []
-    for ratio in (0.08, 0.22, 0.36, 0.5, 0.64, 0.78, 0.92):
+    for ratio in QUALITY_RATIOS:
         check_cancelled()
         stamp = start + max(end - start, 0.0) * ratio
         capture.set(cv2.CAP_PROP_POS_MSEC, max(stamp, 0.0) * 1000)

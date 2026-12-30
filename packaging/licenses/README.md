@@ -1,6 +1,6 @@
 # 模型來源與授權紀錄
 
-查核日期：2026-12-30。桌面線上版在首次啟動時從上游下載模型，離線完整包則隨包提供；缺少時程式在第一次使用時從上游下載，並以 SHA-256 驗證。模型檔不放進 Git。
+查核日期：2026-12-30，新增的分析模型為 2026-12-31。桌面線上版在首次啟動時從上游下載模型，離線完整包則隨包提供；缺少時程式在第一次使用時從上游下載，並以 SHA-256 驗證。模型檔不放進 Git。
 
 ## 人物偵測：YOLOX-Nano
 
@@ -51,8 +51,70 @@ Docker 版與桌面線上版由使用者端從上游下載，桌面離線完整�
 - 模型：OpenAI Whisper，使用 Systran 轉換的 CTranslate2 版本（預設 `faster-whisper-base`）。
 - 授權：MIT，全文見 [Whisper-LICENSE.txt](Whisper-LICENSE.txt)。
 
+## 文字偵測與複核：PP-OCRv6 small
+
+- 作者：PaddlePaddle Authors
+- 偵測來源：https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx/resolve/28fe5895c24fd108c19eb3e8479f4ab385fbfc62/inference.onnx
+- 辨識來源：https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/b8f84f0b80c529de40b4fbb3544b84fa7233a513/inference.onnx 與同目錄的 `inference.yml`
+- 授權：Apache-2.0，全文見 [Apache-2.0-LICENSE.txt](Apache-2.0-LICENSE.txt)。
+- 依據：官方 Hugging Face 模型卡標示 Apache-2.0。直接使用官方 ONNX 檔，未修改。前處理與後處理為自行撰寫。
+
+| 檔案 | 大小（bytes） | SHA-256 |
+|------|---------------|---------|
+| `ppocrv6_small_det.onnx` | 9,880,512 | `d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e` |
+| `ppocrv6_small_rec.onnx` | 21,159,378 | `5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634` |
+| `ppocrv6_small_rec.yml` | 150,579 | `ab078671bb49f06228eadccd34f1bb501e157f7a047095ffb943ba81512c77d1` |
+
+## 自行轉換的權重
+
+以下三個模型由 `packaging/models/` 的腳本轉換，放在 `https://github.com/hesnon1220/video_analyze/releases/download/models-1/`。`.safetensors` 供 GPU 版的 PyTorch 使用，`.onnx` 供 CPU 版的 ONNX Runtime 使用。
+
+## 場景偵測：TransNetV2
+
+- 作者：Tomáš Souček
+- 來源：https://github.com/soCzech/TransNetV2 ，commit `85cef72af9a916bdfd7cc94a670c9cdfbf12d1ed`
+- 授權：MIT，全文見 [TransNetV2-LICENSE.txt](TransNetV2-LICENSE.txt)。
+- 依據與限制：權重放在同一個 MIT 儲存庫，沒有另外聲明。2026-12-31 查過議題區，沒有授權方面的補充說明。
+- 修改：把 TensorFlow 權重轉存為 safetensors，並以相同權重匯出 ONNX。推論程式改編自官方 PyTorch 版本，收錄於 `main/src/auto_amv/pipeline/models/transnetv2.py`。
+
+| 檔案 | 大小（bytes） | SHA-256 |
+|------|---------------|---------|
+| `transnetv2.safetensors` | 30,481,608 | `0e9ad887f2b167241d544fbfedc55ee93d1779d41f3b34dc4c7a4a40202ed622` |
+| `transnetv2.onnx` | 30,525,380 | `326b04d83b9a612fe32cfda883fefd68eb8b86b9ac0d6a523a70338c586c4446` |
+
+## 拍點偵測：Beat This! final0
+
+- 作者：Institute of Computational Perception, JKU Linz, Austria
+- 來源：https://github.com/CPJKU/beat_this ，commit `b95c8ab0c58c2d9fcfd40508ae8dffbc05ac4f5c`；權重 `https://cloud.cp.jku.at/public.php/dav/files/7ik4RrBKTS273gp/final0.ckpt`
+- 授權：MIT，全文見 [BeatThis-LICENSE.txt](BeatThis-LICENSE.txt)。
+- 依據與限制：作者在 README 寫明程式碼與已發佈的權重都採 MIT，並提醒部分訓練資料有著作權，由使用者自行評估。
+- 修改：從 Lightning checkpoint 取出推論權重轉存為 safetensors，並匯出 ONNX。推論程式改編後收錄於 `main/src/auto_amv/pipeline/models/beat_this.py`，其中的 Transformer 上游改編自 BS-RoFormer（MIT，Copyright (c) 2023 Phil Wang）。
+
+| 檔案 | 大小（bytes） | SHA-256 |
+|------|---------------|---------|
+| `beat_this_final0.safetensors` | 81,028,144 | `7adb0975fd60edf87304a6f41fcd3d84e89c7d5dc13c6dfabcf793a504951d01` |
+| `beat_this_final0.onnx` | 81,476,385 | `88ee478a9ef158e30f9eb9cd79da57eb649741ea0edf5a5fbd33f535765ac0bd` |
+
+## 畫面與歌詞語意：SigLIP 2 base-patch16-224
+
+- 作者：Google
+- 來源：https://huggingface.co/google/siglip2-base-patch16-224 ，commit `75de2d55ec2d0b4efc50b3e9ad70dba96a7b2fa2`
+- 授權：Apache-2.0，全文見 [Apache-2.0-LICENSE.txt](Apache-2.0-LICENSE.txt)。
+- 依據：官方 Hugging Face 模型卡標示 Apache-2.0，上游沒有附 NOTICE 檔。
+- 修改：拆成影像與文字兩個編碼器，合併注意力投影、預先算好池化查詢向量，以 FP16 儲存並匯出 ONNX。斷詞檔未修改。隨程式提供的 `semantic_tags.npz` 是用文字編碼器預先算好的標籤向量。
+
+| 檔案 | 大小（bytes） | SHA-256 |
+|------|---------------|---------|
+| `siglip2_vision.safetensors` | 184,602,616 | `fa1aed467c137a5361d15f80e771b2dfbb05d31401f047ae175ec841e84c946f` |
+| `siglip2_vision.onnx` | 185,062,268 | `0bc98934e49a8da7d495bcba9f1922780d710c1a3ed112eed9d3082f5fd30eb4` |
+| `siglip2_text.safetensors` | 564,622,032 | `52a8eddc4ebf21b47456334e71bdb334999be97cb6478cab859ae155c3e02ecb` |
+| `siglip2_text.onnx` | 565,053,584 | `8b9bb119541ef65d3b7d907fbb5f9f479cded31a03b8c1af56395201933840cc` |
+| `siglip2_tokenizer.json` | 34,363,039 | `cb9140fae3ac5122c972d37adf83e1248471a38147ad76f8215c8872c6fd8322` |
+
 # 其他元件
 
+- PyTorch 2.16（CUDA 13.2 版，僅 GPU 版）：以 BSD-3-Clause 為主，另含 Apache-2.0、MIT 等授權。safetensors 為 Apache-2.0，onnxruntime-gpu 1.32 為 MIT。
+- NVIDIA CUDA 13 與 cuDNN 執行階段函式庫（僅 GPU 版）：依 NVIDIA 的授權條款，線上版由使用者端向套件來源下載。
 - Python 3.11.18：python-build-standalone `20261215`，PSF 授權。
 - FFmpeg 8.1：BtbN/FFmpeg-Builds 的 GPL shared 版本，以獨立程序呼叫。固定使用 `autobuild-2026-11-30-12-45`（`n8.1.3-1018-g945159fc5b`）。授權在 `components/tools/*/ffmpeg/LICENSE.txt`，原始碼與建置腳本見 https://github.com/BtbN/FFmpeg-Builds 。若改由自己的主機散佈，需另行保存原始碼。
 - Electron 45.8.3：MIT，Chromium 的第三方授權隨附在視窗目錄。

@@ -49,7 +49,7 @@ def light_videos(directory: Path) -> list[dict[str, Any]]:
     result = []
     fields = (
         "id", "start_time", "end_time", "duration", "detected_end_time", "caption", "shot_scale",
-        "character_score", "interstitial", "has_text", "static", "mood",
+        "character_score", "interstitial", "has_text", "static", "mood", "tags",
     )
     if isinstance(raw, list):
         for video in raw:
@@ -494,7 +494,10 @@ class ProjectService:
         snapshot = project.get("pipeline_snapshot")
         if not isinstance(snapshot, dict):
             snapshot = snapshot_config(self.settings)
-        config = build_project_config(snapshot, project.get("edit_mode") or "balanced", project["settings"])
+        from auto_amv.core.runtime_config import effective_features
+
+        config = build_project_config(snapshot, project.get("edit_mode") or "balanced", project["settings"],
+                                      features=effective_features(self.settings))
         if job is not None:
             rhythm = read_json(self.store.directory(job["id"]) / "work" / "rhythm.json", {}) or {}
             if rhythm:

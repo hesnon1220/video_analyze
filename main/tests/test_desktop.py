@@ -77,6 +77,7 @@ def test_layout_and_environment(tmp_path):
     assert env["TZ"] == "UTC" and "OMP_NUM_THREADS" not in env and "/host/bin" not in env["PATH"]
     for key in ("TEMP", "TMPDIR", "HF_HOME", "NUMBA_CACHE_DIR", "XDG_CONFIG_HOME", "CUDA_CACHE_PATH"):
         assert Path(env[key]).is_relative_to(layout.userdata)
+    assert env["ORT_DISABLE_TELEMETRY"] == "1"
     (tmp_path / "state" / "current.json").write_text(json.dumps({"app": "../x"}))
     with pytest.raises(RuntimeError):
         launcher.load_layout(tmp_path)

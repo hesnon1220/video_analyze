@@ -1,0 +1,159 @@
+{
+  "text_detect": {
+    "label": "文字偵測",
+    "license": "Apache-2.0",
+    "install": [
+      "cpu",
+      "cuda"
+    ],
+    "gpu_mb": 768,
+    "batch": 8,
+    "onnx": [
+      {
+        "file": "ppocrv6_small_det.onnx",
+        "url": "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx/resolve/28fe5895c24fd108c19eb3e8479f4ab385fbfc62/inference.onnx",
+        "sha256": "d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e",
+        "size": 9880512
+      }
+    ]
+  },
+  "text_rec": {
+    "label": "文字複核",
+    "license": "Apache-2.0",
+    "install": [
+      "cpu",
+      "cuda"
+    ],
+    "gpu_mb": 768,
+    "batch": 8,
+    "onnx": [
+      {
+        "file": "ppocrv6_small_rec.onnx",
+        "url": "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/b8f84f0b80c529de40b4fbb3544b84fa7233a513/inference.onnx",
+        "sha256": "5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634",
+        "size": 21159378
+      }
+    ],
+    "shared": [
+      {
+        "file": "ppocrv6_small_rec.yml",
+        "url": "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/b8f84f0b80c529de40b4fbb3544b84fa7233a513/inference.yml",
+        "sha256": "ab078671bb49f06228eadccd34f1bb501e157f7a047095ffb943ba81512c77d1",
+        "size": 150579
+      }
+    ]
+  },
+  "transnet": {
+    "label": "場景偵測",
+    "license": "MIT",
+    "install": [
+      "cuda"
+    ],
+    "gpu_mb": 1024,
+    "batch": 8,
+    "network": "transnetv2:TransNetV2",
+    "half": false,
+    "torch": [
+      {
+        "file": "transnetv2.safetensors",
+        "release": "models-1",
+        "sha256": "0e9ad887f2b167241d544fbfedc55ee93d1779d41f3b34dc4c7a4a40202ed622",
+        "size": 30481608
+      }
+    ],
+    "onnx": [
+      {
+        "file": "transnetv2.onnx",
+        "release": "models-1",
+        "sha256": "326b04d83b9a612fe32cfda883fefd68eb8b86b9ac0d6a523a70338c586c4446",
+        "size": 30525380
+      }
+    ]
+  },
+  "beat_this": {
+    "label": "拍點偵測",
+    "license": "MIT",
+    "install": [
+      "cpu",
+      "cuda"
+    ],
+    "gpu_mb": 1024,
+    "batch": 4,
+    "network": "beat_this:BeatThis",
+    "half": false,
+    "torch": [
+      {
+        "file": "beat_this_final0.safetensors",
+        "release": "models-1",
+        "sha256": "7adb0975fd60edf87304a6f41fcd3d84e89c7d5dc13c6dfabcf793a504951d01",
+        "size": 81028144
+      }
+    ],
+    "onnx": [
+      {
+        "file": "beat_this_final0.onnx",
+        "release": "models-1",
+        "sha256": "88ee478a9ef158e30f9eb9cd79da57eb649741ea0edf5a5fbd33f535765ac0bd",
+        "size": 81476385
+      }
+    ]
+  },
+  "semantic": {
+    "label": "畫面語意",
+    "license": "Apache-2.0",
+    "install": [],
+    "gpu_mb": 1024,
+    "batch": 32,
+    "network": "siglip:VisionEncoder",
+    "half": true,
+    "torch": [
+      {
+        "file": "siglip2_vision.safetensors",
+        "release": "models-1",
+        "sha256": "fa1aed467c137a5361d15f80e771b2dfbb05d31401f047ae175ec841e84c946f",
+        "size": 184602616
+      }
+    ],
+    "onnx": [
+      {
+        "file": "siglip2_vision.onnx",
+        "release": "models-1",
+        "sha256": "0bc98934e49a8da7d495bcba9f1922780d710c1a3ed112eed9d3082f5fd30eb4",
+        "size": 185062268
+      }
+    ]
+  },
+  "semantic_text": {
+    "label": "歌詞語意",
+    "license": "Apache-2.0",
+    "install": [],
+    "gpu_mb": 1280,
+    "batch": 32,
+    "network": "siglip:TextEncoder",
+    "half": true,
+    "torch": [
+      {
+        "file": "siglip2_text.safetensors",
+        "release": "models-1",
+        "sha256": "52a8eddc4ebf21b47456334e71bdb334999be97cb6478cab859ae155c3e02ecb",
+        "size": 564622032
+      }
+    ],
+    "onnx": [
+      {
+        "file": "siglip2_text.onnx",
+        "release": "models-1",
+        "sha256": "8b9bb119541ef65d3b7d907fbb5f9f479cded31a03b8c1af56395201933840cc",
+        "size": 565053584
+      }
+    ],
+    "shared": [
+      {
+        "file": "siglip2_tokenizer.json",
+        "release": "models-1",
+        "sha256": "cb9140fae3ac5122c972d37adf83e1248471a38147ad76f8215c8872c6fd8322",
+        "size": 34363039
+      }
+    ]
+  }
+}

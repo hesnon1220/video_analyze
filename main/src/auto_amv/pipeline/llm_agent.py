@@ -4,6 +4,8 @@ import json
 import logging
 from typing import Any, Callable
 
+from auto_amv.pipeline import embeddings
+from auto_amv.pipeline.director import public_tags
 from auto_amv.pipeline.edit_schema import EditSchemaError, public_plan, validate_edit
 from auto_amv.pipeline.llm_client import chat_completion
 from auto_amv.pipeline.mcp_tools import call_tool
@@ -183,6 +185,7 @@ class _AgentSession:
                         "mood": scene.get("mood"),
                         "shot_scale": scene.get("shot_scale"),
                         "visual_score": scene.get("visual_score"),
+                        **public_tags(scene),
                     }
                 )
         editing = self.config.get("editing") or {}
@@ -205,6 +208,11 @@ class _AgentSession:
         }
 
     def run(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        # Tools run in-process and may read stored vectors. The folder is never sent to the model.
+        with embeddings.storage_scope((self.config.get("runtime") or {}).get("work_dir")):
+            return self._run(name, arguments)
+
+    def _run(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if name not in AGENT_TOOLS:
             raise EditSchemaError("unknown tool")
         _reject_arguments(arguments)
@@ -219,6 +227,7 @@ class _AgentSession:
                     "rhythm": self.rhythm,
                     "config": _public_config(self.config),
                     "lyrics": self.lyrics,
+
                 },
             )
             return public_plan(self.plan)

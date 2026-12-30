@@ -1,2 +1,7 @@
-# GPU 版推論環境。1.26 是最後一個預設使用 CUDA 12 的版本，可與 CTranslate2 共用 CUDA 函式庫。
-onnxruntime-gpu[cuda,cudnn]==1.26.0
+# GPU 版推論環境。PyTorch 2.16 與 ONNX Runtime 1.32 共用 CUDA 13 函式庫，需要 NVIDIA 驅動 580 以上。
+# Windows 的 CUDA 版 PyTorch 只在 download.pytorch.org 提供，由安裝腳本指定來源。
+torch==2.16.0
+safetensors==0.8.0
+onnxruntime-gpu==1.32.0
+# PyTorch 在 Linux 不帶 cuRAND，ONNX Runtime 需要它。
+nvidia-curand==10.4.2.66; sys_platform == "linux"

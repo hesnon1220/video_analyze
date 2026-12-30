@@ -1,6 +1,7 @@
 import cv2
 import numpy as np
 
+from auto_amv.pipeline import textcheck
 from auto_amv.pipeline.captions import describe_scenes
 from auto_amv.pipeline.textcheck import frame_has_text, frame_text_score
 
@@ -300,6 +301,138 @@ def test_letterbox_subtitle_is_marked() -> None:
     for left in (250, 278, 306, 334):
         cv2.rectangle(frame, (left, 288), (left + 6, 294), (245, 245, 245), -1)
     assert frame_has_text(frame)
+
+
+def _signboard() -> np.ndarray:
+    frame = _blank((210, 210, 210))
+    cv2.rectangle(frame, (180, 80), (460, 250), (40, 90, 210), -1)
+    for index, label in enumerate(("A", "B", "C", "D", "E")):
+        cv2.putText(frame, label, (200 + index * 48, 180), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (255, 255, 255), 3)
+    return frame
+
+
+def _poster_columns_frame() -> np.ndarray:
+    frame = _blank((40, 40, 40))
+    for left in (80, 220, 360):
+        cv2.rectangle(frame, (left, 40), (left + 70, 280), (150, 40, 140), -1)
+    return frame
+
+
+def _fail(*_args, **_kwargs):
+    raise AssertionError("later check should have been skipped")
+
+
+def test_max_score_skips_later_checks(monkeypatch) -> None:
+    for name in ("_name_tag_hit", "_subtitle_band", "_color_plates", "_quant_plates"):
+        monkeypatch.setattr(textcheck, name, _fail)
+    frame = _poster_columns_frame()
+    assert frame_text_score(frame) == 0.86
+    wide = cv2.resize(frame, (1920, 1080), interpolation=cv2.INTER_NEAREST)
+    calls = []
+    original = textcheck._score_resized
+    monkeypatch.setattr(textcheck, "_score_resized", lambda f: calls.append(f.shape) or original(f))
+    assert frame_text_score(wide) == 0.86
+    assert len(calls) == 1
+
+
+def test_lower_score_skips_checks_below_it(monkeypatch) -> None:
+    monkeypatch.setattr(textcheck, "_color_plates", _fail)
+    monkeypatch.setattr(textcheck, "_quant_plates", _fail)
+    monkeypatch.setattr(textcheck, "_subtitle_band", lambda _f: True)
+    assert frame_text_score(_blank()) == 0.83
+    monkeypatch.setattr(textcheck, "_subtitle_band", _fail)
+    monkeypatch.setattr(textcheck, "_name_tag_hit", lambda _f: True)
+    assert frame_text_score(_blank()) == 0.84
+
+
+def test_plate_hit_skips_remaining_plates(monkeypatch) -> None:
+    frame = _signboard()
+    monkeypatch.setattr(textcheck, "_quant_plates", _fail)
+    assert frame_text_score(frame) == 0.82
+    monkeypatch.undo()
+    monkeypatch.setattr(textcheck, "_color_plates", lambda _f: [])
+    assert frame_text_score(frame) == 0.82
+
+
+def test_color_conversions_are_shared_per_frame(monkeypatch) -> None:
+    original = cv2.cvtColor
+    full_frame_calls = []
+
+    def counting(image, code, *args, **kwargs):
+        if image.shape[:2] == (360, 640):
+            full_frame_calls.append(code)
+        return original(image, code, *args, **kwargs)
+
+    monkeypatch.setattr(cv2, "cvtColor", counting)
+    assert frame_text_score(_blank()) == 0.0
+    assert sorted(full_frame_calls) == sorted([cv2.COLOR_BGR2GRAY, cv2.COLOR_BGR2HSV])
+    assert textcheck._shared.entry is None
+
+
+def test_shared_conversions_are_released_on_error(monkeypatch) -> None:
+    monkeypatch.setattr(textcheck, "_dark_slogan_count", _fail)
+    try:
+        frame_text_score(_blank())
+    except AssertionError:
+        pass
+    assert textcheck._shared.entry is None
+
+
+def test_busy_rows_matches_per_row_count() -> None:
+    rng = np.random.default_rng(7)
+    for height, width in ((40, 120), (15, 23), (90, 300)):
+        roi = rng.integers(0, 256, (height, width, 3), dtype=np.uint8)
+        gray = cv2.GaussianBlur(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY), (3, 3), 0)
+        _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        counts = np.asarray([int(np.sum(binary[r, 1:] != binary[r, :-1])) for r in range(height)])
+        expected = (float(np.mean(counts >= 8)), int(counts.max()))
+        assert textcheck._busy_rows(roi) == expected
+    assert textcheck._busy_rows(_blank()[:30, :60]) == (0.0, 0)
+
+
+def test_kmeans_uses_sampled_pixels(monkeypatch) -> None:
+    original = cv2.kmeans
+    sizes = []
+
+    def recording(data, *args, **kwargs):
+        sizes.append(len(data))
+        return original(data, *args, **kwargs)
+
+    monkeypatch.setattr(cv2, "kmeans", recording)
+    plates = textcheck._color_plates(_signboard())
+    assert len(sizes) == 1 and sizes[0] <= 640 * 360 // 8
+    assert (180, 80, 281, 171) in plates
+
+
+def test_color_plates_are_deterministic() -> None:
+    rng = np.random.default_rng(3)
+    noise = rng.integers(0, 256, (6, 8, 3), dtype=np.uint8)
+    frame = cv2.resize(noise, (640, 360), interpolation=cv2.INTER_NEAREST)
+    first = textcheck._color_plates(frame)
+    assert first
+    cv2.setRNGSeed(12345)
+    assert textcheck._color_plates(frame) == first
+
+
+def test_nearest_center_assigns_closest_cluster() -> None:
+    rng = np.random.default_rng(5)
+    frame = rng.integers(0, 256, (20, 30, 3), dtype=np.uint8)
+    centers = rng.uniform(0, 255, (7, 3)).astype(np.float32)
+    dist = ((frame[:, :, None, :].astype(np.float32) - centers) ** 2).sum(axis=3)
+    assert np.array_equal(textcheck._nearest_center(frame, centers), dist.argmin(axis=2))
+
+
+def test_quant_plates_skip_sparse_colors(monkeypatch) -> None:
+    frame = _signboard()
+    expected = textcheck._quant_plates(frame)
+    assert expected
+    for index in range(20):
+        frame[5 + index * 3, 10:30] = (index % 10 * 28, 28 * (index // 10) + 100, 250)
+    original = cv2.morphologyEx
+    calls = []
+    monkeypatch.setattr(cv2, "morphologyEx", lambda *a, **k: calls.append(1) or original(*a, **k))
+    assert textcheck._quant_plates(frame) == expected
+    assert len(calls) < 10
 
 
 def test_describe_scenes_marks_still_frames_static(tmp_path) -> None:

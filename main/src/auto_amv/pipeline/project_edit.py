@@ -16,10 +16,20 @@ from auto_amv.pipeline.overrides import (
 )
 from auto_amv.pipeline.planner import (
     _choose_transition,
+    _clear_start,
+    _duplicate_penalty,
+    _keyword_lyric_scale,
     _length_fit,
     _lyric_at,
     _lyric_scene_bonus,
+    _NearDuplicates,
+    _same_section,
     _section_scene_bonus,
+    _semantic_index,
+    _small_text_penalty,
+    _stored_text,
+    _subtitle_bands,
+    _text_spans,
     build_beat_segments,
 )
 from auto_amv.pipeline.similarity import scenes_are_duplicate
@@ -611,6 +621,46 @@ def _fit(
     return round(source, 3), round(take, 3), round(rate, 4)
 
 
+class _StoredText:
+    """Text samples of the scenes in one planning run, judged against the current subtitles."""
+
+    def __init__(self, config: Optional[dict[str, Any]]):
+        self.config = config
+        self.bands: Optional[tuple] = None
+        self.scenes: dict[int, tuple[dict[str, Any], list[dict[str, Any]], list[tuple[float, float]]]] = {}
+
+    def spans(self, scene: dict[str, Any]) -> tuple[list[dict[str, Any]], list[tuple[float, float]]]:
+        if not scene.get("text_samples"):
+            return [], []
+        entry = self.scenes.get(id(scene))
+        if entry is None:
+            samples = _stored_text(scene)
+            spans: list[tuple[float, float]] = []
+            if samples:
+                if self.bands is None:
+                    self.bands = _subtitle_bands(self.config)
+                spans = _text_spans(samples, self.bands)
+            entry = self.scenes[id(scene)] = (scene, samples, spans)
+        return entry[1], entry[2]
+
+    def place(
+        self,
+        scene: dict[str, Any],
+        start: float,
+        end: float,
+        fitted: tuple[float, float, float],
+    ) -> tuple[tuple[float, float, float], bool]:
+        """Move a fitted clip off stored text. Returns the clip and whether it is clear."""
+        samples, spans = self.spans(scene)
+        if not spans:
+            return fitted, True
+        source, take, rate = fitted
+        moved = _clear_start(samples, start, end, source, take, self.bands, spans)
+        if moved is None:
+            return fitted, False
+        return (moved, take, rate), True
+
+
 def plan_fixed(
     directory: Path,
     cuts: dict[str, Any],
@@ -673,6 +723,15 @@ def plan_fixed(
     visual_weight = float(editing.get("visual_weight", 0.45))
     character_weight = float(editing.get("character_weight", 0.12))
     remain = max(0.0, 1.0 - visual_weight - character_weight)
+    # Only stored vectors are read here: this also runs inside API requests.
+    semantic = _semantic_index(config, videos, work)
+    keyword_scale = _keyword_lyric_scale(config)
+    duplicate_penalty = _duplicate_penalty(config) if semantic is not None else 0.0
+    duplicates = _NearDuplicates(semantic) if semantic is not None and duplicate_penalty else None
+    stored_text = _StoredText(config)
+
+    def row_of(video_id: Any, scene_id: Any) -> Optional[int]:
+        return semantic.row(video_id, scene_id) if semantic is not None else None
 
     candidates: list[dict[str, Any]] = []
     for (video_id, scene_id), (video, scene) in catalog.items():
@@ -692,6 +751,8 @@ def plan_fixed(
                     "end": part["end_time"],
                     "video": video,
                     "scene": scene,
+                    "row": row_of(video_id, scene_id),
+                    "text_penalty": _small_text_penalty(scene, config),
                 }
             )
 
@@ -811,13 +872,23 @@ def plan_fixed(
                 kept["timeline_end"] = segment["end"]
                 reserved[index] = kept
 
-    def make_clip(index: int, segment: dict[str, Any], candidate: dict[str, Any]) -> Optional[dict[str, Any]]:
+    def place(
+        segment: dict[str, Any], candidate: dict[str, Any]
+    ) -> tuple[Optional[tuple[float, float, float]], bool]:
         need = float(segment["end"]) - float(segment["start"])
         old = previous.get(segment["id"])
         preferred_start = None
         if old is not None and key_of(old) == (candidate["video_id"], candidate["scene_id"]):
             preferred_start = float(old.get("source_start") or 0.0)
         fitted = _fit(candidate["start"], candidate["end"], need, preferred_start)
+        if fitted is None or (preferred_start is not None and old.get("manual_source")):
+            return fitted, True
+        return stored_text.place(candidate["scene"], candidate["start"], candidate["end"], fitted)
+
+    def make_clip(index: int, segment: dict[str, Any], candidate: dict[str, Any]) -> Optional[dict[str, Any]]:
+        need = float(segment["end"]) - float(segment["start"])
+        old = previous.get(segment["id"])
+        fitted, _ = place(segment, candidate)
         if fitted is None:
             return None
         source, take, rate = fitted
@@ -869,6 +940,7 @@ def plan_fixed(
         }
 
     ranked_cache: dict[int, list[dict[str, Any]]] = {}
+    scored_cache: dict[int, list[tuple[float, dict[str, Any]]]] = {}
 
     def ranked(index: int) -> list[dict[str, Any]]:
         if index in ranked_cache:
@@ -879,6 +951,9 @@ def plan_fixed(
         label = str(section.get("label") or "")
         lyric = _lyric_at(lyrics, float(segment["start"]), float(segment["end"]))
         old = previous.get(segment["id"])
+        span_scores = None
+        if semantic is not None and semantic.lyric_weight:
+            span_scores = semantic.span_scores(lyrics, float(segment["start"]), float(segment["end"]))
         scored = []
         for candidate in candidates:
             video_id, scene_id = candidate["video_id"], candidate["scene_id"]
@@ -922,11 +997,28 @@ def plan_fixed(
                 "shot_scale": str(scene.get("shot_scale") or "medium"),
                 "mood": str(scene.get("mood") or "calm"),
             })
-            score += _lyric_scene_bonus(lyric, {
+            lyric_bonus = _lyric_scene_bonus(lyric, {
                 "caption": str(scene.get("caption") or ""),
                 "shot_scale": str(scene.get("shot_scale") or "medium"),
                 "mood": str(scene.get("mood") or "calm"),
             })
+            row = candidate["row"]
+            if span_scores is not None and row is not None:
+                score += lyric_bonus * keyword_scale
+                score += semantic.lyric_bonus(span_scores, row)
+            else:
+                score += lyric_bonus
+            if candidate["text_penalty"]:
+                score -= candidate["text_penalty"]
+            if not scene.get("has_text") and stored_text.spans(scene)[1] and not place(segment, candidate)[1]:
+                score -= 1.5
+            if (
+                duplicates is not None
+                and replacing
+                and row is not None
+                and semantic.near_duplicate(row, row_of(*key_of(old)))
+            ):
+                score -= duplicate_penalty
             if length + 0.0005 >= need:
                 score += 1.0
             if scene.get("material_status") == "preferred":
@@ -945,7 +1037,44 @@ def plan_fixed(
         scored.sort(key=lambda pair: -pair[0])
         result = [candidate for _, candidate in scored]
         ranked_cache[index] = result
+        scored_cache[index] = scored
         return result
+
+    def label_at(index: int) -> str:
+        section = section_at(rhythm.get("sections") or [], float(segments[index]["start"])) or {}
+        return str(section.get("label") or "")
+
+    def ranked_for(index: int, selected: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:
+        """Ranking adjusted for the clips already chosen around this segment."""
+        order = ranked(index)
+        if semantic is None or not selected or not order:
+            return order
+        joins = []
+        for side in (index - 1, index + 1):
+            if side in selected:
+                other = row_of(*key_of(selected[side]))
+                same_section = _same_section(label_at(side), label_at(index))
+                if other is not None and same_section is not None:
+                    joins.append((other, same_section))
+        near: set[int] = set()
+        if duplicates is not None:
+            for chosen in selected.values():
+                other = row_of(*key_of(chosen))
+                if other is not None:
+                    near.update(duplicates.near(other))
+        if not joins and not near:
+            return order
+        adjusted = []
+        for score, candidate in scored_cache[index]:
+            row = candidate["row"]
+            if row is not None:
+                if joins:
+                    score += sum(semantic.flow_bonus(other, row, flag) for other, flag in joins) / len(joins)
+                if row in near:
+                    score -= duplicate_penalty
+            adjusted.append((score, candidate))
+        adjusted.sort(key=lambda pair: -pair[0])
+        return [candidate for _, candidate in adjusted]
 
     base = dict(reserved)
     if mode == "cuts":
@@ -986,7 +1115,7 @@ def plan_fixed(
         for index in remaining:
             segment = segments[index]
             chosen = None
-            for candidate in ranked(index):
+            for candidate in ranked_for(index, selected):
                 clip = make_clip(index, segment, candidate)
                 if clip is not None and compatible(clip, selected):
                     chosen = clip

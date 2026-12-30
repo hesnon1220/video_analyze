@@ -5,7 +5,23 @@ from typing import Any, Optional
 
 from auto_amv.core.cancellation import check_cancelled
 from auto_amv.pipeline.edit_schema import EditSchemaError, validate_edit
-from auto_amv.pipeline.fit_score import load_spectrum, public_fit_score, score_edit
+from auto_amv.pipeline.fit_score import (
+    blend_similarity,
+    load_semantic_index,
+    load_spectrum,
+    public_fit_score,
+    score_edit,
+    semantic_blend,
+)
+from auto_amv.pipeline.planner import (
+    _clear_start,
+    _duplicate_penalty,
+    _NearDuplicates,
+    _small_text_penalty,
+    _stored_text,
+    _stored_window_has_text,
+    _subtitle_bands,
+)
 from auto_amv.pipeline.similarity import scenes_are_duplicate
 from auto_amv.pipeline.vectors import cosine_similarity
 
@@ -16,14 +32,16 @@ def refine_edit(
     rhythm: dict[str, Any],
     config: Optional[dict[str, Any]] = None,
     audio_path: Optional[Any] = None,
+    semantic_index: Optional[Any] = None,
 ) -> dict[str, Any]:
     settings = (config or {}).get("refine") or {}
     max_rounds = int(settings.get("max_rounds", 5))
     min_delta = float(settings.get("min_delta", 0.004))
     spectrum = load_spectrum(audio_path)
+    extra = _index_arg(semantic_index, config, videos)
     current = validate_edit(plan, videos, float(rhythm.get("duration") or plan.get("audio_duration") or 0.0))
     best = copy.deepcopy(current)
-    best_score = score_edit(best, videos, rhythm, audio_path=audio_path, config=config, spectrum=spectrum)
+    best_score = score_edit(best, videos, rhythm, audio_path=audio_path, config=config, spectrum=spectrum, **extra)
     history = [{"round": 0, "score": public_fit_score(best_score), "actions": []}]
     converged = False
     for round_index in range(1, max_rounds + 1):
@@ -34,6 +52,7 @@ def refine_edit(
             rhythm,
             best_score,
             config=config,
+            **extra,
         )
         if not actions:
             converged = True
@@ -43,7 +62,7 @@ def refine_edit(
         except EditSchemaError:
             converged = True
             break
-        candidate_score = score_edit(candidate, videos, rhythm, audio_path=audio_path, config=config, spectrum=spectrum)
+        candidate_score = score_edit(candidate, videos, rhythm, audio_path=audio_path, config=config, spectrum=spectrum, **extra)
         history.append({"round": round_index, "score": public_fit_score(candidate_score), "actions": actions})
         if float(candidate_score["total"]) >= float(best_score["total"]) + min_delta:
             best = candidate
@@ -94,20 +113,32 @@ def adjust_edit(
     score: Optional[dict[str, Any]] = None,
     config: Optional[dict[str, Any]] = None,
     audio_path: Optional[Any] = None,
+    semantic_index: Optional[Any] = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    current_score = score or score_edit(plan, videos, rhythm, audio_path=audio_path, config=config)
+    extra = _index_arg(semantic_index, config, videos)
+    current_score = score or score_edit(plan, videos, rhythm, audio_path=audio_path, config=config, **extra)
     updated = copy.deepcopy(plan)
     original = copy.deepcopy(plan)
     actions: list[dict[str, Any]] = []
-    updated, flash_actions = drop_spikes(updated, videos, current_score, config)
+    updated, flash_actions = drop_spikes(updated, videos, current_score, config, **extra)
     actions.extend(flash_actions)
     updated, snap_actions = _snap_offbeat_cuts(updated, rhythm, config)
     actions.extend(snap_actions)
-    updated, replace_actions = _replace_weak_joins(updated, videos, current_score, config)
+    updated, replace_actions = _replace_weak_joins(updated, videos, current_score, config, **extra)
     actions.extend(replace_actions)
     updated = restore_locked_clips(updated, original, locked_from_config(config))
     _reindex(updated)
     return updated, actions
+
+
+def _index_arg(
+    semantic_index: Optional[Any],
+    config: Optional[dict[str, Any]],
+    videos: list[dict[str, Any]],
+) -> dict[str, Any]:
+    if semantic_index is None:
+        semantic_index = load_semantic_index(config, videos)
+    return {} if semantic_index is None else {"semantic_index": semantic_index}
 
 
 def locked_from_config(config: Optional[dict[str, Any]]) -> set[int]:
@@ -142,10 +173,12 @@ def drop_spikes(
     videos: list[dict[str, Any]],
     score: Optional[dict[str, Any]] = None,
     config: Optional[dict[str, Any]] = None,
+    semantic_index: Optional[Any] = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     islands = list((score or {}).get("flash_islands") or [])
     if not islands:
         return plan, []
+    extra = _index_arg(semantic_index, config, videos)
     catalog = _scene_lookup(videos)
     clips = [dict(item) for item in plan.get("clips") or []]
     actions = []
@@ -158,8 +191,15 @@ def drop_spikes(
         if scene is None:
             continue
         shifted = _shift_away_from_flash(clip, island, scene)
+        if shifted is not None and scene.get("text_samples") and _stored_window_has_text(
+            scene["text_samples"],
+            float(shifted["source_start"]),
+            float(shifted["source_duration"]),
+            _subtitle_bands(config),
+        ):
+            shifted = None
         if shifted is None:
-            replacement = _best_replacement(clips, index, videos, config, avoid_flash=True)
+            replacement = _best_replacement(clips, index, videos, config, avoid_flash=True, **extra)
             if replacement is None:
                 continue
             clips[index] = replacement
@@ -193,6 +233,7 @@ def replace_clip(
     index: int,
     video_id: str,
     scene_id: int,
+    config: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     clips = [dict(item) for item in plan.get("clips") or []]
     if index < 0 or index >= len(clips):
@@ -201,7 +242,7 @@ def replace_clip(
     scene = catalog.get((str(video_id), int(scene_id)))
     if scene is None:
         raise EditSchemaError("clip refers to an unknown scene")
-    clips[index] = _clip_from_scene(clips[index], scene)
+    clips[index] = _clip_from_scene(clips[index], scene, config)
     updated = dict(plan)
     updated["clips"] = clips
     _reindex(updated)
@@ -240,6 +281,7 @@ def _replace_weak_joins(
     videos: list[dict[str, Any]],
     score: dict[str, Any],
     config: Optional[dict[str, Any]],
+    semantic_index: Optional[Any] = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     weak = [item for item in score.get("issues") or [] if item.get("kind") == "weak_continuity"]
     if not weak:
@@ -251,7 +293,7 @@ def _replace_weak_joins(
         index = int(issue.get("index") or 0)
         if index <= 0 or index >= len(clips) or index in locked_from_config(config):
             continue
-        replacement = _best_replacement(clips, index, videos, config, used=used)
+        replacement = _best_replacement(clips, index, videos, config, used=used, semantic_index=semantic_index)
         if replacement is None:
             continue
         previous_key = (str(clips[index]["video_id"]), int(clips[index]["scene_id"]))
@@ -342,6 +384,7 @@ def _best_replacement(
     config: Optional[dict[str, Any]],
     used: Optional[set[tuple[str, int]]] = None,
     avoid_flash: bool = False,
+    semantic_index: Optional[Any] = None,
 ) -> Optional[dict[str, Any]]:
     current = clips[index]
     need = float(current["timeline_end"]) - float(current["timeline_start"])
@@ -350,6 +393,15 @@ def _best_replacement(
     following = clips[index + 1] if index + 1 < len(clips) else None
     best = None
     best_score = float("-inf")
+    blend = semantic_blend(config) if semantic_index is not None else 0.0
+    duplicates = None
+    duplicate_penalty = _duplicate_penalty(config) if semantic_index is not None else 0.0
+    if duplicate_penalty:
+        duplicates = _NearDuplicates(semantic_index)
+        for position, clip in enumerate(clips):
+            if position != index:
+                duplicates.add(semantic_index.row(clip.get("video_id"), clip.get("scene_id")))
+    bands = None
     for scene in _candidate_scenes(videos):
         key = (scene["video_id"], int(scene["scene_id"]))
         if key in used and key != (str(current["video_id"]), int(current["scene_id"])):
@@ -360,14 +412,27 @@ def _best_replacement(
             continue
         if _repeats(scene, clips, index, config):
             continue
+        if scene.get("text_samples"):
+            if bands is None:
+                bands = _subtitle_bands(config)
+            if not _place_clear(_clip_from_scene(current, scene, avoid_text=False), scene, bands):
+                continue
         score = float(scene.get("visual_score") or 0.5)
+        if "text_score" in scene:
+            score -= _small_text_penalty(scene, config)
+        if duplicates is not None and duplicates.hit(semantic_index.row(scene["video_id"], scene["scene_id"])):
+            score -= duplicate_penalty
         if previous is not None:
             similarity = cosine_similarity(previous.get("vector"), scene.get("vector"))
+            if blend > 0:
+                similarity = blend_similarity(similarity, semantic_index, previous, scene, blend)
             if similarity is not None:
                 same = str(previous.get("section") or "") == str(current.get("section") or "")
                 score += similarity if same else (1.0 - similarity) * 0.6
         if following is not None:
             similarity = cosine_similarity(scene.get("vector"), following.get("vector"))
+            if blend > 0:
+                similarity = blend_similarity(similarity, semantic_index, scene, following, blend)
             if similarity is not None:
                 same = str(current.get("section") or "") == str(following.get("section") or "")
                 score += 0.8 * (similarity if same else (1.0 - similarity) * 0.6)
@@ -378,10 +443,31 @@ def _best_replacement(
             best = scene
     if best is None:
         return None
-    return _clip_from_scene(current, best)
+    return _clip_from_scene(current, best, config)
 
 
-def _clip_from_scene(clip: dict[str, Any], scene: dict[str, Any]) -> dict[str, Any]:
+def _place_clear(clip: dict[str, Any], scene: dict[str, Any], bands: tuple) -> bool:
+    """Shift a clip off stored text inside its scene. False when no clear stretch exists."""
+    moved = _clear_start(
+        scene["text_samples"],
+        float(clip["window_start"]),
+        float(clip["window_end"]),
+        float(clip["source_start"]),
+        float(clip["source_duration"]),
+        bands,
+    )
+    if moved is None:
+        return False
+    clip["source_start"] = round(moved, 3)
+    return True
+
+
+def _clip_from_scene(
+    clip: dict[str, Any],
+    scene: dict[str, Any],
+    config: Optional[dict[str, Any]] = None,
+    avoid_text: bool = True,
+) -> dict[str, Any]:
     need = float(clip["timeline_end"]) - float(clip["timeline_start"])
     source_start = float(scene["start_time"])
     if float(scene["scene_duration"]) > need:
@@ -404,6 +490,8 @@ def _clip_from_scene(clip: dict[str, Any], scene: dict[str, Any]) -> dict[str, A
     updated["window_end"] = window_end
     updated["caption"] = scene.get("caption") or ""
     updated["vector"] = scene.get("vector")
+    if avoid_text and scene.get("text_samples"):
+        _place_clear(updated, scene, _subtitle_bands(config))
     return updated
 
 
@@ -433,6 +521,13 @@ def _candidate_scenes(videos: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 or scene.get("material_status") == "excluded"
             ):
                 continue
+            extra: dict[str, Any] = {}
+            samples = _stored_text(scene)
+            if any(sample.get("boxes") for sample in samples):
+                extra["text_samples"] = samples
+            if scene.get("text_method") == "ppocr" and scene.get("text_score"):
+                extra["text_method"] = "ppocr"
+                extra["text_score"] = scene["text_score"]
             pool.append(
                 {
                     "video_id": str(video.get("id")),
@@ -452,6 +547,7 @@ def _candidate_scenes(videos: list[dict[str, Any]]) -> list[dict[str, Any]]:
                         float(scene["end_time"]),
                     ),
                     "id": int(scene["id"]),
+                    **extra,
                 }
             )
     return pool

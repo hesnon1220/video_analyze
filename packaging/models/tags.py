@@ -1,0 +1,108 @@
+"""Fixed vocabulary for describing shots. Each entry is (label shown to users, value, prompts).
+
+`value` maps a label onto the existing shot_scale and mood fields, or names a role for other groups.
+"""
+
+TEMPLATE = "this is a photo of {}."
+
+TAGS = {
+    "scale": [
+        ("特寫", "close", ["a close-up of a face", "an extreme close-up", "a face filling the frame",
+                          "a close-up of an object"]),
+        ("中景", "medium", ["a medium shot", "a person shown from the chest up",
+                           "people shown from the waist up"]),
+        ("遠景", "wide", ["a wide shot", "a long shot of a room", "full body figures far away",
+                         "a wide view of a landscape"]),
+    ],
+    "people": [
+        ("單人", "one", ["one person alone", "a single character", "solo", "one character"]),
+        ("雙人", "two", ["two people together", "two characters facing each other", "two characters",
+                        "a pair of people"]),
+        ("多人", "many", ["a group of people", "a crowd of many people", "three characters", "multiple people",
+                         "a group of characters"]),
+        ("無人", "none", ["an empty scene with no people", "scenery without any people", "no humans", "scenery",
+                         "an empty room", "a still life object"]),
+    ],
+    "place": [
+        ("天空", "", ["a blue sky with clouds", "the open sky"]),
+        ("海邊", "", ["the sea and a beach", "ocean waves"]),
+        ("教室", "", ["a school classroom", "students in a classroom"]),
+        ("校園", "", ["a school building and schoolyard", "a school hallway"]),
+        ("街道", "", ["a city street", "a street with buildings"]),
+        ("夜晚", "", ["a night scene", "a city at night under the moon"]),
+        ("夕陽", "", ["a sunset sky", "a scene at dusk in orange light"]),
+        ("星空", "", ["a starry night sky", "stars and the milky way"]),
+        ("房間", "", ["inside a bedroom", "the interior of a room at home"]),
+        ("辦公室", "", ["an office interior", "people working at desks in an office"]),
+        ("餐桌", "", ["a restaurant or cafe", "people eating at a dining table"]),
+        ("森林", "", ["a forest with trees", "a path through the woods"]),
+        ("山野", "", ["mountains and fields", "a grassy meadow"]),
+        ("花", "", ["flowers blooming", "cherry blossoms"]),
+        ("雨", "", ["rain falling", "people with umbrellas in the rain"]),
+        ("雪", "", ["a snowy landscape", "snow falling in winter"]),
+        ("車站", "", ["a train station platform", "inside a train carriage"]),
+        ("屋頂", "", ["on a rooftop", "a rooftop overlooking the city"]),
+        ("城堡", "", ["a castle or palace", "a grand fantasy hall"]),
+        ("書房", "", ["a library with bookshelves", "rows of books"]),
+        ("廢墟", "", ["ruins and destroyed buildings", "a battlefield wasteland"]),
+        ("舞台", "", ["a concert stage with lights", "a performance on stage"]),
+        ("運動場", "", ["a sports field", "a gymnasium or stadium"]),
+        ("水邊", "", ["underwater", "a river or lake"]),
+        ("宇宙", "", ["outer space with planets", "a spaceship in space"]),
+        ("抽象背景", "", ["an abstract colorful background", "a plain stylized background"]),
+    ],
+    "action": [
+        ("奔跑", "", ["a person running", "characters running fast"]),
+        ("戰鬥", "", ["a fight scene", "characters fighting with weapons", "an intense battle"]),
+        ("擁抱", "", ["two people hugging", "an embrace"]),
+        ("牽手", "", ["holding hands", "two hands reaching for each other"]),
+        ("哭泣", "", ["a person crying with tears", "tears running down a face"]),
+        ("大笑", "", ["a person laughing out loud", "a character laughing happily"]),
+        ("吶喊", "", ["a person shouting", "a character screaming"]),
+        ("行走", "", ["people walking", "a character walking away"]),
+        ("跳舞", "", ["people dancing", "a dancer performing"]),
+        ("演奏歌唱", "", ["a person singing into a microphone", "playing a musical instrument"]),
+        ("飛翔", "", ["flying through the air", "falling through the sky"]),
+        ("爆炸", "", ["an explosion with fire", "flames and smoke"]),
+        ("魔法", "", ["casting magic with glowing light", "magical energy effects"]),
+        ("用餐", "", ["eating food", "a meal on a table"]),
+        ("躺臥", "", ["a person sleeping", "lying in bed"]),
+        ("背影", "", ["a character seen from behind", "the back of a person"]),
+        ("運動", "", ["playing sports", "athletes competing"]),
+        ("駕駛", "", ["driving a car", "a vehicle speeding on a road"]),
+    ],
+    "mood": [
+        ("陰鬱", "dark", ["a dark and gloomy scene", "a sad and lonely atmosphere"]),
+        ("明亮", "vivid", ["a bright and colorful cheerful scene", "a vivid joyful atmosphere"]),
+        ("緊張", "tense", ["a tense and dramatic action scene", "an intense and dangerous moment"]),
+        ("平靜", "calm", ["a calm and peaceful scene", "a quiet gentle atmosphere"]),
+    ],
+    "feeling": [
+        ("開心", "", ["a happy and joyful moment", "a cheerful smile"]),
+        ("悲傷", "", ["a sad and sorrowful moment", "a sorrowful face"]),
+        ("憤怒", "", ["an angry character", "a furious face"]),
+        ("驚訝", "", ["a surprised and shocked character", "a shocked face"]),
+        ("害羞", "", ["an embarrassed blushing face", "a flustered and shy expression"]),
+        ("浪漫", "", ["a romantic moment between a couple", "a couple in love"]),
+        ("孤獨", "", ["a lonely and melancholic scene", "someone sitting alone"]),
+        ("恐懼", "", ["a frightening and scary scene", "a terrified face"]),
+        ("決心", "", ["a determined and serious expression", "a confident determined look"]),
+        ("溫馨", "", ["a warm and heartwarming scene", "a cozy heartwarming moment"]),
+    ],
+}
+
+# Offsets added to each label's cosine similarity. Some prompts score higher on every image;
+# these were measured on sample frames from two anime series.
+BIAS = {
+    "單人": 0.0, "雙人": -0.005, "多人": 0.005, "無人": -0.005, "天空": 0.001, "海邊": 0.007,
+    "教室": -0.003, "校園": 0.002, "街道": 0.008, "夜晚": -0.008, "夕陽": -0.003, "星空": 0.003,
+    "房間": -0.007, "辦公室": 0.01, "餐桌": 0.005, "森林": 0.014, "山野": 0.008, "花": -0.013,
+    "雨": -0.002, "雪": -0.003, "車站": 0.001, "屋頂": -0.005, "城堡": -0.014, "書房": 0.01,
+    "廢墟": 0.0, "舞台": 0.0, "運動場": 0.003, "水邊": -0.001, "宇宙": 0.005, "抽象背景": -0.017,
+    "奔跑": -0.008, "戰鬥": -0.011, "擁抱": -0.008, "牽手": 0.009, "哭泣": -0.022, "大笑": -0.013,
+    "吶喊": -0.012, "行走": -0.006, "跳舞": 0.01, "演奏歌唱": 0.006, "飛翔": -0.005, "爆炸": 0.033,
+    "魔法": -0.004, "用餐": 0.009, "躺臥": -0.006, "背影": -0.02, "運動": 0.01, "駕駛": 0.029,
+    "開心": -0.001, "悲傷": -0.002, "憤怒": 0.001, "驚訝": -0.005, "害羞": -0.02, "浪漫": 0.01,
+    "孤獨": 0.006, "恐懼": 0.01, "決心": 0.005, "溫馨": -0.017, "陰鬱": 0.015, "明亮": -0.007,
+    "緊張": -0.006, "平靜": -0.002,
+}

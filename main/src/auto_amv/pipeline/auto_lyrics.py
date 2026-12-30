@@ -19,6 +19,7 @@ from auto_amv.core.project_io import read_json, write_json
 from auto_amv.pipeline import auto_lyrics_align as alignment
 from auto_amv.pipeline import auto_lyrics_annotation as annotations
 from auto_amv.pipeline import auto_lyrics_audio as audio
+from auto_amv.pipeline import auto_lyrics_sources as sources
 from auto_amv.pipeline import auto_lyrics_web as web
 from auto_amv.pipeline import stems
 from auto_amv.pipeline.llm_client import chat_completion
@@ -38,6 +39,7 @@ SUBTITLE_TOOLS = (
     "review_subtitles",
 )
 _active_session: ContextVar[Any] = ContextVar("auto_lyrics_session", default=None)
+_REPEAT = re.compile(r"(.{1,6}?)\1{5,}")
 
 
 class AutoLyricsTimeout(RuntimeError):
@@ -49,8 +51,8 @@ class _Cancelled(BaseException):
         self.original = original
 
 
-def search_lyrics(query: str, title: str = "", artist: str = "", duration: float = 0) -> list:
-    return web.search(query, title=title, artist=artist, duration=duration)
+def search_lyrics(query: str, title: str = "", artist: str = "", duration: float = 0, **options) -> list:
+    return web.search(query, title=title, artist=artist, duration=duration, **options)
 
 
 def fetch_lyrics(candidate_id: str) -> dict:
@@ -62,8 +64,40 @@ def annotate_lyrics(
     language: str = "auto",
     annotation: str = "auto",
     reading_dict: dict | None = None,
+    web_readings: dict | None = None,
 ) -> list:
+    if web_readings and isinstance(reading_dict or {}, dict):
+        resolved = annotations.normalize_language(language)
+        if resolved == "auto":
+            resolved = annotations.detect_language(
+                "\n".join(str(line.get("text") or "") if isinstance(line, dict) else str(line) for line in lines))
+        if resolved == "ja":
+            return [
+                annotations.annotate(
+                    [line], language=resolved, annotation=annotation,
+                    reading_dict=_with_web_readings(reading_dict or {}, web_readings, line),
+                )[0]
+                for line in lines
+            ]
     return annotations.annotate(lines, language=language, annotation=annotation, reading_dict=reading_dict)
+
+
+def _with_web_readings(reading_dict: dict, web_readings: Any, line: Any) -> dict:
+    """Add the readings a lyric site gave for this line; the user's dictionary wins."""
+    if not isinstance(web_readings, dict) or not isinstance(line, dict):
+        return reading_dict
+    supplied = web_readings.get(str(line.get("text") or ""))
+    if not isinstance(supplied, dict):
+        return reading_dict
+    supplied = {str(k): str(v) for k, v in supplied.items()
+                if re.fullmatch(f"[{annotations.HAN}]+", str(k)) and re.fullmatch(f"[{annotations.KANA}]+", str(v))}
+    return {**supplied, **reading_dict}
+
+
+def saved_readings(work_dir: Path) -> dict:
+    saved = read_json(Path(work_dir) / "auto_lyrics.json", {}) or {}
+    readings = saved.get("readings") if isinstance(saved, dict) else None
+    return readings if isinstance(readings, dict) else {}
 
 
 def _runtime(config: dict | None) -> dict:
@@ -342,6 +376,8 @@ class LyricsSession:
         self.source = "none"
         self.annotated = False
         self.searched: set[tuple] = set()
+        self.scores: dict[str, float] = {}
+        self.web_readings: dict[str, dict] = {}
         self.recognizer = audio.Recognizer(self.config, self.options, self.check, self.warn)
         self.no_vocals = False
         self.running = False
@@ -354,6 +390,8 @@ class LyricsSession:
 
         previous = read_json(self.work_dir / "auto_lyrics.json", {}) or {}
         if isinstance(previous, dict):
+            if self.user_lyrics and isinstance(previous.get("readings"), dict):
+                self.web_readings = previous["readings"]
             for candidate in previous.get("candidates") or []:
                 if self._valid_candidate(candidate):
                     self.candidates[candidate["id"]] = deepcopy(candidate)
@@ -459,13 +497,17 @@ class LyricsSession:
             reverse=True,
         )
         result = []
+        short = []
         for segment in segments:
             text = str(segment.get("text") or "").strip()
-            if len(alignment.norm(text)) >= 3:
-                result.append(text[:60])
+            size = len(alignment.norm(text))
+            if size < 3 or _REPEAT.search(text) or text[:60] in result or text[:60] in short:
+                continue
+            # Very short fragments match too many unrelated songs.
+            (result if size >= 7 else short).append(text[:60])
             if len(result) >= 3:
                 break
-        return result
+        return (result + short)[:3]
 
     def identify(self) -> dict:
         candidates = []
@@ -480,14 +522,18 @@ class LyricsSession:
             })
         return {"candidates": candidates, "recognized_fragments": self.fragments(), "language": self.language}
 
-    def do_search(self, query: str = "", title: str = "", artist: str = "") -> list[dict]:
+    def has_usable(self) -> bool:
+        return any(sources.usable(c) for c in self.candidates.values())
+
+    def do_search(self, query: str = "", title: str = "", artist: str = "", *,
+                  broad: bool = False, fragment: bool = False) -> list[dict]:
         self.check()
         if self.mode == "asr" or self.user_lyrics:
             return []
         query, title, artist = str(query or "")[:120], str(title or "")[:160], str(artist or "")[:160]
-        if not (query or title or artist):
+        if not (query or title or artist) or web.is_url(query):
             return []
-        key = (alignment.norm(query), alignment.norm(title), alignment.norm(artist))
+        key = (alignment.norm(query), alignment.norm(title), alignment.norm(artist), broad)
         if key in self.searched:
             return list(self.candidates.values())
         if self.search_count >= self.max_searches:
@@ -495,11 +541,12 @@ class LyricsSession:
             return list(self.candidates.values())
         self.searched.add(key)
         self.search_count += 1
-        self.report(10 if self.transcript is None else 60, "搜尋網路歌詞")
+        self.report(10 if self.transcript is None else 60, "擴大搜尋網路歌詞" if broad else "搜尋網路歌詞")
         try:
             found = web.search(
                 query, title=title, artist=artist, duration=self.duration,
                 config=self.config, check=self.check,
+                broad=broad, fragment=fragment, language=self.language,
             )
         except Exception as exc:
             self.check()
@@ -516,7 +563,7 @@ class LyricsSession:
         candidate = self.candidates.get(candidate_id) or self.previous_candidates.get(candidate_id)
         if candidate is None:
             candidate = web.cached(candidate_id)
-        if candidate is None and re.fullmatch(r"lrclib_\d+", candidate_id):
+        if candidate is None and web.refetchable(candidate_id):
             candidate = web.fetch_candidate(candidate_id, check=self.check)
         if candidate is None:
             raise ValueError("找不到指定的歌詞候選")
@@ -592,11 +639,20 @@ class LyricsSession:
     def recognized_text(self) -> str:
         return "\n".join(str(s.get("text") or "") for s in (self.transcript or {}).get("segments") or [])
 
+    def comparable_text(self) -> str:
+        """Recognized text without the endless repeats recognition invents over instrumentals."""
+        lines = []
+        for line in self.recognized_text().splitlines():
+            line = _REPEAT.sub(r"\1", line).strip()
+            if len(alignment.norm(line)) > 1 and (not lines or lines[-1] != line):
+                lines.append(line)
+        return "\n".join(lines) or self.recognized_text()
+
     def candidate_score(self, candidate: dict) -> float:
         text = str(candidate.get("text") or "")
         if not text or candidate.get("instrumental"):
             return 0.0
-        recognized = self.recognized_text()
+        recognized = self.comparable_text()
         score, _, _ = alignment.similarity(text, recognized)
         if recognized and score < 0.65 and self.language in {"ja", "zh"}:
             phonetic_score, _, _ = alignment.similarity(
@@ -605,7 +661,7 @@ class LyricsSession:
             )
             score = max(score, phonetic_score * 0.95)
         if not recognized and self.asr_failed:
-            title_score = SequenceMatcher(None, alignment.norm(self.title), alignment.norm(candidate.get("title") or "")).ratio()
+            title_score = sources.title_score(self.title, candidate.get("title") or "")
             if self.title and title_score >= 0.8:
                 score = 0.55 * title_score
             else:
@@ -625,26 +681,35 @@ class LyricsSession:
                 return candidate
         best = None
         best_rank = -1.0
-        for candidate in list(self.candidates.values())[:30]:
+        for candidate in list(self.candidates.values())[:40]:
             self.check()
+            if candidate.get("instrumental"):
+                continue
             if not candidate.get("text"):
                 try:
                     candidate.update(web.fetch_candidate(candidate, check=self.check))
                 except Exception:
                     self.check()
                     continue
-            score = self.candidate_score(candidate)
+            score = self.scores.get(candidate["id"])
+            if score is None:
+                score = self.scores[candidate["id"]] = self.candidate_score(candidate)
             candidate["score"] = score
             rank = score
-            if self.title and alignment.norm(self.title) == alignment.norm(candidate.get("title") or ""):
-                rank += 0.04
-            if self.artist and alignment.norm(self.artist) == alignment.norm(candidate.get("artist") or ""):
-                rank += 0.03
+            if self.title:
+                rank += 0.04 * sources.title_score(self.title, candidate.get("title") or "")
+            if self.artist:
+                rank += 0.03 * sources.artist_score(self.artist, candidate.get("artist") or "")
             candidate_duration = web.number(candidate.get("duration"))
             if candidate_duration:
                 rank += 0.03 * max(0.0, 1 - abs(candidate_duration - self.duration) / max(30.0, self.duration))
+            else:
+                rank += 0.02
             if candidate.get("synced"):
                 rank += 0.01
+            if candidate.get("version") == "cover":
+                rank -= 0.03
+            rank += 0.3 * sources._TRUST.get(candidate.get("source") or "", 0.0)
             if candidate["id"] == self.selected:
                 rank += 0.015
             if score >= 0.4 and rank > best_rank:
@@ -656,8 +721,13 @@ class LyricsSession:
             return
         if self.choose() is not None:
             return
+        # An empty first search has already asked every source.
+        if self.title and self.has_usable():
+            self.do_search("", self.title, self.artist, broad=True)
+            if self.choose() is not None:
+                return
         for fragment in self.fragments()[:2]:
-            self.do_search(fragment)
+            self.do_search(fragment, fragment=True)
             if self.choose() is not None:
                 break
 
@@ -718,13 +788,25 @@ class LyricsSession:
             else:
                 candidate = self.choose()
             reference = []
+            self.web_readings = {}
             if candidate:
                 self.selected = candidate["id"]
                 self.source = "web"
-                self.title = str(candidate.get("title") or self.title)
-                self.artist = str(candidate.get("artist") or self.artist)
+                found_title = str(candidate.get("title") or "")
+                found_artist = str(candidate.get("artist") or "")
+                # Keep the user's own spelling when the same song came from another site.
+                same = bool(self.title and found_title and sources.title_score(self.title, found_title) >= 0.9)
+                # A pasted page only offers its page title, which often includes the site name.
+                page = bool(self.title and candidate.get("source") == "web" and candidate["id"] == self.explicit_candidate)
+                if not page and not (same and candidate.get("source") != "lrclib" and candidate["id"] != self.explicit_candidate):
+                    self.title = (sources.clean_title(found_title) if candidate.get("source") != "lrclib" else found_title) or self.title
+                    self.artist = found_artist or self.artist
+                else:
+                    self.artist = self.artist or found_artist
                 synced = candidate.get("synced_lyrics") or ""
                 reference = web.parse_text(synced if synced else candidate.get("text") or "")
+                if isinstance(candidate.get("readings"), dict):
+                    self.web_readings = candidate["readings"]
             else:
                 self.source = "asr" if segments else "none"
 
@@ -768,7 +850,7 @@ class LyricsSession:
                 candidate_duration = web.number(candidate.get("duration"))
                 _, ref_coverage, asr_coverage = alignment.similarity(
                     "\n".join(str(line.get("text") or "") for line in reference),
-                    self.recognized_text(),
+                    self.comparable_text(),
                 )
                 trim = bool(
                     (candidate_duration and self.duration < candidate_duration * 0.85)
@@ -853,9 +935,12 @@ class LyricsSession:
             if line.get("locked") or line.get("manual") or line.get("edited"):
                 result.append(deepcopy(line))
                 continue
+            readings = reading_dict
+            if self.web_readings and isinstance(reading_dict, dict) and self.language == "ja":
+                readings = _with_web_readings(reading_dict, self.web_readings, line)
             annotated = annotations.annotate(
                 [line], language=self.language, annotation=mode,
-                reading_dict=reading_dict, scope=scope,
+                reading_dict=readings, scope=scope,
             )[0]
             if self.user_lyrics:
                 original = next((x for x in self.existing if str(x.get("id") or "") == str(line.get("id")) and x.get("text") == line.get("text")), None)
@@ -924,7 +1009,8 @@ class LyricsSession:
         if self.running:
             # The runner uses auto_lyrics.json as a completed-result cache.
             return result
-        write_json(self.work_dir / "auto_lyrics.json", {**result, "trace": self.trace})
+        kept = {"readings": self.web_readings} if self.web_readings else {}
+        write_json(self.work_dir / "auto_lyrics.json", {**result, **kept, "trace": self.trace})
         return result
 
     def run_tool(self, name: str, arguments: dict) -> Any:
@@ -962,6 +1048,7 @@ class LyricsSession:
                 arguments.get("query", ""),
                 arguments.get("title", ""),
                 arguments.get("artist", ""),
+                broad=self.transcript is not None,
             )
             result = {"candidates": [_summary(c) for c in found[:10]]}
         elif name == "fetch_lyrics":
@@ -1020,13 +1107,14 @@ class LyricsSession:
             allowed = {"get_subtitle_context", "identify_song", "search_lyrics", "fetch_lyrics"}
             instruction = (
                 "Find the lyrics for this song. Read the context, search online, and fetch the most likely candidate. "
+                "If nothing fits, try once more with the original-language title or a cleaner title. "
                 "If nothing is found, stop so local vocal recognition can begin."
             )
         else:
             allowed = set(SUBTITLE_TOOLS)
             instruction = (
                 "Verify the lyrics against the recognized vocals. If no matching lyrics were found, search again "
-                "using short recognized fragments. Then align, annotate, build, and review the subtitles. "
+                "using short recognized fragments or alternative titles. Then align, annotate, build, and review the subtitles. "
                 "You may make minor corrections to recognized homophones or split lines only when using ASR. "
                 "Never invent lyrics. If web lyrics differ substantially, use recognition results."
             )
@@ -1123,7 +1211,7 @@ class LyricsSession:
             else:
                 if self.use_llm and (self.title or self.artist):
                     self.agent("initial")
-                if not self.candidates and (self.title or self.artist):
+                if not self.has_usable() and (self.title or self.artist):
                     self.do_search("", self.title, self.artist)
         self.separate()
         self.transcribe()

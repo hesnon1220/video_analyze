@@ -60,13 +60,33 @@ editing:
   scene_group_gap_sec: 0.45
   vector_continuity: 0.16
   vector_contrast: 0.18
+  # 以下語意權重只在鏡頭有語意向量時生效，缺少向量時沿用原本的評分。
+  # 歌詞與畫面的語意配對權重。分數在同一份工作內標準化，範圍約 -2.5 到 2.5。
+  semantic_lyric_weight: 0.12
+  # 有語意配對時，原本關鍵字歌詞加分保留的比例。
+  keyword_lyric_scale: 0.7
+  # 同一段落內，內容相近的鏡頭加分上限。
+  semantic_continuity: 0.08
+  # 跨段落時，內容不同的鏡頭加分上限。
+  semantic_contrast: 0.08
+  # 語意相似度達到此值視為近似鏡頭。
+  semantic_duplicate: 0.97
+  # 近似鏡頭的扣分。只降低優先順序，不會排除。
+  semantic_duplicate_penalty: 0.25
+  # 適配評分與自動調整時，語意相似度所占比例（0 到 1）。
+  semantic_blend: 0.4
+  # 畫面有可放行小字的鏡頭扣分，只適用於模型偵測的結果。
+  small_text_penalty: 0.04
 
 features:
   character_detection: true
   yolo: false
   demucs: false
-  transnet: false
-  beat_this: false
+  # auto / on / off. auto 在 GPU 上全部開啟，CPU 上只開文字偵測與拍點。
+  text_detect: auto
+  beat_this: auto
+  transnet: auto
+  semantic: auto
   songformer: false
   shot_captions: true
   structure: true

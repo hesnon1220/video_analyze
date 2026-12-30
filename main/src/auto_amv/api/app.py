@@ -57,6 +57,7 @@ from auto_amv.core.runtime_config import (
     apply_job_params,
     apply_pipeline_overlay,
     apply_settings_update,
+    effective_features,
     effective_llm,
     effective_resources,
     load_overlay,
@@ -64,6 +65,7 @@ from auto_amv.core.runtime_config import (
     reset_settings,
     validate_job_params,
 )
+from auto_amv.core.model_features import feature_enabled
 from auto_amv.core.settings import Settings, get_settings
 from auto_amv.pipeline.llm_agent import AGENT_TOOLS
 from auto_amv.pipeline.llm_client import test_llm_connection
@@ -256,6 +258,13 @@ def create_app() -> FastAPI:
         except MediaProbeError:
             ffmpeg_ok = False
         capabilities = detect_capabilities(settings.models_dir)
+        resources = effective_resources(settings, sample=False)
+        # Report whether the next analysis will use each model.
+        switches = {"features": effective_features(settings)}
+        for name in switches["features"]:
+            capabilities[name] = bool(capabilities.get(name)) and feature_enabled(
+                switches, name, bool(resources.get("gpu_enabled"))
+            )
         capabilities["llm"] = bool(effective_llm(settings)["api_key"])
         capabilities["mcp_tools"] = True
         return {
@@ -272,7 +281,7 @@ def create_app() -> FastAPI:
                 "max_batch_duration_sec": settings.max_batch_duration_sec,
                 "max_job_upload_mb": settings.max_job_upload_mb,
             },
-            "resources": effective_resources(settings, sample=False),
+            "resources": resources,
         }
 
     @app.get("/api/session")
@@ -739,7 +748,12 @@ def create_app() -> FastAPI:
             snapshot = job_snapshot(store.directory(str(record["id"])))
             if snapshot is not None:
                 inputs = record.get("inputs") or {}
-                return build_project_config(snapshot, str(inputs.get("style") or "balanced"), inputs)
+                return build_project_config(
+                    snapshot,
+                    str(inputs.get("style") or "balanced"),
+                    inputs,
+                    features=effective_features(settings),
+                )
         overlay = load_overlay(settings)
         config = apply_pipeline_overlay(settings.pipeline_config(), overlay)
         return apply_job_params(config, (record.get("inputs") or {}).get("params") or {})

@@ -1,21 +1,27 @@
-"""Shared ONNX Runtime and CUDA setup for detection, separation and recognition."""
+"""Shared model loading for ONNX Runtime and PyTorch."""
 from __future__ import annotations
 
 from auto_amv.core.portable import bundled_models_dir, replace_file
 
 import ctypes
+import gc
 import hashlib
 import http.client
+import importlib
 import importlib.util
+import json
 import logging
 import os
 import sys
 import threading
 import time
 import urllib.request
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
+from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +32,12 @@ _cuda_ready: Optional[bool] = None
 _dll_handles: list = []
 _download_failures: dict[str, float] = {}
 RETRY_DOWNLOAD_SEC = 300
+# One caller at a time uses the GPU for analysis models.
+GPU_LOCK = threading.RLock()
+MODEL_BASE_URL = "https://github.com/hesnon1220/video_analyze/releases/download"
+CATALOG = Path(__file__).with_name("model_catalog.json")
+_verified: dict[tuple, bool] = {}
+_notes: ContextVar[Optional[list]] = ContextVar("auto_amv_notes", default=None)
 
 
 @dataclass(frozen=True)
@@ -33,6 +45,10 @@ class ModelSpec:
     filename: str
     url: str
     sha256: str
+    size: int = 0
+    license: str = ""
+    # Converted weights live in a release of this project, whose host may be overridden.
+    release: str = ""
 
 
 DETECTOR_MODEL = ModelSpec(
@@ -45,6 +61,77 @@ SEPARATOR_MODEL = ModelSpec(
     "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/UVR-MDX-NET-Voc_FT.onnx",
     "534b2070fcc7df514b13ef660dc8cbb328679c2374d04354a5c42bb14ecce111",
 )
+
+
+@dataclass(frozen=True)
+class ModelBundle:
+    """One analysis model in the format this runtime executes."""
+    name: str
+    label: str
+    backend: str
+    files: tuple[ModelSpec, ...]
+    gpu_memory: int = 0
+    batch: int = 1
+    network: str = ""
+    half: bool = False
+
+
+def torch_available() -> bool:
+    return importlib.util.find_spec("torch") is not None and importlib.util.find_spec("safetensors") is not None
+
+
+def _spec(entry: dict, license_name: str) -> ModelSpec:
+    release = entry.get("release", "")
+    url = entry.get("url") or f"{MODEL_BASE_URL}/{release}/{entry['file']}"
+    return ModelSpec(entry["file"], url, entry["sha256"], int(entry.get("size") or 0), license_name, release)
+
+
+def load_catalog(path: Path = CATALOG) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def bundle(name: str, backend: str = "") -> ModelBundle:
+    """The GPU runtime ships PyTorch and uses it wherever a PyTorch variant exists."""
+    entry = load_catalog()[name]
+    if not backend:
+        backend = "torch" if "torch" in entry and torch_available() else "onnx"
+    files = tuple(_spec(f, entry["license"]) for f in [*entry[backend], *entry.get("shared", [])])
+    return ModelBundle(name, entry["label"], backend, files, int(entry.get("gpu_mb", 0)) << 20,
+                       int(entry.get("batch", 1)), entry.get("network", ""), bool(entry.get("half")))
+
+
+def model_base_url() -> str:
+    value = os.environ.get("AUTO_AMV_MODEL_BASE_URL", "").strip().rstrip("/")
+    if not value:
+        return MODEL_BASE_URL
+    parsed = urlparse(value)
+    if parsed.scheme == "https" and parsed.netloc:
+        return value
+    if parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "localhost"}:
+        return value
+    logger.warning("ignoring invalid AUTO_AMV_MODEL_BASE_URL")
+    return MODEL_BASE_URL
+
+
+def download_url(spec: ModelSpec) -> str:
+    return f"{model_base_url()}/{spec.release}/{spec.filename}" if spec.release else spec.url
+
+
+@contextmanager
+def collect_notes(notes: list):
+    """Gather user-facing reasons for fallbacks during one job."""
+    token = _notes.set(notes)
+    try:
+        yield notes
+    finally:
+        _notes.reset(token)
+
+
+def note(message: str) -> None:
+    logger.warning("%s", message)
+    notes = _notes.get()
+    if notes is not None and message not in notes:
+        notes.append(message)
 
 
 def set_threads(threads: int) -> None:
@@ -68,6 +155,8 @@ def runtime_available() -> bool:
 
 
 def _ort():
+    # ONNX Runtime 1.32 on Linux starts its telemetry client on import.
+    os.environ["ORT_DISABLE_TELEMETRY"] = "1"
     import onnxruntime
 
     onnxruntime.set_default_logger_severity(3)
@@ -90,8 +179,19 @@ def _cuda_device_count() -> int:
 def _nvidia_dirs() -> list[Path]:
     spec = importlib.util.find_spec("nvidia")
     roots = [Path(p) for p in (spec.submodule_search_locations or [])] if spec else []
-    leaf = "bin" if sys.platform == "win32" else "lib"
-    return [d for root in roots for d in sorted(root.glob(f"*/{leaf}")) if d.is_dir()]
+    # CUDA 13 wheels on Windows keep their DLLs in nvidia/cu13/bin/x86_64.
+    leaves = ("bin", "bin/x86_64") if sys.platform == "win32" else ("lib",)
+    return [d for root in roots for leaf in leaves for d in sorted(root.glob(f"*/{leaf}")) if d.is_dir()]
+
+
+def cuda_major() -> int:
+    """Major CUDA version of the libraries shipped with this runtime, or 0 when unknown."""
+    folders = _nvidia_dirs()
+    for major in (13, 12):
+        name = f"cublas64_{major}.dll" if sys.platform == "win32" else f"libcublas.so.{major}"
+        if any((folder / name).is_file() for folder in folders):
+            return major
+    return 0
 
 
 def _load_cuda_libraries() -> bool:
@@ -105,11 +205,14 @@ def _load_cuda_libraries() -> bool:
             _dll_handles.append(os.add_dll_directory(str(folder)))
         if folders:
             os.environ["PATH"] = os.pathsep.join([*map(str, folders), os.environ.get("PATH", "")])
-        names = ("cublasLt64_12.dll", "cublas64_12.dll", "cudnn64_9.dll")
+        major = cuda_major() or 13
+        names = (f"cudart64_{major}.dll", f"cublasLt64_{major}.dll", f"cublas64_{major}.dll", "curand64_10.dll",
+                 "cudnn64_9.dll")
         mode = 0
     else:
-        names = ("libnvJitLink.so.12", "libcudart.so.12", "libcublasLt.so.12", "libcublas.so.12",
-                 "libcufft.so.11", "libcurand.so.10", "libcudnn.so.9")
+        major = cuda_major() or 13
+        names = (f"libnvJitLink.so.{major}", f"libcudart.so.{major}", f"libcublasLt.so.{major}",
+                 f"libcublas.so.{major}", f"libcufft.so.{major - 1}", "libcurand.so.10", "libcudnn.so.9")
         mode = ctypes.RTLD_GLOBAL
     required = {n for n in names if "cublas" in n or "cudnn" in n}
     loaded = set()
@@ -278,13 +381,17 @@ def ensure_model(
             folder.mkdir(parents=True, exist_ok=True)
             partial = folder / f".{spec.filename}.{os.getpid()}.part"
             logger.info("downloading model %s", spec.filename)
-            request = urllib.request.Request(spec.url, headers={"User-Agent": "auto-amv"})
+            request = urllib.request.Request(download_url(spec), headers={"User-Agent": "auto-amv"})
+            received = 0
             with urllib.request.urlopen(request, timeout=30) as response, partial.open("wb") as out:
                 while True:
                     guard()
                     chunk = response.read(1024 * 1024)
                     if not chunk:
                         break
+                    received += len(chunk)
+                    if spec.size and received > spec.size:
+                        raise ValueError("model is larger than expected")
                     out.write(chunk)
             if _sha256(partial) != spec.sha256:
                 raise ValueError("model checksum mismatch")
@@ -300,3 +407,181 @@ def ensure_model(
         finally:
             if partial is not None:
                 partial.unlink(missing_ok=True)
+
+
+def verified(spec: ModelSpec, path: Path) -> bool:
+    """Check a local file against its pinned checksum once per process."""
+    try:
+        stat = path.stat()
+        if spec.size and stat.st_size != spec.size:
+            return False
+        key = (str(path), stat.st_size, stat.st_mtime_ns, spec.sha256)
+        if key not in _verified:
+            _verified[key] = _sha256(path) == spec.sha256
+        return _verified[key]
+    except OSError:
+        return False
+
+
+def bundle_available(model: ModelBundle, folders: list[Path]) -> bool:
+    if model.backend == "torch" and not torch_available():
+        return False
+    return all(model_available(spec, folders) for spec in model.files)
+
+
+def ensure_bundle(model: ModelBundle, config: Optional[dict] = None,
+                  check: Optional[Callable[[], None]] = None) -> Optional[list[Path]]:
+    """Verified local files of a model, downloading missing or damaged ones."""
+    from auto_amv.pipeline.stems import onnx_model_directories, writable_model_directory
+
+    folders = onnx_model_directories(config)
+    paths = []
+    for spec in model.files:
+        found = find_model(spec, folders)
+        if found is not None and not verified(spec, found):
+            logger.warning("model %s is damaged", spec.filename)
+            try:
+                replace_file(found, found.with_name(found.name + ".broken"))
+            except OSError:
+                return None
+        found = ensure_model(spec, folders, lambda: writable_model_directory(config), check)
+        if found is None or not verified(spec, found):
+            return None
+        paths.append(found)
+    return paths
+
+
+def wants_gpu(config: Optional[dict]) -> bool:
+    runtime = (config or {}).get("runtime") or {}
+    return bool(runtime.get("enable_gpu", True)) and cuda_available()
+
+
+def feature_on(config: Optional[dict], name: str) -> bool:
+    from auto_amv.core.model_features import feature_enabled, feature_mode
+
+    mode = feature_mode(config, name)
+    return feature_enabled(config, name, wants_gpu(config) if mode == "auto" else False)
+
+
+class OnnxModel:
+    """Batched ONNX inference that retries on the CPU when the GPU fails."""
+
+    backend = "onnx"
+
+    def __init__(self, model: ModelBundle, path: Path, use_gpu: bool, threads: int = 0):
+        self.model, self.path, self.threads = model, Path(path), threads
+        self.cpu_batch = 1
+        self.gpu_batch = max(1, model.batch)
+        self.device = "cuda" if use_gpu else "cpu"
+        try:
+            self.session = self._open()
+        except Exception as exc:
+            if self.device == "cpu":
+                raise
+            logger.warning("%s could not start on GPU (%s)", model.name, type(exc).__name__)
+            self._to_cpu()
+        spec = self.session.get_inputs()[0]
+        self.input = spec.name
+        self.fixed = spec.shape[0] if isinstance(spec.shape[0], int) else 0
+
+    def _open(self):
+        memory = self.model.gpu_memory if self.device == "cuda" else 0
+        return create_session(self.path, self.device, threads=self.threads, gpu_memory=memory,
+                              gpu_min_memory=memory // 2)
+
+    def _to_cpu(self) -> None:
+        self.session = None
+        gc.collect()
+        self.device = "cpu"
+        note(f"GPU 無法執行{self.model.label}，已改用 CPU")
+        self.session = self._open()
+
+    def _run(self, batch):
+        """Output of the batch, or None when the caller should retry with a smaller one."""
+        if self.device != "cuda":
+            return self.session.run(None, {self.input: batch})[0]
+        with GPU_LOCK:
+            try:
+                return self.session.run(None, {self.input: batch})[0]
+            except Exception as exc:
+                text = str(exc).lower()
+                logger.warning("%s failed on GPU with batch %d (%s)", self.model.name, len(batch),
+                               type(exc).__name__)
+                if len(batch) > 1 and not self.fixed and any(
+                        word in text for word in ("memory", "alloc", "arena")):
+                    self.gpu_batch = len(batch) // 2
+                    return None
+                self._to_cpu()
+        return self.session.run(None, {self.input: batch})[0]
+
+    def run(self, inputs, check: Optional[Callable[[], None]] = None):
+        import numpy as np
+
+        outputs, at = [], 0
+        while at < len(inputs):
+            if check:
+                check()
+            step = self.fixed or (self.gpu_batch if self.device == "cuda" else self.cpu_batch)
+            output = self._run(np.ascontiguousarray(inputs[at:at + step]))
+            if output is None:
+                continue
+            outputs.append(output)
+            at += step
+        return np.concatenate(outputs) if len(outputs) > 1 else outputs[0]
+
+    def close(self) -> None:
+        self.session = None
+
+
+def open_model(name: str, config: Optional[dict] = None, check: Optional[Callable[[], None]] = None,
+               fallback: str = "基本方法") -> Optional[Any]:
+    """Load an analysis model, or return None so the caller can use its fallback."""
+    if check is None:
+        from auto_amv.core.cancellation import check_cancelled as check
+    try:
+        model = bundle(name)
+    except (OSError, KeyError, ValueError):
+        logger.warning("unknown model %s", name)
+        return None
+    if model.backend == "onnx" and not runtime_available():
+        return None
+    from auto_amv.core.machine import can_load_model
+
+    if not can_load_model(name, model.backend):
+        note(f"可用記憶體不足，{model.label}已改用{fallback}")
+        return None
+    paths = ensure_bundle(model, config, check)
+    if paths is None:
+        if downloads_enabled():
+            note(f"無法取得{model.label}模型，已改用{fallback}")
+        return None
+    try:
+        if model.backend == "torch":
+            from auto_amv.pipeline import torch_runtime
+
+            loaded = torch_runtime.TorchModel(model, paths[0], wants_gpu(config))
+        else:
+            loaded = OnnxModel(model, paths[0], wants_gpu(config))
+        loaded.paths = paths
+        return loaded
+    except Exception as exc:
+        logger.warning("%s failed to load (%s: %s)", name, type(exc).__name__, exc, extra={"report": True})
+        note(f"{model.label}模型無法載入，已改用{fallback}")
+        return None
+
+
+def model_expected(name: str, config: Optional[dict] = None) -> bool:
+    """Cheap guess whether open_model() will succeed."""
+    from auto_amv.core.machine import can_load_model
+    from auto_amv.pipeline.stems import onnx_model_directories
+
+    try:
+        model = bundle(name)
+    except (OSError, KeyError, ValueError):
+        return False
+    return can_load_model(name, model.backend) and bundle_available(model, onnx_model_directories(config))
+
+
+def load_network(reference: str):
+    module, _, attr = reference.partition(":")
+    return getattr(importlib.import_module(f"auto_amv.pipeline.models.{module}"), attr)

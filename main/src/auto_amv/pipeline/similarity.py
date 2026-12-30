@@ -1,12 +1,18 @@
 from __future__ import annotations
 
-from typing import Any, Optional
+import math
+import threading
+from collections import OrderedDict
+from typing import Any, Callable, Optional
 
 import cv2
 import numpy as np
 
 THUMB_SIZE = (16, 9)
 HIST_BINS = 32
+CACHE_LIMIT = 8192
+# Closer than this to a limit, the original correlation decides.
+EXACT_MARGIN = 1e-4
 
 
 def signature_from_frame(frame: np.ndarray) -> dict[str, Any]:
@@ -80,6 +86,7 @@ def scenes_are_duplicate(
     hist = _hist_similarity(left_sig.get("hist"), right_sig.get("hist"))
     if color is None or hist is None:
         return False
+    color = _settle(color, left_sig, right_sig, (color_limit, same_color, near_color))
     if color >= color_limit:
         return True
 
@@ -142,25 +149,89 @@ def _same_scene_group(
     hist = _hist_similarity(left_sig.get("hist"), right_sig.get("hist"))
     if color is None or hist is None:
         return False
+    color = _settle(color, left_sig, right_sig, (color_limit,))
     return hist >= hist_limit and color >= color_limit
 
 
-def _thumb_correlation(left: Any, right: Any) -> Optional[float]:
-    if not isinstance(left, list) or not isinstance(right, list) or len(left) != len(right) or not left:
-        return None
-    a = np.asarray(left, dtype=np.float32)
-    b = np.asarray(right, dtype=np.float32)
+class _Prepared:
+    """Bounded cache of arrays derived from signature lists.
+
+    Entries are found by identity and checked against a copy, so an edited list is recomputed.
+    """
+
+    def __init__(self, prepare: Callable[[list], tuple]):
+        self.prepare = prepare
+        self.entries: "OrderedDict[int, tuple[list, list, tuple]]" = OrderedDict()
+        self.lock = threading.Lock()
+
+    def get(self, values: list) -> tuple:
+        key = id(values)
+        entry = self.entries.get(key)
+        if entry is not None and entry[0] is values and entry[1] == values:
+            return entry[2]
+        prepared = self.prepare(values)
+        with self.lock:
+            self.entries[key] = (values, list(values), prepared)
+            self.entries.move_to_end(key)
+            while len(self.entries) > CACHE_LIMIT:
+                self.entries.popitem(last=False)
+        return prepared
+
+
+def _prepare_thumb(values: list) -> tuple:
+    a = np.asarray(values, dtype=np.float32)
+    if a.ndim != 1 or len(a) < 2:
+        return a, None, None
+    if float(np.std(a)) < 1e-3:
+        return a, True, None
+    centered = a.astype(np.float64)
+    centered -= centered.mean()
+    norm = math.sqrt(float(centered @ centered))
+    if not math.isfinite(norm) or norm <= 0:
+        return a, None, None
+    return a, False, centered / norm
+
+
+def _prepare_hist(values: list) -> tuple:
+    a = np.asarray(values, dtype=np.float32)
+    return a, np.linalg.norm(a)
+
+
+_thumbs = _Prepared(_prepare_thumb)
+_hists = _Prepared(_prepare_hist)
+
+
+def _exact_correlation(a: np.ndarray, b: np.ndarray) -> float:
     if float(np.std(a)) < 1e-3 or float(np.std(b)) < 1e-3:
         return 1.0 if float(np.mean(np.abs(a - b))) < 4.0 else 0.0
     return float(np.corrcoef(a, b)[0, 1])
 
 
+def _settle(color: float, left_sig: dict[str, Any], right_sig: dict[str, Any], limits: tuple) -> float:
+    for limit in limits:
+        if abs(color - limit) < EXACT_MARGIN:
+            return _exact_correlation(_thumbs.get(left_sig["thumb"])[0], _thumbs.get(right_sig["thumb"])[0])
+    return color
+
+
+def _thumb_correlation(left: Any, right: Any) -> Optional[float]:
+    if not isinstance(left, list) or not isinstance(right, list) or len(left) != len(right) or not left:
+        return None
+    a, a_flat, a_unit = _thumbs.get(left)
+    b, b_flat, b_unit = _thumbs.get(right)
+    if a_flat is None or b_flat is None:
+        return _exact_correlation(a, b)
+    if a_flat or b_flat:
+        return 1.0 if float(np.mean(np.abs(a - b))) < 4.0 else 0.0
+    return max(-1.0, min(1.0, float(np.dot(a_unit, b_unit))))
+
+
 def _hist_similarity(left: Any, right: Any) -> Optional[float]:
     if not isinstance(left, list) or not isinstance(right, list) or len(left) != len(right) or not left:
         return None
-    a = np.asarray(left, dtype=np.float32)
-    b = np.asarray(right, dtype=np.float32)
-    denom = float(np.linalg.norm(a) * np.linalg.norm(b))
+    a, a_norm = _hists.get(left)
+    b, b_norm = _hists.get(right)
+    denom = float(a_norm * b_norm)
     if denom <= 0:
         return 0.0
     return float(np.dot(a, b) / denom)

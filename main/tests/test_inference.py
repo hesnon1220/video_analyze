@@ -347,4 +347,4 @@ def test_real_recognizer(device):
     recognizer = auto_lyrics_audio.Recognizer(config, {}, lambda: None, lambda message: None)
     audio = tone(2.0, 16000)[0]
     assert "segments" in recognizer.transcribe(audio, "en")
-    assert recognizer.device == device
+    assert recognizer.device == ("cpu" if inference.cuda_major() >= 13 else device)

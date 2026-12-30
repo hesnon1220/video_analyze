@@ -78,6 +78,8 @@ tmp/
 *.pt
 *.pth
 *.onnx
+*.safetensors
+*.ckpt
 *.h5
 *.pkl
 *.joblib

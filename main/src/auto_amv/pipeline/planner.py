@@ -1,14 +1,21 @@
 from __future__ import annotations
 
+import logging
+import math
 from pathlib import Path
 from typing import Any, Optional
 
 import cv2
+import numpy as np
 
+from auto_amv.pipeline import embeddings
 from auto_amv.pipeline.similarity import scenes_are_duplicate
 from auto_amv.pipeline.structure import section_at
 from auto_amv.pipeline.textcheck import frame_has_text
 from auto_amv.pipeline.vectors import cosine_similarity
+
+logger = logging.getLogger(__name__)
+RECHECK_WIDTH = 1280
 
 
 def build_beat_segments(rhythm: dict[str, Any], config: dict[str, Any]) -> list[dict[str, float]]:
@@ -119,6 +126,8 @@ def plan_edit(
     segments = build_beat_segments(rhythm, config)
     sections = rhythm.get("sections") or []
     lyric_lines = lyrics or []
+    semantic = _semantic_index(config, videos)
+    bands: Optional[tuple] = None
     pool: list[dict[str, Any]] = []
     for video in videos:
         video_duration = float((video.get("info") or {}).get("duration") or 0.0)
@@ -148,6 +157,20 @@ def plan_edit(
                 or scene.get("material_status") == "excluded"
             ):
                 continue
+            extra: dict[str, Any] = {}
+            if semantic is not None:
+                row = semantic.row(video["id"], scene["id"])
+                if row is not None:
+                    extra["semantic_row"] = row
+            penalty = _small_text_penalty(scene, config)
+            if penalty:
+                extra["text_penalty"] = penalty
+            samples = _stored_text(scene)
+            if samples:
+                if bands is None:
+                    bands = _subtitle_bands(config)
+                extra["text_samples"] = samples
+                extra["text_bands"] = bands
             pool.append(
                 {
                     "video_id": video["id"],
@@ -174,6 +197,7 @@ def plan_edit(
                         float(scene["end_time"]),
                     ),
                     "id": scene["id"],
+                    **extra,
                 }
             )
     if not pool:
@@ -198,6 +222,11 @@ def plan_edit(
     used_groups: set[tuple[str, int]] = set()
     used_starts: dict[str, list[float]] = {}
     clips: list[dict[str, Any]] = []
+    frame_cache: dict[tuple, Optional[bool]] = {}
+    keyword_scale = _keyword_lyric_scale(config)
+    duplicate_penalty = _duplicate_penalty(config) if semantic is not None else 0.0
+    duplicates = _NearDuplicates(semantic) if semantic is not None and duplicate_penalty else None
+    previous_row: Optional[int] = None
 
     index = 0
     while index < len(segments):
@@ -207,11 +236,19 @@ def plan_edit(
         section_label = str(section.get("label") or "")
         lyric_text = _lyric_at(lyric_lines, float(segment["start"]), float(segment["end"]))
         blocked: set[tuple[str, int]] = set()
+        # Scenes whose stored text samples leave no clean window for this segment.
+        text_blocked: set[tuple[str, int]] = set()
+        text_relaxed: set[tuple[str, int]] = set()
+        same_section = _same_section(clips[-1].get("section"), section_label) if clips else None
         best = None
         source_start = 0.0
         source_duration = need
         while True:
             candidates = pool
+            span_scores = None
+            if semantic is not None and semantic.lyric_weight:
+                current = segments[index]
+                span_scores = semantic.span_scores(lyric_lines, float(current["start"]), float(current["end"]))
             if not allow_reuse:
                 unused = [
                     candidate
@@ -221,6 +258,11 @@ def plan_edit(
                     and not _group_used(candidate, used_groups)
                     and not _repeats_used_scene(candidate, used_scenes, config)
                 ]
+                if not unused and text_blocked:
+                    text_relaxed |= text_blocked
+                    blocked -= text_blocked
+                    text_blocked.clear()
+                    continue
                 if not unused:
                     raise ValueError("可用的不重複鏡頭不足，請增加影片或縮短音樂")
                 unused = _prefer_clean_scenes(unused)
@@ -229,6 +271,11 @@ def plan_edit(
                     candidates = long_enough
                 elif index < len(segments) - 1:
                     candidates = [candidate for candidate in unused if candidate["scene_duration"] + 0.02 >= min_clip]
+                    if not candidates and text_blocked:
+                        text_relaxed |= text_blocked
+                        blocked -= text_blocked
+                        text_blocked.clear()
+                        continue
                     if not candidates:
                         raise ValueError("可用的不重複鏡頭不足，請增加影片或縮短音樂")
                 else:
@@ -237,6 +284,13 @@ def plan_edit(
                         need = max(0.2, float(segments[index]["end"]) - float(segments[index]["start"]))
                         segment = segments[index]
                         blocked.clear()
+                        text_blocked.clear()
+                        text_relaxed.clear()
+                        continue
+                    if text_blocked:
+                        text_relaxed |= text_blocked
+                        blocked -= text_blocked
+                        text_blocked.clear()
                         continue
                     raise ValueError("可用的不重複鏡頭不足，請增加影片或縮短音樂")
             elif blocked:
@@ -250,6 +304,11 @@ def plan_edit(
                     )
                 ]
                 candidates = _prefer_clean_scenes(candidates)
+                if not candidates and text_blocked:
+                    text_relaxed |= text_blocked
+                    blocked -= text_blocked
+                    text_blocked.clear()
+                    continue
                 if not candidates:
                     raise ValueError("可用的不重複鏡頭不足，請增加影片或縮短音樂")
             else:
@@ -270,8 +329,19 @@ def plan_edit(
                     score += 2.0
                 score += _spread_bonus(candidate, used_starts, config)
                 score += _section_scene_bonus(section_label, candidate)
-                score += _lyric_scene_bonus(lyric_text, candidate)
+                row = candidate.get("semantic_row")
+                if span_scores is not None and row is not None:
+                    score += _lyric_scene_bonus(lyric_text, candidate) * keyword_scale
+                    score += semantic.lyric_bonus(span_scores, row)
+                else:
+                    score += _lyric_scene_bonus(lyric_text, candidate)
                 score += _vector_bonus(candidate, clips, section_label, config)
+                if row is not None:
+                    score += semantic.flow_bonus(previous_row, row, same_section)
+                    if duplicates is not None and duplicates.hit(row):
+                        score -= duplicate_penalty
+                if "text_penalty" in candidate:
+                    score -= candidate["text_penalty"]
                 if clips and candidate["video_id"] == clips[-1]["video_id"] and len({item["video_id"] for item in pool}) > 1:
                     score -= 0.08
                 if score > best_score:
@@ -305,17 +375,31 @@ def plan_edit(
                 if fitted:
                     need = max(0.2, float(segments[index]["end"]) - float(segments[index]["start"]))
                     blocked.clear()
+                    text_blocked.clear()
+                    text_relaxed.clear()
                     continue
                 blocked.add((best["video_id"], int(best["scene_id"])))
                 continue
             source_duration = need
             threshold = float(config.get("editing", {}).get("text_threshold", 0.72))
+            best_key = (best["video_id"], int(best["scene_id"]))
             if best.get("text_fallback"):
                 safe_start = source_start
-            else:
+                if best.get("text_samples"):
+                    # A last-resort scene may still have a stretch without text.
+                    clear = _text_free_start(best, source_start, source_duration, threshold)
+                    if clear is not None:
+                        safe_start = clear
+            elif best_key in text_relaxed:
+                safe_start = source_start
+            elif best.get("text_samples"):
                 safe_start = _text_free_start(best, source_start, source_duration, threshold)
+                if safe_start is None:
+                    text_blocked.add(best_key)
+            else:
+                safe_start = _text_free_start(best, source_start, source_duration, threshold, cache=frame_cache)
             if safe_start is None:
-                blocked.add((best["video_id"], int(best["scene_id"])))
+                blocked.add(best_key)
                 continue
             source_start = safe_start
             break
@@ -335,6 +419,9 @@ def plan_edit(
             used_groups,
         )
         used_starts.setdefault(str(best["video_id"]), []).append(float(best["scene_start"]))
+        previous_row = best.get("semantic_row")
+        if duplicates is not None:
+            duplicates.add(previous_row)
         previous_section = str(clips[-1].get("section") or "") if clips else ""
         clips.append(
             {
@@ -388,17 +475,186 @@ def _spread_bonus(
     return weight * min(nearest / span, 1.0)
 
 
+def _setting(config: Optional[dict[str, Any]], key: str, default: float) -> float:
+    value = ((config or {}).get("editing") or {}).get(key)
+    try:
+        number = float(default if value is None else value)
+    except (TypeError, ValueError):
+        return default
+    return number if math.isfinite(number) else default
+
+
+def _semantic_index(
+    config: Optional[dict[str, Any]],
+    videos: list[dict[str, Any]],
+    work_dir: Optional[Path] = None,
+) -> Optional[embeddings.SemanticIndex]:
+    """Stored semantic vectors for planning. Unreadable vectors fall back to the basic scoring."""
+    try:
+        if work_dir is not None:
+            return embeddings.build_index(work_dir, videos, config)
+        return embeddings.index_for(config, videos)
+    except Exception as exc:
+        logger.warning("semantic vectors unavailable (%s)", type(exc).__name__)
+        return None
+
+
+def _keyword_lyric_scale(config: Optional[dict[str, Any]]) -> float:
+    return max(0.0, _setting(config, "keyword_lyric_scale", 0.7))
+
+
+def _duplicate_penalty(config: Optional[dict[str, Any]]) -> float:
+    return max(0.0, _setting(config, "semantic_duplicate_penalty", 0.25))
+
+
+def _small_text_penalty(scene: dict[str, Any], config: Optional[dict[str, Any]]) -> float:
+    if scene.get("text_method") != "ppocr" or scene.get("has_text"):
+        return 0.0
+    try:
+        score = float(scene.get("text_score") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    return max(0.0, _setting(config, "small_text_penalty", 0.04)) if score > 0 else 0.0
+
+
+def _same_section(previous: Any, current: Any) -> Optional[bool]:
+    previous, current = str(previous or ""), str(current or "")
+    if not previous or not current:
+        return None
+    return previous == current
+
+
+class _NearDuplicates:
+    """Rows that nearly repeat an already chosen scene. Used only to lower scores."""
+
+    def __init__(self, index: embeddings.SemanticIndex):
+        self.index = index
+        self.neighbors: dict[int, list[int]] = {}
+        self.hits: set[int] = set()
+
+    def near(self, row: int) -> list[int]:
+        if row not in self.neighbors:
+            scores = self.index.vectors @ self.index.vectors[row]
+            limit = self.index.duplicate
+            found = []
+            for other in np.flatnonzero(scores >= limit - 1e-4).tolist():
+                # Settle borderline pairs with the same comparison the index uses.
+                if other != row and (scores[other] > limit + 1e-4 or self.index.near_duplicate(row, other)):
+                    found.append(other)
+            self.neighbors[row] = found
+        return self.neighbors[row]
+
+    def add(self, row: Optional[int]) -> None:
+        if row is not None:
+            self.hits.update(self.near(row))
+
+    def hit(self, row: Optional[int]) -> bool:
+        return row is not None and row in self.hits
+
+
+def _stored_text(scene: dict[str, Any]) -> list[dict[str, Any]]:
+    """Usable stored text samples in time order, or [] when the scene has none."""
+    samples = scene.get("text_samples")
+    if not isinstance(samples, list) or not samples:
+        return []
+    try:
+        for sample in samples:
+            if not isinstance(sample, dict) or not math.isfinite(float(sample["t"])):
+                return []
+            for box in sample.get("boxes") or []:
+                if len(box) < 6 or not all(isinstance(v, (int, float)) for v in box[:6]):
+                    return []
+    except (KeyError, TypeError, ValueError):
+        return []
+    return sorted(samples, key=lambda sample: float(sample["t"]))
+
+
+def _subtitle_bands(config: Optional[dict[str, Any]]) -> tuple:
+    from auto_amv.pipeline.text_detect import subtitle_bands
+
+    return subtitle_bands(config)
+
+
+def _stored_window_has_text(
+    samples: list[dict[str, Any]], start: float, duration: float, bands: Optional[tuple] = None
+) -> bool:
+    from auto_amv.pipeline.text_detect import DEFAULT_BAND, window_has_text
+
+    return window_has_text(samples, start, duration, bands or (DEFAULT_BAND,))
+
+
+def _text_spans(samples: list[dict[str, Any]], bands: Optional[tuple] = None) -> list[tuple[float, float]]:
+    """Spans to avoid, split halfway between samples like text_detect.window_has_text."""
+    from auto_amv.pipeline.text_detect import DEFAULT_BAND, SCORE_AVOID, judge
+
+    bands = bands or (DEFAULT_BAND,)
+    times = [float(sample["t"]) for sample in samples]
+    spans: list[tuple[float, float]] = []
+    for i, sample in enumerate(samples):
+        if not sample.get("boxes") or judge(sample, bands) < SCORE_AVOID:
+            continue
+        left = (times[i - 1] + times[i]) / 2 if i else -math.inf
+        right = (times[i] + times[i + 1]) / 2 if i + 1 < len(times) else math.inf
+        if spans and spans[-1][1] >= left:
+            spans[-1] = (spans[-1][0], right)
+        else:
+            spans.append((left, right))
+    return spans
+
+
+def _clear_start(
+    samples: list[dict[str, Any]],
+    start: float,
+    end: float,
+    preferred: float,
+    duration: float,
+    bands: Optional[tuple] = None,
+    spans: Optional[list[tuple[float, float]]] = None,
+) -> Optional[float]:
+    """Start inside [start, end] closest to `preferred` that avoids stored text, or None."""
+    if spans is None:
+        spans = _text_spans(samples, bands)
+    if not spans:
+        return preferred
+    if not _stored_window_has_text(samples, preferred, duration, bands):
+        return preferred
+    earliest = math.ceil(start * 1000 - 1e-6) / 1000
+    latest = math.floor((end - duration) * 1000 + 1e-6) / 1000
+    if latest < earliest:
+        return None
+    options = {earliest, latest}
+    for left, right in spans:
+        # Round away from the blocked span so the clip does not touch it.
+        if math.isfinite(right):
+            options.add(math.ceil(right * 1000 + 1e-3) / 1000)
+        if math.isfinite(left):
+            options.add(math.floor((left - duration) * 1000 - 1e-3) / 1000)
+    for option in sorted(options, key=lambda item: (abs(item - preferred), item)):
+        if earliest <= option <= latest and not _stored_window_has_text(samples, option, duration, bands):
+            return round(option, 3)
+    return None
+
+
 def _text_free_start(
     candidate: dict[str, Any],
     preferred_start: float,
     source_duration: float,
     threshold: float,
+    cache: Optional[dict[tuple, Optional[bool]]] = None,
 ) -> Optional[float]:
     scene_start = float(candidate["scene_start"])
     scene_end = float(candidate["scene_end"])
+    samples = _stored_text(candidate)
+    if samples:
+        low = max(scene_start, float(candidate.get("window_start") or scene_start))
+        high = min(scene_end, float(candidate.get("window_end") or scene_end))
+        found = _clear_start(samples, low, high, round(preferred_start, 3), source_duration,
+                             candidate.get("text_bands"))
+        return None if found is None else round(found, 3)
     latest = max(scene_start, scene_end - source_duration)
     options = [preferred_start, scene_start, latest, (scene_start + latest) / 2]
     seen: set[float] = set()
+    extra = {} if cache is None else {"cache": cache}
     for start in options:
         stamp = round(min(max(start, scene_start), latest), 3)
         if stamp in seen:
@@ -406,11 +662,19 @@ def _text_free_start(
         seen.add(stamp)
         if stamp + source_duration > scene_end + 0.02:
             continue
-        if not _window_has_text(candidate, stamp, source_duration, threshold):
+        if not _window_has_text(candidate, stamp, source_duration, threshold, **extra):
             return stamp
     if not Path(str(candidate.get("video_path") or "")).is_file():
         return round(preferred_start, 3)
     return None
+
+
+def _recheck_frame(frame: Any) -> Any:
+    width = int(frame.shape[1])
+    if width <= RECHECK_WIDTH:
+        return frame
+    height = max(1, int(round(frame.shape[0] * RECHECK_WIDTH / width)))
+    return cv2.resize(frame, (RECHECK_WIDTH, height), interpolation=cv2.INTER_AREA)
 
 
 def _window_has_text(
@@ -418,29 +682,45 @@ def _window_has_text(
     source_start: float,
     source_duration: float,
     threshold: float,
+    cache: Optional[dict[tuple, Optional[bool]]] = None,
 ) -> bool:
+    samples = _stored_text(candidate)
+    if samples:
+        return _stored_window_has_text(samples, source_start, source_duration, candidate.get("text_bands"))
     path = Path(str(candidate.get("video_path") or ""))
     if not path.is_file():
         return False
-    capture = cv2.VideoCapture(str(path))
-    if not capture.isOpened():
-        return False
+    capture = None
     hits = 0
     checked = 0
     try:
         for ratio in (0.15, 0.2, 0.35, 0.5, 0.65, 0.8, 0.95):
-            stamp = source_start + max(source_duration, 0.0) * ratio
-            capture.set(cv2.CAP_PROP_POS_MSEC, max(stamp, 0.0) * 1000)
-            ok, frame = capture.read()
-            if not ok or frame is None:
+            stamp = max(source_start + max(source_duration, 0.0) * ratio, 0.0)
+            key = (str(path), round(stamp, 4), threshold)
+            if cache is not None and key in cache:
+                found = cache[key]
+            else:
+                if capture is None:
+                    capture = cv2.VideoCapture(str(path))
+                    if not capture.isOpened():
+                        return False
+                capture.set(cv2.CAP_PROP_POS_MSEC, stamp * 1000)
+                ok, frame = capture.read()
+                found = None
+                if ok and frame is not None:
+                    found = bool(frame_has_text(_recheck_frame(frame), threshold=threshold))
+                if cache is not None:
+                    cache[key] = found
+            if found is None:
                 continue
             checked += 1
-            if frame_has_text(frame, threshold=threshold):
+            if found:
                 hits += 1
                 if hits >= 1:
                     return True
     finally:
-        capture.release()
+        if capture is not None:
+            capture.release()
     return checked > 0 and hits >= 1
 
 

@@ -377,6 +377,7 @@ def create_subtitle_router(service: Any) -> APIRouter:
                         language=settings.get("language", "auto"),
                         annotation=annotation,
                         reading_dict=settings.get("reading_dict") or {},
+                        web_readings=auto_lyrics.saved_readings(directory / "work"),
                     )
                 return {"lyrics": result}
             except ValueError as exc:
@@ -393,21 +394,43 @@ def create_subtitle_router(service: Any) -> APIRouter:
         with LOCK:
             project, job, directory = get(project_id, request, write=True)
             duration = duration_of(directory)
+            config = service.config(project, job)
+            language = str(project_subtitles(service, project, job).get("language") or "auto")
         title = str(payload.get("title") or "").strip()[:200]
         artist = str(payload.get("artist") or "").strip()[:200]
-        query = str(payload.get("query") or " ".join(x for x in (title, artist) if x)).strip()[:300]
-        if not query:
-            raise HTTPException(status_code=400, detail="請輸入歌曲名稱或搜尋內容")
+        query = str(payload.get("query") or "").strip()[:2000]
+        audio_name = (job.get("inputs") or {}).get("audio")
+        audio_input = (project.get("inputs") or {}).get("audio") or {}
 
         def run():
             from auto_amv.pipeline import auto_lyrics
+            from auto_amv.pipeline import auto_lyrics_audio as speech
+            from auto_amv.pipeline import auto_lyrics_web as web
 
+            name, singer = title, artist
+            if not query and not name and audio_name:
+                audio = safe_file(directory / "input", audio_name)
+                if audio.is_file():
+                    meta = speech.metadata(
+                        audio, {"artist": singer, "original_filename": str(audio_input.get("original_name") or "")}, {})
+                    name, singer = meta["title"], meta["artist"]
+            term = query or " ".join(x for x in (name, singer) if x)
+            if not term:
+                raise HTTPException(status_code=400, detail="請輸入歌曲名稱或搜尋內容")
+            linked = web.is_url(term)
             try:
-                candidates = auto_lyrics.search_lyrics(query, title=title, artist=artist, duration=duration)
+                candidates = auto_lyrics.search_lyrics(
+                    term, title="" if query else name, artist="" if query else singer, duration=duration,
+                    config=config, broad=payload.get("broad") is True, language=language)
+            except web.WebError as exc:
+                if linked:
+                    raise HTTPException(status_code=422, detail=str(exc)) from exc
+                logger.warning("Lyric search failed: %s", type(exc).__name__)
+                raise HTTPException(status_code=502, detail="網路搜尋歌詞失敗，請稍後再試") from exc
             except Exception as exc:
                 logger.warning("Lyric search failed: %s", type(exc).__name__)
                 raise HTTPException(status_code=502, detail="網路搜尋歌詞失敗，請稍後再試") from exc
-            return {"candidates": candidates}
+            return {"candidates": candidates, "title": name, "artist": singer}
 
         return await run_in_threadpool(run)
 
@@ -460,7 +483,7 @@ def create_subtitle_router(service: Any) -> APIRouter:
                 candidate = payload["candidate"]
                 options["candidate"] = {
                     k: candidate[k]
-                    for k in ("id", "title", "artist", "duration", "source", "url", "synced", "text", "lyrics", "synced_lyrics", "plain_lyrics", "album", "version", "instrumental")
+                    for k in ("id", "title", "artist", "duration", "source", "url", "synced", "text", "lyrics", "synced_lyrics", "plain_lyrics", "album", "version", "instrumental", "readings")
                     if k in candidate
                 }
             cancel = threading.Event()
@@ -510,8 +533,14 @@ def create_subtitle_router(service: Any) -> APIRouter:
                         progress=progress,
                         cancel=check,
                     )
+                    lines = normalize_generated(result.get("lyrics") or [], duration)
+                    from auto_amv.pipeline import embeddings
+
+                    if embeddings.lyrics_pending(directory / "work", lines):
+                        progress(99, "準備歌詞與畫面的配對")
+                        scenes = read_json(directory / "work" / "scenes.json", []) or []
+                        embeddings.catch_up_lyrics(directory / "work", scenes, lines, config)
                 check()
-                lines = normalize_generated(result.get("lyrics") or [], duration)
                 final = {
                     "id": task_id,
                     "status": "succeeded",

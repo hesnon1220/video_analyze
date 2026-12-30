@@ -46,17 +46,19 @@ class StageMeter:
     def __init__(self, path: Path):
         self.path = path
         self.stages: list[dict[str, Any]] = []
+        self._lock = threading.Lock()
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
     def measure(self, name: str) -> "_Stage":
         return _Stage(self, name)
 
     def record(self, payload: dict[str, Any]) -> None:
-        self.stages.append(payload)
-        self.path.write_text(
-            json.dumps({"stages": self.stages}, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        with self._lock:
+            self.stages.append(payload)
+            self.path.write_text(
+                json.dumps({"stages": self.stages}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
 
 
 class _Stage:

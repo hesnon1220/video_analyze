@@ -27,7 +27,9 @@ _lock = RLock()
 
 
 class WebError(RuntimeError):
-    pass
+    def __init__(self, message: str = "", status: int = 0):
+        super().__init__(message)
+        self.status = status
 
 
 def normalize(text: str) -> str:
@@ -146,7 +148,7 @@ def safe_get(
                             response_data = ("redirect", urljoin(url, location), "")
                         else:
                             if response.status_code >= 400:
-                                raise WebError(f"網路服務回應狀態 {response.status_code}")
+                                raise WebError(f"網路服務回應狀態 {response.status_code}", response.status_code)
                             length = response.headers.get("content-length")
                             if length and length.isdigit() and int(length) > max_bytes:
                                 raise WebError("網路回應超過大小限制")
@@ -195,6 +197,9 @@ def decode(data: bytes, content_type: str = "") -> str:
     if match:
         value = match.group(1)
         charset = value.decode("ascii", "ignore") if isinstance(value, bytes) else value
+    # Supersets of the declared encodings cover characters the strict codecs reject.
+    charset = {"shift_jis": "cp932", "shift-jis": "cp932", "sjis": "cp932", "x-sjis": "cp932",
+               "gb2312": "gb18030", "gbk": "gb18030", "big5": "big5hkscs"}.get(charset.lower(), charset)
     try:
         return data.decode(charset, errors="replace").lstrip("\ufeff")
     except LookupError:
@@ -253,7 +258,7 @@ def plain_text(text: str) -> str:
 def version_of(title: str, album: str = "") -> str:
     value = f"{title} {album}".lower()
     patterns = [
-        ("instrumental", r"instrumental|karaoke|off.?vocal|カラオケ|伴奏"),
+        ("instrumental", r"instrumental|karaoke|off.?vocal|カラオケ|伴奏|インスト"),
         ("tv", r"\btv\b|tv.?size|テレビサイズ|電視版"),
         ("live", r"\blive\b|ライブ|現場"),
         ("cover", r"\bcover\b|翻唱|歌ってみた"),
@@ -377,7 +382,7 @@ def _clean_lines(text: str) -> str:
     return "\n".join(line for line in lines if line)[:MAX_TEXT]
 
 
-def extract_lyrics(data: bytes, content_type: str) -> str:
+def extract_lyrics(data: bytes, content_type: str, guess: bool = False) -> str:
     text = decode(data, content_type)
     mime = content_type.split(";")[0].strip().lower()
     if mime == "application/json" or mime.endswith("+json"):
@@ -425,11 +430,15 @@ def extract_lyrics(data: bytes, content_type: str) -> str:
             found = walk(json.loads(block))
             if found:
                 return found
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
     selected = _clean_lines("".join(parser.lyrics))
-    if selected:
+    if selected and (not guess or len(selected.splitlines()) >= 4):
         return selected
+    if guess:
+        from auto_amv.pipeline.auto_lyrics_sources import guess_lyrics
+
+        return guess_lyrics(text) or selected
     # Do not treat an arbitrary web page as song lyrics.
     return ""
 
@@ -491,7 +500,7 @@ def _general_search(query: str, config: dict | None, check: Callable | None) -> 
     headers: dict[str, str] = {}
     if not endpoint:
         return []
-    term = (query + " lyrics")[:200]
+    term = (query + (" 歌詞" if re.search(r"[\u3040-\u30ff\u4e00-\u9fff]", query) else " lyrics"))[:200]
     if "{query}" in endpoint:
         url = endpoint.replace("{query}", quote(term, safe=""))
         params = None
@@ -544,7 +553,7 @@ def _general_search(query: str, config: dict | None, check: Callable | None) -> 
             continue
         if not candidate["text"]:
             try:
-                candidate = fetch_candidate(candidate, check=check)
+                candidate = fetch_candidate(candidate, check=check, guess=True)
             except WebError:
                 continue
         if candidate.get("text"):
@@ -552,15 +561,21 @@ def _general_search(query: str, config: dict | None, check: Callable | None) -> 
     return result
 
 
-def _similarity(a: str, b: str) -> float:
-    from difflib import SequenceMatcher
+def is_url(value: str) -> bool:
+    return bool(re.match(r"https?://\S+$", str(value or "").strip(), re.I))
 
-    a, b = normalize(a), normalize(b)
-    if not a or not b:
-        return 0.0
-    if a == b:
-        return 1.0
-    return SequenceMatcher(None, a, b, autojunk=False).ratio()
+
+def _confident(candidate: dict, title: str, artist: str, duration: float) -> bool:
+    """Whether a result is good enough to skip the remaining sources."""
+    from auto_amv.pipeline import auto_lyrics_sources as sources
+
+    if sources.title_score(title, candidate.get("title") or "") < 0.85:
+        return False
+    length = number(candidate.get("duration"))
+    close = bool(duration and length and abs(duration - length) <= 4)
+    if not artist:
+        return close or not duration
+    return sources.artist_score(artist, candidate.get("artist") or "") >= 0.7 or close
 
 
 def search(
@@ -571,7 +586,21 @@ def search(
     *,
     config: dict | None = None,
     check: Callable | None = None,
+    broad: bool = False,
+    fragment: bool = False,
+    language: str = "",
 ) -> list[dict]:
+    """Search LRCLIB first and other sources when it has no convincing match.
+
+    `broad` always asks every source. `fragment` treats the query as a line of lyrics.
+    A query that is a URL reads the lyrics from that page.
+    """
+    from auto_amv.pipeline import auto_lyrics_sources as sources
+
+    if is_url(query):
+        found = [sources.from_url(str(query).strip(), check)]
+        remember(found)
+        return deepcopy(found)
     query = str(query or "").strip()[:160]
     title = str(title or "").strip()[:160]
     artist = str(artist or "").strip()[:160]
@@ -580,61 +609,103 @@ def search(
         return []
     candidates: dict[str, dict] = {}
     errors: list[Exception] = []
+    settings = search_config(config)
+    named = bool(title) and not fragment and (
+        not query or normalize(query) in {normalize(title), normalize(f"{title} {artist}"), normalize(f"{artist} {title}")}
+    )
+    wanted = "" if fragment else (title if named else term)
+    singer = artist if named else ""
 
     def add(items: list[dict]) -> None:
         for item in items:
-            if item:
+            if item and sources.usable(item):
                 candidates[item["id"]] = item
 
+    def good() -> bool:
+        return any(_confident(c, wanted, singer, duration) for c in candidates.values())
+
+    asked: list[dict] = []
+
     def lrclib(params: dict) -> None:
+        if params in asked or (errors and not candidates and len(errors) > 1):
+            return
+        asked.append(params)
         try:
             data = get_json("https://lrclib.net/api/search", params=params, check=check)
             if not isinstance(data, list):
                 raise WebError("LRCLIB 回傳格式不正確")
-            add([c for item in data[:30] if (c := lrclib_candidate(item)) is not None])
+            found = [c for item in data[:30] if (c := lrclib_candidate(item)) is not None]
+            for item in found:
+                if sources.usable(item):
+                    sources.fill(item, item["synced_lyrics"] if item["synced"] else item["text"])
+            add(found)
         except WebError as exc:
             errors.append(exc)
 
-    if title and (not query or normalize(query) in {normalize(title), normalize(f"{title} {artist}"), normalize(f"{artist} {title}")}):
+    titles = sources.title_variants(wanted) if wanted else []
+    if named:
         params = {"track_name": title}
         if artist:
             params["artist_name"] = artist
         lrclib(params)
-        if not candidates and not errors:
-            lrclib({"q": title})
+        # Artist names are often spelled differently, and an instrumental entry
+        # must not hide the sung version filed under another name.
+        for variant in titles[:3]:
+            if good() or (errors and not candidates):
+                break
+            lrclib({"track_name": variant})
+        if not good() and titles and not (errors and not candidates):
+            lrclib({"q": titles[0]})
     else:
         lrclib({"q": term})
+        if titles and not good() and not errors and normalize(titles[0]) != normalize(term):
+            lrclib({"q": titles[0]})
 
-    settings = search_config(config)
-    if settings.get("search_url") and (not candidates or settings.get("always_search")):
-        try:
-            add(_general_search(term, config, check))
-        except WebError as exc:
-            errors.append(exc)
+    tried = failed = 0
+    if fragment or broad or settings.get("always_search") or not good():
+        request = sources.Query(
+            title=wanted, artist=singer, duration=duration, fragment=term if fragment else "",
+            language=language, check=check,
+        )
+        found, tried, failed = sources.search(request, settings)
+        add(found)
+        if not named and not fragment and not candidates and len(normalize(term)) >= 6:
+            request = sources.Query(duration=duration, fragment=term, language=language, check=check)
+            found, more, lost = sources.search(request, settings)
+            add(found)
+            tried, failed = tried + more, failed + lost
+        if settings.get("search_url"):
+            try:
+                add(_general_search(term, config, check))
+            except WebError as exc:
+                errors.append(exc)
 
-    if not candidates and errors:
+    if not candidates and errors and (not tried or failed == tried):
         raise WebError("歌詞搜尋暫時無法使用") from errors[0]
 
+    key = normalize(term)
+
     def rank(candidate: dict) -> float:
-        score = _similarity(title or term, candidate["title"])
-        if query and not title:
-            lyric = normalize(candidate.get("text") or "")
-            if normalize(query) and normalize(query) in lyric:
-                score = max(score, 0.95)
-        if artist:
-            score += 0.35 * _similarity(artist, candidate["artist"])
-        if duration and candidate["duration"]:
-            score += 0.3 * max(0.0, 1.0 - abs(duration - candidate["duration"]) / max(duration, 30))
-        if candidate["synced"]:
-            score += 0.08
+        score = sources.rank(candidate, wanted, singer, duration)
+        if not named and key and key in normalize(candidate.get("text") or ""):
+            score = max(score, 0.95 + sources.rank(candidate, "", "", duration))
         return score
 
-    result = sorted(candidates.values(), key=rank, reverse=True)[:20]
+    ranked = sources.dedupe(sorted(candidates.values(), key=rank, reverse=True))
+    result = [sources.public(c) for c in ranked[:20]]
     remember(result)
     return deepcopy(result)
 
 
-def fetch_candidate(candidate: dict | str, *, check: Callable | None = None) -> dict:
+def refetchable(candidate_id: str) -> bool:
+    from auto_amv.pipeline import auto_lyrics_sources as sources
+
+    return bool(re.fullmatch(r"lrclib_\d+", candidate_id)) or sources.known_id(candidate_id)
+
+
+def fetch_candidate(candidate: dict | str, *, check: Callable | None = None, guess: bool = False) -> dict:
+    from auto_amv.pipeline import auto_lyrics_sources as sources
+
     if isinstance(candidate, str):
         cid = candidate
         found = cached(cid)
@@ -645,16 +716,27 @@ def fetch_candidate(candidate: dict | str, *, check: Callable | None = None) -> 
             parsed = lrclib_candidate(data)
             if parsed is None:
                 raise WebError("找不到這份歌詞")
+            if parsed["text"]:
+                sources.fill(parsed, parsed["synced_lyrics"] if parsed["synced"] else parsed["text"])
+            remember([parsed])
+            return parsed
+        elif sources.known_id(cid):
+            parsed = sources.refetch(cid, check)
             remember([parsed])
             return parsed
         else:
             raise WebError("找不到這份歌詞候選，請重新搜尋")
     result = deepcopy(candidate)
-    if result.get("text"):
+    if result.get("text") or result.get("instrumental"):
+        return result
+    cid = str(result.get("id") or "")
+    if sources.known_id(cid):
+        result.update(sources.refetch(cid, check, result))
+        remember([result])
         return result
     url = str(result.get("url") or "")
     data, content_type, _ = safe_get(url, check=check)
-    extracted = extract_lyrics(data, content_type)
+    extracted = extract_lyrics(data, content_type, guess=guess)
     if extracted:
         if LRC_TIME.search(extracted):
             result["synced"] = True

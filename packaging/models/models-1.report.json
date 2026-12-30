@@ -1,0 +1,109 @@
+{
+  "transnetv2": {
+    "tools": {
+      "torch": "2.16.0",
+      "onnx": "1.24.0",
+      "onnxruntime-gpu": "1.32.0",
+      "transformers": "5.27.1",
+      "safetensors": "0.8.0",
+      "beat-this": "1.1.0",
+      "tokenizers": "0.23.3",
+      "numpy": "2.4.6",
+      "tensorflow": "2.22.1"
+    },
+    "checks": {
+      "torch_vs_tensorflow_max_diff": {
+        "value": 2.086162567138672e-07,
+        "limit": 0.01
+      },
+      "onnx_vs_torch_max_diff": {
+        "value": 2.980232238769531e-07,
+        "limit": 0.01
+      },
+      "onnx_single_batch_max_diff": {
+        "value": 8.694769348949194e-08,
+        "limit": 0.01
+      }
+    }
+  },
+  "beat_this": {
+    "tools": {
+      "torch": "2.16.0",
+      "onnx": "1.24.0",
+      "onnxruntime-gpu": "1.32.0",
+      "transformers": "5.27.1",
+      "safetensors": "0.8.0",
+      "beat-this": "1.1.0",
+      "tokenizers": "0.23.3",
+      "numpy": "2.4.6"
+    },
+    "checks": {
+      "spectrogram_max_diff": {
+        "value": 0.00014660696615464985,
+        "limit": 0.02
+      },
+      "torch_vs_upstream_max_logit_diff": {
+        "value": 4.76837158203125e-05,
+        "limit": 0.1
+      },
+      "onnx_vs_torch_max_logit_diff": {
+        "value": 6.771087646484375e-05,
+        "limit": 0.05
+      },
+      "onnx_short_input_max_logit_diff": {
+        "value": 2.47955322265625e-05,
+        "limit": 0.05
+      },
+      "beat_count_diff": {
+        "value": 0.0,
+        "limit": 1
+      },
+      "missing_beats": {
+        "value": 0.0,
+        "limit": 0
+      }
+    }
+  },
+  "siglip2": {
+    "tools": {
+      "torch": "2.16.0",
+      "onnx": "1.24.0",
+      "onnxruntime-gpu": "1.32.0",
+      "transformers": "5.27.1",
+      "safetensors": "0.8.0",
+      "beat-this": "1.1.0",
+      "tokenizers": "0.23.3",
+      "numpy": "2.4.6"
+    },
+    "checks": {
+      "tokenizer_mismatches": {
+        "value": 0.0,
+        "limit": 0
+      },
+      "vision_fp32_cosine_gap": {
+        "value": 1.1920928955078125e-07,
+        "limit": 0.0001
+      },
+      "text_fp32_cosine_gap": {
+        "value": 1.1920928955078125e-07,
+        "limit": 0.0001
+      },
+      "vision_fp16_and_preprocessing_cosine_gap": {
+        "value": 1.430511474609375e-06,
+        "limit": 0.01
+      },
+      "text_fp16_cosine_gap": {
+        "value": 4.172325134277344e-07,
+        "limit": 0.002
+      },
+      "vision_onnx_cosine_gap": {
+        "value": 7.152557373046875e-07,
+        "limit": 0.001
+      },
+      "text_onnx_cosine_gap": {
+        "value": 0.0,
+        "limit": 0.001
+      }
+    }
+  }
+}

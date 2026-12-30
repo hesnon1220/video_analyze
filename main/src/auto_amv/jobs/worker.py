@@ -9,6 +9,7 @@ from pathlib import Path
 
 from auto_amv.core import machine
 from auto_amv.core.portable import replace_file
+from auto_amv.api.analysis import load_analysis_notes
 from auto_amv.api.review import clear_review_backup, restore_review_backup
 from auto_amv.core.exports import FILM_EXTS, export_dir, film_path, publish_job_export
 from auto_amv.pipeline.subtitles import output_mode
@@ -19,6 +20,7 @@ from auto_amv.core.resources import apply_thread_limits
 from auto_amv.core.runtime_config import (
     apply_job_params,
     apply_pipeline_overlay,
+    effective_features,
     effective_llm,
     effective_resources,
     load_overlay,
@@ -274,7 +276,9 @@ class JobWorker:
             if snapshot is not None:
                 from auto_amv.core.project_settings import build_project_config
 
-                config = build_project_config(snapshot, style, record["inputs"])
+                config = build_project_config(
+                    snapshot, style, record["inputs"], features=effective_features(self.settings, overlay)
+                )
             else:
                 config = apply_style(apply_pipeline_overlay(self.settings.pipeline_config(), overlay), style, beats_per_cut)
                 config = apply_job_params(config, record["inputs"].get("params") or {})
@@ -293,8 +297,6 @@ class JobWorker:
                 "enable_yolo": bool(self.settings.enable_yolo and use_character),
                 "enable_demucs": bool(self.settings.enable_demucs or use_vocals),
                 "enable_character": use_character,
-                "enable_transnet": bool(features.get("transnet")),
-                "enable_beat_this": bool(features.get("beat_this")),
                 "enable_songformer": bool(features.get("songformer")),
                 "llm_api_key": llm["api_key"],
                 "llm_base_url": llm["base_url"],
@@ -325,6 +327,9 @@ class JobWorker:
                 progress=progress,
                 lyrics_path=Path(lyrics_path) if lyrics_path else None,
             )
+            notes = load_analysis_notes(directory / "work")
+            if not notes and record.get("run_mode") == "continue":
+                notes = list((record.get("result") or {}).get("analysis_notes") or [])
             if result.get("analysis_only"):
                 self.store.update(
                     job_id,
@@ -343,6 +348,7 @@ class JobWorker:
                         "style": style,
                         "clip_count": 0,
                         "lyric_count": len(result.get("lyrics") or []),
+                        "analysis_notes": notes,
                     },
                 )
                 return
@@ -400,6 +406,7 @@ class JobWorker:
                     "missed_onsets": ((result.get("timeline_qa") or {}).get("missed_onsets")),
                     "fit_score": ((result.get("refine") or {}).get("total")),
                     "refine_rounds": ((result.get("refine") or {}).get("rounds")),
+                    "analysis_notes": notes,
                 },
             )
         except (Exception, machine.ResourceInterrupt) as caught:
@@ -426,7 +433,9 @@ class JobWorker:
         if snapshot is not None:
             from auto_amv.core.project_settings import build_project_config
 
-            config = build_project_config(snapshot, style, record["inputs"])
+            config = build_project_config(
+                snapshot, style, record["inputs"], features=effective_features(self.settings, overlay)
+            )
         else:
             config = apply_style(apply_pipeline_overlay(self.settings.pipeline_config(), overlay), style, beats_per_cut)
             config = apply_job_params(config, record["inputs"].get("params") or {})
@@ -443,8 +452,6 @@ class JobWorker:
             "enable_yolo": bool(self.settings.enable_yolo and use_character),
             "enable_demucs": bool(self.settings.enable_demucs or use_vocals),
             "enable_character": use_character,
-            "enable_transnet": bool(features.get("transnet")),
-            "enable_beat_this": bool(features.get("beat_this")),
             "enable_songformer": bool(features.get("songformer")),
             "llm_api_key": llm["api_key"],
             "llm_base_url": llm["base_url"],
@@ -592,6 +599,9 @@ class JobWorker:
                     "offbeat_planned": ((result.get("timeline_qa") or {}).get("offbeat_planned")),
                     "missed_cuts": ((result.get("timeline_qa") or {}).get("missed_cuts")),
                     "missed_onsets": ((result.get("timeline_qa") or {}).get("missed_onsets")),
+                    "analysis_notes": load_analysis_notes(directory / "work")
+                    or previous_result.get("analysis_notes")
+                    or [],
                 },
             )
         except (Exception, machine.ResourceInterrupt) as caught:

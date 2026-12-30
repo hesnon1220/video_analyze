@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 import cv2
@@ -7,7 +8,31 @@ import numpy as np
 
 from auto_amv.core.cancellation import check_cancelled
 
-TEXT_CHECK_VERSION = 2
+TEXT_CHECK_VERSION = 3
+
+_MAX_SCORE = 0.86
+# k-means fits its centers on one pixel out of every 4x4 cell.
+_KMEANS_STEP = 4
+# Quantized colors covering less than this share of the frame are too sparse for a plate.
+_QUANT_MIN_SHARE = 0.0015
+
+_shared = threading.local()
+
+
+def _gray(bgr: np.ndarray) -> np.ndarray:
+    """Grayscale of bgr, reused while the same frame is being scored. Do not modify in place."""
+    entry = getattr(_shared, "entry", None)
+    if entry is not None and entry[0] is bgr:
+        return entry[1]
+    return cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+
+
+def _hsv(bgr: np.ndarray) -> np.ndarray:
+    """HSV of bgr, reused while the same frame is being scored. Do not modify in place."""
+    entry = getattr(_shared, "entry", None)
+    if entry is not None and entry[0] is bgr:
+        return entry[2]
+    return cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
 
 
 def frame_text_score(frame: np.ndarray) -> float:
@@ -15,7 +40,7 @@ def frame_text_score(frame: np.ndarray) -> float:
     if frame is None or frame.size == 0:
         return 0.0
     score = _score_resized(frame)
-    if frame.shape[1] > 1280:
+    if frame.shape[1] > 1280 and score < _MAX_SCORE:
         height = max(1, int(round(frame.shape[0] * 1280 / frame.shape[1])))
         score = max(score, _score_resized(cv2.resize(frame, (1280, height), interpolation=cv2.INTER_AREA)))
     return round(score, 4)
@@ -24,7 +49,19 @@ def frame_text_score(frame: np.ndarray) -> float:
 def _score_resized(frame: np.ndarray) -> float:
     cv2.setRNGSeed(0)
     small = cv2.resize(frame, (640, 360))
-    score = 0.0
+    _shared.entry = (
+        small,
+        cv2.cvtColor(small, cv2.COLOR_BGR2GRAY),
+        cv2.cvtColor(small, cv2.COLOR_BGR2HSV),
+    )
+    try:
+        return _score_small(small)
+    finally:
+        _shared.entry = None
+
+
+def _score_small(small: np.ndarray) -> float:
+    # Rules run from the highest score down, so the first hit is final.
     if (
         _dark_slogan_count(small) >= 5
         or _shirt_slogan(small)
@@ -55,15 +92,16 @@ def _score_resized(frame: np.ndarray) -> float:
         or _edge_banner(small)
         or _can_label(small)
     ):
-        score = max(score, 0.86)
+        return _MAX_SCORE
     if _name_tag_hit(small):
-        score = max(score, 0.84)
+        return 0.84
     if _subtitle_band(small):
-        score = max(score, 0.83)
-    for plate in _color_plates(small) + _quant_plates(small):
-        if _plate_has_text(small, plate) or _soft_text_plate(small, plate):
-            score = max(score, 0.82)
-    return score
+        return 0.83
+    for find_plates in (_color_plates, _quant_plates):
+        for plate in find_plates(small):
+            if _plate_has_text(small, plate) or _soft_text_plate(small, plate):
+                return 0.82
+    return 0.0
 
 
 def frame_has_text(frame: np.ndarray, threshold: float = 0.72) -> bool:
@@ -82,13 +120,39 @@ def scene_text_flags(frames: list[np.ndarray], threshold: float = 0.72) -> dict[
     }
 
 
+def _kmeans_sample(bgr: np.ndarray) -> np.ndarray:
+    """Take one pixel per cell, shifting the column on each row to avoid aliasing."""
+    step = _KMEANS_STEP
+    rows, cols = bgr.shape[0] // step, bgr.shape[1] // step
+    if rows * cols < 700:
+        return bgr.reshape(-1, 3)
+    cells = bgr[: rows * step, : cols * step].reshape(rows, step, cols, step, 3)
+    offsets = np.arange(rows) % step
+    return cells[np.arange(rows), step // 2, :, offsets].reshape(-1, 3)
+
+
+def _nearest_center(bgr: np.ndarray, centers: np.ndarray) -> np.ndarray:
+    blue, green, red = (np.ascontiguousarray(bgr[:, :, i], dtype=np.float32) for i in range(3))
+    labels = np.zeros(blue.shape, dtype=np.uint8)
+    best = None
+    for index, (cb, cg, cr) in enumerate(centers.astype(np.float32)):
+        dist = (blue - cb) ** 2 + (green - cg) ** 2 + (red - cr) ** 2
+        if best is None:
+            best = dist
+            continue
+        closer = dist < best
+        np.copyto(best, dist, where=closer)
+        np.copyto(labels, index, where=closer)
+    return labels
+
+
 def _color_plates(bgr: np.ndarray) -> list[tuple[int, int, int, int]]:
     cv2.setRNGSeed(0)
     height, width = bgr.shape[:2]
-    data = bgr.reshape(-1, 3).astype(np.float32)
+    sample = np.ascontiguousarray(_kmeans_sample(bgr), dtype=np.float32)
     criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 20, 0.5)
-    _, labels, _ = cv2.kmeans(data, 7, None, criteria, 3, cv2.KMEANS_PP_CENTERS)
-    labels = labels.reshape(height, width)
+    _, _, centers = cv2.kmeans(sample, 7, None, criteria, 3, cv2.KMEANS_PP_CENTERS)
+    labels = _nearest_center(bgr, centers)
     plates: list[tuple[int, int, int, int]] = []
     for cluster in range(7):
         mask = (labels == cluster).astype(np.uint8) * 255
@@ -128,14 +192,13 @@ def _plate_has_text(frame: np.ndarray, plate: tuple[int, int, int, int]) -> bool
 
 def _quant_plates(bgr: np.ndarray) -> list[tuple[int, int, int, int]]:
     height, width = bgr.shape[:2]
-    quant = (bgr // 28) * 28
-    key = (
-        quant[:, :, 0].astype(np.int32)
-        + quant[:, :, 1].astype(np.int32) * 256
-        + quant[:, :, 2].astype(np.int32) * 65536
-    )
+    # 255 // 28 == 9, so each channel has 10 levels.
+    quant = (bgr // 28).astype(np.int32)
+    key = quant[:, :, 0] + quant[:, :, 1] * 10 + quant[:, :, 2] * 100
+    counts = np.bincount(key.ravel(), minlength=1000)
+    min_pixels = max(1, int(_QUANT_MIN_SHARE * width * height))
     plates: list[tuple[int, int, int, int]] = []
-    for color in np.unique(key):
+    for color in np.flatnonzero(counts >= min_pixels):
         mask = (key == color).astype(np.uint8) * 255
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -165,8 +228,8 @@ def _light_letter_row(bgr: np.ndarray) -> bool:
 
 
 def _letter_row(bgr: np.ndarray, dark_background: bool) -> bool:
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    hsv = _hsv(bgr)
+    gray = _gray(bgr)
     red = (
         ((hsv[:, :, 0] <= 12) | (hsv[:, :, 0] >= 168))
         & (hsv[:, :, 1] >= 70)
@@ -237,8 +300,8 @@ def _letter_row(bgr: np.ndarray, dark_background: bool) -> bool:
 
 
 def _light_slogan(bgr: np.ndarray) -> bool:
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    hsv = _hsv(bgr)
+    gray = _gray(bgr)
     mask = ((((hsv[:, :, 0] < 15) | (hsv[:, :, 0] > 165)) & (hsv[:, :, 1] > 50) & (hsv[:, :, 2] > 70))).astype(np.uint8) * 255
     count, _, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
     items: list[tuple[int, int, int, int]] = []
@@ -283,8 +346,8 @@ def _soft_text_plate(frame: np.ndarray, plate: tuple[int, int, int, int]) -> boo
 
 
 def _shirt_slogan(bgr: np.ndarray) -> bool:
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    hsv = _hsv(bgr)
+    gray = _gray(bgr)
     mask = ((hsv[:, :, 1] > 80) & (hsv[:, :, 2] > 80) & (gray < 230)).astype(np.uint8) * 255
     count, _, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
     items: list[tuple[int, int, int, int]] = []
@@ -329,8 +392,7 @@ def _shirt_slogan(bgr: np.ndarray) -> bool:
 
 def _subtitle_band(bgr: np.ndarray) -> bool:
     height, width = bgr.shape[:2]
-    band = bgr[int(height * 0.78) :, :]
-    gray = cv2.cvtColor(band, cv2.COLOR_BGR2GRAY)
+    gray = _gray(bgr)[int(height * 0.78) :, :]
     bright = gray >= 210
     dark = gray <= 70
     outlined = bright & cv2.dilate(dark.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
@@ -352,7 +414,7 @@ def _subtitle_band(bgr: np.ndarray) -> bool:
 
 
 def _name_tag_hit(bgr: np.ndarray) -> bool:
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    gray = _gray(bgr)
     light = cv2.inRange(gray, 175, 255)
     light = cv2.morphologyEx(light, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
     contours, _ = cv2.findContours(light, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -380,8 +442,8 @@ def _name_tag_hit(bgr: np.ndarray) -> bool:
 
 
 def _dark_slogan_count(bgr: np.ndarray) -> int:
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    hsv = _hsv(bgr)
+    gray = _gray(bgr)
     mask = ((hsv[:, :, 1] > 90) & (hsv[:, :, 2] > 80) & (gray < 230)).astype(np.uint8) * 255
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
     count, _, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
@@ -492,10 +554,9 @@ def _letter_blob_count(roi: np.ndarray) -> int:
 def _busy_rows(roi: np.ndarray) -> tuple[float, int]:
     gray = cv2.GaussianBlur(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY), (3, 3), 0)
     _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    counts = [int(np.sum(binary[row, 1:] != binary[row, :-1])) for row in range(binary.shape[0])]
-    if not counts:
+    values = np.count_nonzero(binary[:, 1:] != binary[:, :-1], axis=1)
+    if values.size == 0:
         return 0.0, 0
-    values = np.asarray(counts)
     return float(np.mean(values >= 8)), int(values.max())
 
 
@@ -520,8 +581,8 @@ def _regular_peaks(signal: np.ndarray) -> bool:
 
 
 def _vertical_caption(bgr: np.ndarray) -> bool:
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    hsv = _hsv(bgr)
+    gray = _gray(bgr)
     red = (
         ((hsv[:, :, 0] <= 14) | (hsv[:, :, 0] >= 166))
         & (hsv[:, :, 1] >= 80)
@@ -568,7 +629,7 @@ def _vertical_caption(bgr: np.ndarray) -> bool:
 
 
 def _form_page(bgr: np.ndarray) -> bool:
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    gray = _gray(bgr)
     paper = float(np.mean(gray >= 175))
     if paper < 0.76:
         return False
@@ -606,8 +667,8 @@ def _form_page(bgr: np.ndarray) -> bool:
 
 
 def _black_brush_glyph(bgr: np.ndarray) -> bool:
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    gray = _gray(bgr)
+    hsv = _hsv(bgr)
     if float(np.mean(gray >= 200)) < 0.16:
         return False
     dark = (gray <= 50).astype(np.uint8) * 255
@@ -644,8 +705,8 @@ def _black_brush_glyph(bgr: np.ndarray) -> bool:
 
 
 def _outlined_brush_title(bgr: np.ndarray) -> bool:
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    gray = _gray(bgr)
+    hsv = _hsv(bgr)
     bright = ((gray >= 205) & (hsv[:, :, 1] <= 70)).astype(np.uint8) * 255
     dark = (gray <= 70).astype(np.uint8) * 255
     ink = ((bright > 0) & (cv2.dilate(dark, np.ones((7, 7), np.uint8)) > 0)).astype(np.uint8) * 255
@@ -673,7 +734,7 @@ def _outlined_brush_title(bgr: np.ndarray) -> bool:
 
 
 def _handwritten_card(bgr: np.ndarray) -> bool:
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    gray = _gray(bgr)
     if float(np.mean(gray >= 190)) < 0.25:
         return False
     ink = (gray <= 80).astype(np.uint8) * 255
@@ -701,7 +762,7 @@ def _handwritten_card(bgr: np.ndarray) -> bool:
 
 
 def _poster_columns(bgr: np.ndarray) -> bool:
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    hsv = _hsv(bgr)
     mask = (
         (hsv[:, :, 0] >= 115)
         & (hsv[:, :, 0] <= 170)
@@ -720,8 +781,8 @@ def _poster_columns(bgr: np.ndarray) -> bool:
 
 
 def _edge_shop_sign(bgr: np.ndarray) -> bool:
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    hsv = _hsv(bgr)
+    gray = _gray(bgr)
     mask = ((hsv[:, :, 1] >= 70) & (hsv[:, :, 2] >= 90)).astype(np.uint8) * 255
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
     count, _, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
@@ -768,8 +829,8 @@ def _edge_shop_sign(bgr: np.ndarray) -> bool:
 
 
 def _clipboard_card(bgr: np.ndarray) -> bool:
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    gray = _gray(bgr)
+    hsv = _hsv(bgr)
     light = (gray >= 190).astype(np.uint8) * 255
     count, _, stats, _ = cv2.connectedComponentsWithStats(light, 8)
     height, width = gray.shape
@@ -805,8 +866,8 @@ def _clipboard_card(bgr: np.ndarray) -> bool:
 
 
 def _flyer_sheet(bgr: np.ndarray) -> bool:
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    hsv = _hsv(bgr)
+    gray = _gray(bgr)
     red = (
         ((hsv[:, :, 0] <= 12) | (hsv[:, :, 0] >= 168))
         & (hsv[:, :, 1] >= 45)
@@ -845,7 +906,7 @@ def _flyer_sheet(bgr: np.ndarray) -> bool:
 
 
 def _box_labels(bgr: np.ndarray) -> bool:
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    gray = _gray(bgr)
     ink = (gray <= 90).astype(np.uint8) * 255
     count, _, stats, _ = cv2.connectedComponentsWithStats(ink, 8)
     glyphs: list[tuple[int, int, int, int]] = []
@@ -885,8 +946,8 @@ def _box_labels(bgr: np.ndarray) -> bool:
 
 
 def _yellow_caption(bgr: np.ndarray) -> bool:
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    hsv = _hsv(bgr)
+    gray = _gray(bgr)
     yellow = (
         (hsv[:, :, 0] >= 18)
         & (hsv[:, :, 0] <= 42)
@@ -915,7 +976,7 @@ def _yellow_caption(bgr: np.ndarray) -> bool:
 
 
 def _letterbox_subtitle(bgr: np.ndarray) -> bool:
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    gray = _gray(bgr)
     means = gray.mean(axis=1)
     content = np.where(means > 12)[0]
     if content.size < 40:
@@ -938,7 +999,7 @@ def _letterbox_subtitle(bgr: np.ndarray) -> bool:
 
 
 def _white_brush_caption(bgr: np.ndarray) -> bool:
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    gray = _gray(bgr)
     height, width = gray.shape
     y0 = int(height * 0.62)
     band = gray[y0:, :]
@@ -976,8 +1037,8 @@ def _white_brush_caption(bgr: np.ndarray) -> bool:
 
 
 def _red_label_case(bgr: np.ndarray) -> bool:
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    hsv = _hsv(bgr)
+    gray = _gray(bgr)
     red = (
         ((hsv[:, :, 0] <= 12) | (hsv[:, :, 0] >= 168))
         & (hsv[:, :, 1] >= 70)
@@ -1002,7 +1063,7 @@ def _red_label_case(bgr: np.ndarray) -> bool:
 
 
 def _note_card(bgr: np.ndarray) -> bool:
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    gray = _gray(bgr)
     height, width = gray.shape
     paper = (gray >= 205).astype(np.uint8) * 255
     count, _, stats, _ = cv2.connectedComponentsWithStats(paper, 8)
@@ -1031,8 +1092,8 @@ def _note_card(bgr: np.ndarray) -> bool:
 
 
 def _phone_message(bgr: np.ndarray) -> bool:
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    gray = _gray(bgr)
+    hsv = _hsv(bgr)
     if float(np.mean(gray >= 210)) < 0.60:
         return False
     if float(np.mean(gray <= 40)) > 0.01 or float(hsv[:, :, 1].mean()) > 36:
@@ -1065,7 +1126,7 @@ def _phone_message(bgr: np.ndarray) -> bool:
 
 
 def _open_poster(bgr: np.ndarray) -> bool:
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    hsv = _hsv(bgr)
     yellow = (
         (hsv[:, :, 0] >= 20)
         & (hsv[:, :, 0] <= 34)
@@ -1098,8 +1159,8 @@ def _open_poster(bgr: np.ndarray) -> bool:
 
 
 def _yellow_ink_sign(bgr: np.ndarray) -> bool:
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    hsv = _hsv(bgr)
+    gray = _gray(bgr)
     yellow = (
         (hsv[:, :, 0] >= 18)
         & (hsv[:, :, 0] <= 36)
@@ -1140,8 +1201,8 @@ def _yellow_ink_sign(bgr: np.ndarray) -> bool:
 
 
 def _wall_letters(bgr: np.ndarray) -> bool:
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    gray = _gray(bgr)
+    hsv = _hsv(bgr)
     if float(np.median(gray)) < 200 or float(np.mean(gray >= 200)) < 0.40:
         return False
     mask = ((gray <= 200) & (hsv[:, :, 1] <= 110)).astype(np.uint8) * 255
@@ -1183,7 +1244,7 @@ def _wall_letters(bgr: np.ndarray) -> bool:
 
 
 def _apron_slogan(bgr: np.ndarray) -> bool:
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    hsv = _hsv(bgr)
     blue = (
         (hsv[:, :, 0] >= 90)
         & (hsv[:, :, 0] <= 115)
@@ -1217,8 +1278,8 @@ def _apron_slogan(bgr: np.ndarray) -> bool:
 
 
 def _license_plate(bgr: np.ndarray) -> bool:
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    gray = _gray(bgr)
+    hsv = _hsv(bgr)
     height, width = gray.shape
     light = (gray >= 120).astype(np.uint8) * 255
     count, _, stats, _ = cv2.connectedComponentsWithStats(light, 8)
@@ -1272,8 +1333,8 @@ def _license_plate(bgr: np.ndarray) -> bool:
 
 
 def _edge_banner(bgr: np.ndarray) -> bool:
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    hsv = _hsv(bgr)
+    gray = _gray(bgr)
     height, width = gray.shape
     mask = (
         ((hsv[:, :, 0] <= 8) | (hsv[:, :, 0] >= 170))
@@ -1302,8 +1363,8 @@ def _edge_banner(bgr: np.ndarray) -> bool:
 
 
 def _can_label(bgr: np.ndarray) -> bool:
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    hsv = _hsv(bgr)
+    gray = _gray(bgr)
     height, width = gray.shape
     red = (
         ((hsv[:, :, 0] <= 10) | (hsv[:, :, 0] >= 165))

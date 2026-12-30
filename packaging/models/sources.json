@@ -1,0 +1,53 @@
+{
+  "transnetv2": {
+    "title": "TransNetV2",
+    "author": "Tomáš Souček",
+    "homepage": "https://github.com/soCzech/TransNetV2",
+    "commit": "85cef72af9a916bdfd7cc94a670c9cdfbf12d1ed",
+    "license": "MIT",
+    "changes": "Converted the TensorFlow SavedModel weights to safetensors and exported an ONNX graph with the same weights.",
+    "base": "https://media.githubusercontent.com/media/soCzech/TransNetV2/85cef72af9a916bdfd7cc94a670c9cdfbf12d1ed/inference/transnetv2-weights/",
+    "files": {
+      "saved_model.pb": {"sha256": "8ac2a52c5719690d512805b6eaf5ce12097c1d8860b3d9de245dcbbc3100f554"},
+      "variables/variables.data-00000-of-00001": {"sha256": "b8c9dc3eb807583e6215cabee9ca61737b3eb1bceff68418b43bf71459669367"},
+      "variables/variables.index": {"sha256": "8b99e28b4ad11372d9a1ad9703298c2e370df14859da4245fdbe818e92dd403f"},
+      "LICENSE": {
+        "url": "https://raw.githubusercontent.com/soCzech/TransNetV2/85cef72af9a916bdfd7cc94a670c9cdfbf12d1ed/LICENSE",
+        "sha256": "a8d7a056688ccedebe89f18fd60f1a47128df94cb82669cd02459934919cbb6f"
+      }
+    }
+  },
+  "beat_this": {
+    "title": "Beat This! (final0)",
+    "author": "Institute of Computational Perception, JKU Linz, Austria",
+    "homepage": "https://github.com/CPJKU/beat_this",
+    "commit": "b95c8ab0c58c2d9fcfd40508ae8dffbc05ac4f5c",
+    "license": "MIT",
+    "changes": "Extracted the inference weights from the Lightning checkpoint into safetensors and exported an ONNX graph with the same weights.",
+    "base": "https://cloud.cp.jku.at/public.php/dav/files/7ik4RrBKTS273gp/",
+    "files": {
+      "final0.ckpt": {"sha256": "8c328b45f59d8dd3dff219253ff6a8d6482be57d0133a29140e2febbf8eb8331"},
+      "LICENSE": {
+        "url": "https://raw.githubusercontent.com/CPJKU/beat_this/b95c8ab0c58c2d9fcfd40508ae8dffbc05ac4f5c/LICENSE",
+        "sha256": "909ab6549794a18e9bb243aacfadda4a5f308436fc2846f350755c53c4f06ae1"
+      }
+    }
+  },
+  "siglip2": {
+    "title": "SigLIP 2 base-patch16-224",
+    "author": "Google",
+    "homepage": "https://huggingface.co/google/siglip2-base-patch16-224",
+    "commit": "75de2d55ec2d0b4efc50b3e9ad70dba96a7b2fa2",
+    "license": "Apache-2.0",
+    "changes": "Split the model into image and text encoders, fused attention projections, folded the pooling query, stored weights in FP16 and exported ONNX graphs. The tokenizer is unchanged.",
+    "base": "https://huggingface.co/google/siglip2-base-patch16-224/resolve/75de2d55ec2d0b4efc50b3e9ad70dba96a7b2fa2/",
+    "files": {
+      "model.safetensors": {"sha256": "612923381c76ec5a9bed335d1c48827e3f2e506ac31b044b63b2031fadee6a0b"},
+      "config.json": {"sha256": "fe8b5fe6d5734360678fd71c11c21e1ea3364bd8598d34295d9206335973ffd7"},
+      "preprocessor_config.json": {"sha256": "9b36b57ebaf20f09bf4c22100ccc21877ea6bfe5aead0c00c59f8af8ccefacfc"},
+      "tokenizer.json": {"sha256": "cb9140fae3ac5122c972d37adf83e1248471a38147ad76f8215c8872c6fd8322"},
+      "tokenizer_config.json": {"sha256": "14afe629fe4959b9e0d51e1852b8d9f7ad074f90a1a7125a4fcdd17f06e78fc8"},
+      "special_tokens_map.json": {"sha256": "baec30ea10906f16adb8c18af7a34023002c1746542612b8b41c9f09e1351351"}
+    }
+  }
+}

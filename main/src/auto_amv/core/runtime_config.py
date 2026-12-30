@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from auto_amv.core.model_features import FEATURES, auto_enabled, feature_mode, parse_mode
 from auto_amv.core.portable import replace_file
 from auto_amv.core.resources import plan_resources
 from auto_amv.core.settings import Settings
@@ -99,6 +100,17 @@ def effective_resources(
     )
 
 
+def feature_modes(config: dict[str, Any] | None) -> dict[str, str]:
+    features = (config or {}).get("features")
+    source = {"features": features if isinstance(features, dict) else {}}
+    return {name: feature_mode(source, name) for name in FEATURES}
+
+
+def effective_features(settings: Settings, overlay: dict[str, Any] | None = None) -> dict[str, str]:
+    stored = overlay if overlay is not None else load_overlay(settings)
+    return feature_modes(apply_pipeline_overlay(settings.pipeline_config(), stored))
+
+
 def public_settings(settings: Settings) -> dict[str, Any]:
     overlay = load_overlay(settings)
     config = apply_pipeline_overlay(settings.pipeline_config(), overlay)
@@ -170,6 +182,8 @@ def public_settings(settings: Settings) -> dict[str, Any]:
             "gpu_available": bool(resources["gpu_available"]),
             "gpu_enabled": bool(resources["gpu_enabled"]),
         },
+        "features": feature_modes(config),
+        "features_auto": {name: auto_enabled(name, bool(resources["gpu_enabled"])) for name in FEATURES},
     }
 
 
@@ -178,7 +192,7 @@ def apply_settings_update(settings: Settings, payload: dict[str, Any]) -> dict[s
         raise SettingsError("設定內容必須是物件")
     _reject_unknown(
         payload,
-        {"llm", "rhythm", "editing", "oped", "render", "refine", "timeline_qa", "resources", "clear_api_key"},
+        {"llm", "rhythm", "editing", "oped", "render", "refine", "timeline_qa", "resources", "features", "clear_api_key"},
     )
     overlay = load_overlay(settings)
     if payload.get("clear_api_key"):
@@ -196,6 +210,10 @@ def apply_settings_update(settings: Settings, payload: dict[str, Any]) -> dict[s
         overlay["editing"] = editing
     if "resources" in payload:
         overlay["resources"] = _merge_resources(overlay.get("resources") or {}, payload.get("resources") or {})
+    if "features" in payload:
+        current = overlay.get("features") if isinstance(overlay.get("features"), dict) else {}
+        incoming = payload.get("features")
+        overlay["features"] = _merge_features(current, {} if incoming is None else incoming)
     save_overlay(settings, overlay)
     return public_settings(settings)
 
@@ -220,6 +238,14 @@ def apply_pipeline_overlay(config: dict[str, Any], overlay: dict[str, Any] | Non
             merged[section]["weights"].update(values["weights"])
             values = {key: value for key, value in values.items() if key != "weights"}
         merged[section].update(values)
+    features = stored.get("features")
+    if isinstance(features, dict):
+        # Stored as text so that an explicit "off" is never mistaken for a legacy false.
+        modes = {name: parse_mode(features[name]) for name in FEATURES if name in features}
+        modes = {name: mode for name, mode in modes.items() if mode is not None}
+        if modes:
+            current = merged.get("features")
+            merged["features"] = {**(current if isinstance(current, dict) else {}), **modes}
     return merged
 
 
@@ -279,6 +305,19 @@ def validate_base_url(url: str, development: bool) -> str:
         if private and not (development and host == "127.0.0.1"):
             raise SettingsError("LLM 位址不能指向內部位址")
     return text
+
+
+def _merge_features(current: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(incoming, dict):
+        raise SettingsError("分析模型設定必須是物件")
+    _reject_unknown(incoming, set(FEATURES))
+    merged = dict(current)
+    for name, value in incoming.items():
+        mode = parse_mode(value)
+        if mode is None:
+            raise SettingsError("分析模型只能設為自動、開啟或關閉")
+        merged[name] = mode
+    return merged
 
 
 def _merge_resources(current: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:

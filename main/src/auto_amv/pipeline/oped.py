@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import logging
 import re
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from pathlib import Path
 from typing import Any, Optional
 
@@ -9,6 +11,7 @@ import cv2
 import numpy as np
 
 from auto_amv.core.cancellation import check_cancelled
+from auto_amv.core.resources import scene_workers
 from auto_amv.pipeline.probe import probe_media
 
 logger = logging.getLogger(__name__)
@@ -57,14 +60,28 @@ def detect_content_windows(video_paths: list[Path], config: dict[str, Any]) -> l
     fallback_tail = float(settings.get("fallback_tail_sec", 180))
     min_shared = float(settings.get("min_shared_sec", 20))
 
-    for index in long_indexes:
-        samples[index] = _sample_video(
+    def sample(index: int) -> dict[str, Any]:
+        return _sample_video(
             video_paths[index],
             float(infos[index]["duration"]),
             interval=interval,
             head_scan=head_scan,
             tail_scan=tail_scan,
         )
+
+    workers = min(4, len(long_indexes), scene_workers(config))
+    if workers > 1:
+        with ThreadPoolExecutor(workers, thread_name_prefix="amv-oped") as pool:
+            futures = [pool.submit(copy_context().run, sample, index) for index in long_indexes]
+            try:
+                for index, future in zip(long_indexes, futures):
+                    samples[index] = future.result()
+            finally:
+                for future in futures:
+                    future.cancel()
+    else:
+        for index in long_indexes:
+            samples[index] = sample(index)
 
     shared_op_end = 0.0
     shared_ed_starts: dict[int, float] = {}

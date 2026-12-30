@@ -15,6 +15,14 @@ def cuda_available() -> bool:
     return inference.cuda_available()
 
 
+def _model_ready(name: str, folders: list[Path]) -> bool:
+    try:
+        names = ("text_detect", "text_rec") if name == "text_detect" else (name,)
+        return all(inference.bundle_available(inference.bundle(n), folders) for n in names)
+    except (OSError, KeyError, ValueError):
+        return False
+
+
 def detect_capabilities(models_dir: Path) -> dict[str, Any]:
     from auto_amv.pipeline.stems import onnx_model_directories
 
@@ -26,8 +34,7 @@ def detect_capabilities(models_dir: Path) -> dict[str, Any]:
         "cuda": cuda_available(),
         "character_fallback": True,
         "vocal_band": True,
-        "transnet": _module_available("transnetv2"),
-        "beat_this": _module_available("beat_this"),
+        **{name: _model_ready(name, folders) for name in ("text_detect", "transnet", "beat_this", "semantic")},
         "songformer": _module_available("songformer"),
         "shot_caption_fallback": True,
         "structure_fallback": True,

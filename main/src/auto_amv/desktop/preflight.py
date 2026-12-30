@@ -67,6 +67,16 @@ def check_models(models: Path) -> list[str]:
                 replace_file(path, path.with_suffix(".broken"))
             except OSError:
                 pass
+    for name, entry in inference.load_catalog().items():
+        for spec in inference.bundle(name).files:
+            path = models / spec.filename
+            # Optional models are fetched again on demand; only damaged ones are worth reporting.
+            if path.is_file() and not inference.verified(spec, path):
+                problems.append(f"模型 {spec.filename} 已損毀")
+                try:
+                    replace_file(path, path.with_name(path.name + ".broken"))
+                except OSError:
+                    pass
     return problems
 
 
@@ -76,11 +86,19 @@ def gpu_selftest(models: Path) -> None:
 
     from auto_amv.pipeline import auto_lyrics_audio as speech, inference
 
+    if inference.torch_available():
+        inference.preload_cuda()
+        from auto_amv.pipeline import torch_runtime
+
+        torch_runtime.selftest()
+
     session = inference.create_session(models / inference.DETECTOR_MODEL.filename, "cuda", threads=1)
     spec = session.get_inputs()[0]
     output = session.run(None, {spec.name: np.full((1, 3, spec.shape[2], spec.shape[3]), 114, np.float32)})[0]
     if not np.isfinite(output).all():
         raise RuntimeError("invalid GPU output")
+    if inference.cuda_major() >= 13:
+        return
     _, path = speech.resolve_model({}, {})
     if path is not None:
         speech._ensure_whisper_importable()

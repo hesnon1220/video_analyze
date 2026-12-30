@@ -27,13 +27,20 @@ SEPARATION_MEMORY = 3.0 * GIB
 WATCH_SECONDS = 3.0
 LOW_MEMORY_SAMPLES = 5
 
-# Approximate working memory in GiB: (CPU int8, GPU float16).
+# Approximate working memory in GiB: (CPU int8, GPU float16, CPU float32).
 SPEECH_MODELS = {
-    "tiny": (0.4, 1.0), "base": (0.6, 1.0), "small": (1.2, 2.0), "medium": (2.5, 5.0),
-    "large-v3-turbo": (2.5, 6.0), "turbo": (2.5, 6.0), "distil-large-v3": (2.5, 6.0),
-    "large-v1": (4.0, 10.0), "large-v2": (4.0, 10.0), "large-v3": (4.0, 10.0),
+    "tiny": (0.4, 1.0, 0.6), "base": (0.6, 1.0, 1.0), "small": (1.2, 2.0, 2.2), "medium": (2.5, 5.0, 5.0),
+    "large-v3-turbo": (2.5, 6.0, 5.5), "turbo": (2.5, 6.0, 5.5), "distil-large-v3": (2.5, 6.0, 5.5),
+    "large-v1": (4.0, 10.0, 9.0), "large-v2": (4.0, 10.0, 9.0), "large-v3": (4.0, 10.0, 9.0),
 }
 SPEECH_FALLBACK = ("medium", "small", "base")
+# Approximate peak working memory of analysis models in GiB: (ONNX Runtime, PyTorch).
+# The text models are left out because they cost less than the rules that would replace them.
+ANALYSIS_MODELS = {
+    "transnet": (0.5, 0.8), "beat_this": (1.5, 0.8), "semantic": (1.0, 1.0), "semantic_text": (2.2, 2.0),
+}
+# Paid once, the first time PyTorch is imported.
+TORCH_MEMORY = 0.6 * GIB
 
 
 class ResourceStop(RuntimeError):
@@ -112,7 +119,7 @@ def plan_limits(m: Machine) -> Limits:
         reasons.append("使用電池供電")
 
     gpu = m.gpu_allowed
-    models = [name for name, (cpu, _) in SPEECH_MODELS.items() if name in ("tiny", "base") or cpu * GIB <= min(budget, m.memory_total / 4)]
+    models = [name for name, (cpu, *_) in SPEECH_MODELS.items() if name in ("tiny", "base") or cpu * GIB <= min(budget, m.memory_total / 4)]
     return Limits(
         workers=max(1, workers), max_workers=max(1, ceiling), tool_threads=max(1, tools),
         memory_reserve=reserve, disk_reserve=disk_reserve(m.disk_total), gpu=gpu,
@@ -298,7 +305,7 @@ class Guard:
 
     def _watch(self, stop: threading.Event) -> None:
         low = 0
-        with keep_awake():
+        with keep_awake(), full_speed():
             while not stop.wait(WATCH_SECONDS):
                 try:
                     reason, urgent = self.danger()
@@ -362,6 +369,28 @@ def can_separate() -> bool:
     return bool(total) and free >= SEPARATION_MEMORY
 
 
+def can_load_model(name: str, backend: str) -> bool:
+    """Whether an analysis model fits without pushing the host into the critical range."""
+    if _guard is None or name not in ANALYSIS_MODELS:
+        return True
+    total, free = read_memory()
+    if not total:
+        return True
+    onnx, torch = ANALYSIS_MODELS[name]
+    need = (torch if backend == "torch" else onnx) * GIB + critical_memory(total)
+    if backend == "torch" and "torch" not in sys.modules:
+        need += TORCH_MEMORY
+    return free >= need
+
+
+def can_prefetch(size: float) -> bool:
+    """Background decoding is optional and only runs with memory to spare."""
+    if _guard is None:
+        return True
+    total, free = read_memory()
+    return not total or (_guard.limits.max_workers > 1 and free - memory_reserve(total) >= size + GIB)
+
+
 def fit_speech_model(name: str, device: str, gpu_free: Optional[int] = None) -> str:
     """Return the requested model or the largest smaller one that fits now."""
     if _guard is None or name in ("tiny", "base"):
@@ -370,7 +399,9 @@ def fit_speech_model(name: str, device: str, gpu_free: Optional[int] = None) -> 
     budget = min(free - memory_reserve(total) // 2, total / 4)
 
     def fits(model: str) -> bool:
-        cpu, vram = SPEECH_MODELS[model]
+        cpu, vram, full = SPEECH_MODELS[model]
+        if device == "cpu-float32":
+            cpu = full
         # Keep enough RAM either way, because a failed GPU run is retried on the CPU.
         return cpu * GIB <= budget and (device != "cuda" or gpu_free is None or vram * GIB <= gpu_free)
 
@@ -450,6 +481,35 @@ def lower_priority() -> None:
             os.nice(5 - os.nice(0))
     except OSError:
         pass
+
+
+def _power_throttling(managed: bool) -> bool:
+    """Ask Windows not to slow this process down, or hand the decision back to the system."""
+    if not IS_WINDOWS:
+        return False
+    try:
+        k32 = ctypes.WinDLL("kernel32")
+        k32.GetCurrentProcess.restype = ctypes.c_void_p
+        k32.SetProcessInformation.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint]
+        # PROCESS_POWER_THROTTLING_STATE: version, EXECUTION_SPEED control, state off.
+        state = (ctypes.c_uint * 3)(1, 0 if managed else 1, 0)
+        return bool(k32.SetProcessInformation(k32.GetCurrentProcess(), 4, state, ctypes.sizeof(state)))
+    except (OSError, AttributeError):
+        return False
+
+
+@contextmanager
+def full_speed() -> Iterator[None]:
+    """Keep Windows from throttling a low-priority background process while it works on mains power.
+
+    Throttling made CPU inference about 2.5 times slower. The lower priority still yields to other programs.
+    """
+    lifted = IS_WINDOWS and not read_battery() and _power_throttling(False)
+    try:
+        yield
+    finally:
+        if lifted:
+            _power_throttling(True)
 
 
 @contextmanager
