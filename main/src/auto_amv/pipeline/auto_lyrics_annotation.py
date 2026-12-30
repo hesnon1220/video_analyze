@@ -7,6 +7,7 @@ from functools import lru_cache
 from threading import RLock
 
 from auto_amv.pipeline.auto_lyrics_web import number
+from auto_amv.pipeline.romaji import kana_to_romaji
 
 _lock = RLock()
 HAN = r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff々〆"
@@ -94,16 +95,6 @@ def _sudachi():
         return None
 
 
-@lru_cache(maxsize=1)
-def _kakasi():
-    try:
-        import pykakasi
-
-        return pykakasi.kakasi()
-    except ImportError:
-        return None
-
-
 def hiragana(text: str) -> str:
     try:
         import jaconv
@@ -113,11 +104,25 @@ def hiragana(text: str) -> str:
         return "".join(chr(ord(c) - 0x60) if "\u30a1" <= c <= "\u30f6" else c for c in text)
 
 
-def romaji(text: str) -> str:
-    converter = _kakasi()
-    if converter:
-        return "".join(item.get("hepburn", "") for item in converter.convert(text))
-    return text
+def romaji(text: str, following: str = "") -> str:
+    return kana_to_romaji(text, following)
+
+
+@lru_cache(maxsize=512)
+def _guess_kanji_reading(kanji: str) -> str:
+    """Recover a reading for a lone kanji that Sudachi left unread in context."""
+    sudachi = _sudachi()
+    if not sudachi or len(kanji) != 1 or not has_han(kanji):
+        return ""
+    for suffix in ("", "い", "う", "く", "る", "す", "む", "ける", "める", "える", "れる"):
+        with _lock:
+            morphemes = list(sudachi[1].tokenize(kanji + suffix, sudachi[2]))
+        if len(morphemes) != 1:
+            continue
+        reading = hiragana(morphemes[0].reading_form() or "")
+        if reading and not has_han(reading) and reading.endswith(suffix) and len(reading) > len(suffix):
+            return reading[:len(reading) - len(suffix)]
+    return ""
 
 
 @lru_cache(maxsize=2048)
@@ -136,9 +141,6 @@ def japanese_reading(text: str) -> str:
         result = "".join(parts)
         if result:
             return result
-    converter = _kakasi()
-    if converter:
-        return "".join(item.get("hira") or item.get("orig", "") for item in converter.convert(text))
     return hiragana(text)
 
 
@@ -157,18 +159,13 @@ def _japanese_segments(text: str, reading_dict: dict) -> list[tuple[str, str]]:
                 raw.append((gap, ""))
             surface = text[begin:end]
             reading = morpheme.reading_form()
-            raw.append((surface, hiragana(reading if reading and reading != "*" else surface)))
+            reading = hiragana(reading if reading and reading != "*" else surface)
+            raw.append((surface, reading))
             cursor = end
         if cursor < len(text):
             raw.append((text[cursor:], ""))
     else:
-        converter = _kakasi()
-        if converter:
-            converted = converter.convert(text)
-            if "".join(item.get("orig", "") for item in converted) == text:
-                raw = [(item["orig"], item.get("hira") or item["orig"]) for item in converted]
-        if not raw:
-            raw = [(token, japanese_reading(token)) for token in basic_tokens(text)]
+        raw = [(token, japanese_reading(token)) for token in basic_tokens(text)]
 
     result: list[tuple[str, str]] = []
     for surface, reading in raw:
@@ -330,10 +327,10 @@ def _segments(text: str, language: str, annotation: str, reading_dict: dict, sco
     chinese = chinese_readings(text) if annotation in {"pinyin", "zhuyin"} else []
     result: list[tuple[str, str]] = []
 
-    def convert(reading: str, surface: str, kind: str) -> str:
+    def convert(reading: str, surface: str, kind: str, following: str = "") -> str:
         if kind == "ja":
             if annotation == "romaji":
-                return romaji(reading)
+                return romaji(reading, following)
             return hiragana(reading)
         if annotation == "zhuyin":
             if re.search(r"[\u3100-\u312f]", reading):
@@ -341,18 +338,22 @@ def _segments(text: str, language: str, annotation: str, reading_dict: dict, sco
             return pinyin_to_zhuyin(reading)
         return reading
 
-    def normal(start: int, end: int) -> None:
+    def normal(start: int, end: int, after: str = "") -> None:
         part = text[start:end]
         if not part:
             return
         if annotation == "none":
             result.extend((token, "") for token in basic_tokens(part))
         elif annotation in {"hiragana", "romaji"}:
-            for surface, reading in _japanese_segments(part, reading_dict):
+            pieces = _japanese_segments(part, reading_dict)
+            if annotation == "romaji":
+                pieces = [(s, (_guess_kanji_reading(s) or r) if r == s else r) for s, r in pieces]
+            for index, (surface, reading) in enumerate(pieces):
+                following = (pieces[index + 1][1] or pieces[index + 1][0]) if index + 1 < len(pieces) else after
                 if has_han(surface):
-                    output = convert(reading, surface, "ja")
+                    output = convert(reading, surface, "ja", following)
                 elif annotation == "romaji" and has_kana(surface):
-                    output = romaji(reading or surface)
+                    output = romaji(reading or surface, following)
                 elif scope == "all" and has_kana(surface):
                     output = hiragana(reading or surface)
                 else:
@@ -373,7 +374,7 @@ def _segments(text: str, language: str, annotation: str, reading_dict: dict, sco
 
     cursor = 0
     for start, end, reading, kind in overrides:
-        normal(cursor, start)
+        normal(cursor, start, reading)
         surface = text[start:end]
         if annotation == "none":
             output = ""
@@ -381,7 +382,10 @@ def _segments(text: str, language: str, annotation: str, reading_dict: dict, sco
             # Keep the user's chosen script, e.g. katakana furigana 聖戦=バトル.
             output = reading
         elif annotation in {"hiragana", "romaji"}:
-            output = convert(reading, surface, "ja")
+            following = ""
+            if annotation == "romaji" and hiragana(reading).endswith("っ") and text[end:end + 2].strip():
+                following = japanese_reading(text[end:end + 8])
+            output = convert(reading, surface, "ja", following)
         else:
             output = convert(reading, surface, "zh")
         result.append((surface, output))

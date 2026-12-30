@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from auto_amv.core.portable import read_text, replace_file
 from auto_amv.pipeline.director import direct_edit
 from auto_amv.pipeline.edit_schema import ALLOWED_TRANSITIONS, EditSchemaError, public_plan, validate_edit
 from auto_amv.pipeline.overrides import (
@@ -48,7 +49,7 @@ def _read_json(path: Path) -> Any:
     if not path.exists():
         return None
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(read_text(path))
     except (OSError, json.JSONDecodeError):
         return None
 
@@ -60,7 +61,7 @@ def _write_json(path: Path, payload: Any) -> None:
     with _WRITE_LOCK:
         try:
             tmp.write_text(text, encoding="utf-8")
-            os.replace(tmp, path)
+            replace_file(tmp, path)
         finally:
             if tmp.exists():
                 tmp.unlink(missing_ok=True)

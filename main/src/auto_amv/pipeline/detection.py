@@ -8,15 +8,18 @@ from typing import Any, Optional
 import cv2
 import numpy as np
 
+from auto_amv.core.cancellation import check_cancelled
 from auto_amv.core.resources import scene_workers
-from auto_amv.pipeline.capabilities import yolo_weights_path
+from auto_amv.pipeline import inference
 from auto_amv.pipeline.scene_pool import map_scene_chunks
+from auto_amv.pipeline.stems import resolve_onnx_model
 
 logger = logging.getLogger(__name__)
-_YOLO_MODEL = None
-_YOLO_FAILED = False
-_YOLO_LOCK = threading.Lock()
-_ENABLE_GPU = True
+CONFIDENCE = 0.25
+NMS_IOU = 0.45
+EMPTY_SCORE = 0.15
+_detectors: dict[tuple[str, bool], "PersonDetector"] = {}
+_detector_lock = threading.Lock()
 
 
 def score_characters(
@@ -25,11 +28,7 @@ def score_characters(
     config: dict[str, Any],
 ) -> list[dict[str, Any]]:
     runtime = config.get("runtime") or {}
-    global _ENABLE_GPU
-    _ENABLE_GPU = bool(runtime.get("enable_gpu", True))
-    use_yolo = bool(runtime.get("enable_yolo"))
-    models_dir = Path(runtime.get("models_dir") or "models")
-    detector = _load_yolo(models_dir) if use_yolo else None
+    detector = _load_detector(config) if runtime.get("enable_yolo") else None
 
     def process_chunk(path: Path, chunk: list[dict[str, Any]]) -> list[dict[str, Any]]:
         capture = cv2.VideoCapture(str(path))
@@ -54,10 +53,10 @@ def score_characters(
                 method = "center"
                 character_score = center_score
                 if detector is not None:
-                    yolo_score = _yolo_person_score(detector, frame)
-                    if yolo_score is not None:
-                        character_score = round(0.35 * center_score + 0.65 * yolo_score, 4)
-                        method = "yolo"
+                    person_score = _person_score(detector, frame)
+                    if person_score is not None:
+                        character_score = round(0.35 * center_score + 0.65 * person_score, 4)
+                        method = "yolox"
                 scored.append(
                     {
                         **scene,
@@ -104,76 +103,117 @@ def score_character_frame(frame: np.ndarray) -> float:
     return round(score, 4)
 
 
-def _load_yolo(models_dir: Path) -> Optional[Any]:
-    global _YOLO_MODEL, _YOLO_FAILED
-    if _YOLO_FAILED:
-        return None
-    if _YOLO_MODEL is not None:
-        return _YOLO_MODEL
-    weights = yolo_weights_path(models_dir)
-    if not weights.exists():
-        logger.warning("YOLO weights missing, fallback to center scoring")
-        _YOLO_FAILED = True
-        return None
-    try:
-        from ultralytics import YOLO
-    except Exception as exc:  # pragma: no cover - optional dependency
-        logger.warning("YOLO library unavailable, fallback to center scoring: %s", exc)
-        _YOLO_FAILED = True
-        return None
-    try:
-        _YOLO_MODEL = YOLO(str(weights))
-        device = _infer_device()
+def preprocess(frame: np.ndarray, size: int) -> tuple[np.ndarray, float]:
+    """Letterbox a BGR frame into the top-left corner, as YOLOX expects."""
+    height, width = frame.shape[:2]
+    ratio = min(size / height, size / width)
+    new_w = min(size, max(1, int(width * ratio)))
+    new_h = min(size, max(1, int(height * ratio)))
+    canvas = np.full((size, size, 3), 114, dtype=np.uint8)
+    canvas[:new_h, :new_w] = cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+    return np.ascontiguousarray(canvas.transpose(2, 0, 1)[None], dtype=np.float32), ratio
+
+
+def make_grid(size: int) -> tuple[np.ndarray, np.ndarray]:
+    cells, strides = [], []
+    for stride in (8, 16, 32):
+        n = size // stride
+        ys, xs = np.mgrid[0:n, 0:n]
+        cells.append(np.stack((xs, ys), axis=-1).reshape(-1, 2))
+        strides.append(np.full((n * n, 1), stride))
+    return np.concatenate(cells).astype(np.float32), np.concatenate(strides).astype(np.float32)
+
+
+def decode(output: np.ndarray, grid: np.ndarray, strides: np.ndarray, ratio: float,
+           width: int, height: int) -> list[tuple[float, float, float, float, float]]:
+    """Return (x1, y1, x2, y2, confidence) for people in original frame pixels."""
+    # Column 4 is objectness and column 5 is the COCO "person" class.
+    scores = output[:, 4] * output[:, 5]
+    keep = np.flatnonzero(scores >= CONFIDENCE)
+    if not len(keep):
+        return []
+    scores = scores[keep]
+    center = (output[keep, :2] + grid[keep]) * strides[keep]
+    half = np.exp(np.minimum(output[keep, 2:4], 10.0)) * strides[keep] / 2
+    low = (center - half) / ratio
+    high = (center + half) / ratio
+    limit = np.array([width, height], dtype=np.float32)
+    low = np.clip(low, 0, limit)
+    high = np.clip(high, 0, limit)
+    rects = np.concatenate((low, high - low), axis=1)
+    chosen = cv2.dnn.NMSBoxes(rects.tolist(), scores.astype(float).tolist(), 0.0, NMS_IOU)
+    return [(*map(float, low[i]), *map(float, high[i]), float(scores[i])) for i in np.asarray(chosen).reshape(-1)]
+
+
+class PersonDetector:
+    def __init__(self, path: Path, use_gpu: bool):
+        self.path = Path(path)
+        self._lock = threading.Lock()
+        self.device = "cuda" if use_gpu and inference.cuda_available() else "cpu"
         try:
-            _YOLO_MODEL.to(device)
+            self.session = inference.create_session(self.path, self.device)
         except Exception as exc:
-            logger.warning("YOLO could not move to %s, using CPU: %s", device, exc)
-        return _YOLO_MODEL
-    except Exception as exc:  # pragma: no cover - model load can fail
-        logger.warning("YOLO model failed to load, fallback to center scoring: %s", exc)
-        _YOLO_FAILED = True
-        return None
+            if self.device == "cpu":
+                raise
+            logger.warning("person detector could not start on GPU (%s), using CPU", type(exc).__name__)
+            self._to_cpu()
+        spec = self.session.get_inputs()[0]
+        self.input = spec.name
+        self.size = int(spec.shape[2])
+        self.grid, self.strides = make_grid(self.size)
+        if self.session.get_outputs()[0].shape[1] != len(self.grid):
+            raise ValueError("unexpected detector output")
 
+    def _to_cpu(self) -> None:
+        self.session = None
+        self.device = "cpu"
+        self.session = inference.create_session(self.path, "cpu")
 
-def _infer_device() -> str:
-    if not _ENABLE_GPU:
-        return "cpu"
-    try:
-        import torch
-
-        if torch.cuda.is_available():
-            return "cuda"
-    except Exception:
-        pass
-    return "cpu"
-
-
-def _yolo_person_score(model: Any, frame: np.ndarray) -> Optional[float]:
-    try:
-        device = _infer_device()
-        with _YOLO_LOCK:
+    def detect(self, frame: np.ndarray) -> list[tuple[float, float, float, float, float]]:
+        batch, ratio = preprocess(frame, self.size)
+        with self._lock:
             try:
-                results = model.predict(frame, verbose=False, classes=[0], device=device)
+                output = self.session.run(None, {self.input: batch})[0]
             except Exception:
-                if device == "cpu":
+                if self.device == "cpu":
                     raise
-                logger.warning("YOLO GPU inference failed, retrying on CPU")
-                results = model.predict(frame, verbose=False, classes=[0], device="cpu")
-    except Exception as exc:  # pragma: no cover - inference fallback
-        logger.warning("YOLO inference failed: %s", exc)
+                logger.warning("GPU person detection failed, retrying on CPU")
+                self._to_cpu()
+                output = self.session.run(None, {self.input: batch})[0]
+        height, width = frame.shape[:2]
+        return decode(output[0], self.grid, self.strides, ratio, width, height)
+
+
+def _load_detector(config: dict[str, Any]) -> Optional[PersonDetector]:
+    if not inference.runtime_available():
+        logger.warning("ONNX Runtime unavailable, fallback to center scoring")
         return None
-    if not results:
-        return 0.15
-    boxes = getattr(results[0], "boxes", None)
-    if boxes is None or len(boxes) == 0:
-        return 0.15
+    path = resolve_onnx_model(inference.DETECTOR_MODEL, config, check_cancelled)
+    if path is None:
+        logger.warning("person detector model missing, fallback to center scoring")
+        return None
+    use_gpu = bool((config.get("runtime") or {}).get("enable_gpu", True))
+    key = (str(path), use_gpu)
+    with _detector_lock:
+        if key not in _detectors:
+            try:
+                _detectors[key] = PersonDetector(path, use_gpu)
+            except Exception as exc:
+                logger.warning("person detector failed to load (%s), fallback to center scoring", type(exc).__name__)
+                return None
+        return _detectors[key]
+
+
+def _person_score(detector: PersonDetector, frame: np.ndarray) -> Optional[float]:
+    try:
+        boxes = detector.detect(frame)
+    except Exception as exc:
+        logger.warning("person detection failed: %s", type(exc).__name__)
+        return None
     height, width = frame.shape[:2]
     area = float(max(height * width, 1))
-    best = 0.15
-    for box in boxes:
-        xyxy = box.xyxy[0].tolist()
-        conf = float(box.conf[0]) if box.conf is not None else 0.0
-        box_area = max(0.0, (xyxy[2] - xyxy[0]) * (xyxy[3] - xyxy[1]))
-        coverage = min(box_area / area, 1.0)
+    best = EMPTY_SCORE
+    for x1, y1, x2, y2, conf in boxes:
+        coverage = min(max(0.0, (x2 - x1) * (y2 - y1)) / area, 1.0)
         best = max(best, min(1.0, 0.35 + conf * 0.35 + coverage * 0.8))
     return round(best, 4)

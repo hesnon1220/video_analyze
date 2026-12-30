@@ -4,8 +4,6 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     AUTO_AMV_ROOT=/app \
     PYTHONPATH=/app/main/src \
-    TORCH_HOME=/home/appuser/.cache/torch \
-    YOLO_CONFIG_DIR=/home/appuser/.cache/ultralytics \
     XDG_CACHE_HOME=/home/appuser/.cache
 
 RUN apt-get update \
@@ -14,17 +12,13 @@ RUN apt-get update \
     && useradd --create-home --uid 10001 appuser
 
 WORKDIR /app
-COPY main/requirements.txt /app/main/requirements.txt
-COPY main/requirements-optional.txt /app/main/requirements-optional.txt
-RUN pip install --no-cache-dir torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu124 \
-    && pip install --no-cache-dir -r /app/main/requirements.txt \
-    && pip install --no-cache-dir ultralytics demucs
-
-COPY main/requirements-subtitles.txt /app/main/requirements-subtitles.txt
-RUN pip install --no-cache-dir -r /app/main/requirements-subtitles.txt
+ARG AUTO_AMV_RUNTIME=gpu
+COPY main/requirements*.txt main/install_requirements.py /app/main/
+RUN if [ "$AUTO_AMV_RUNTIME" = "gpu" ]; then python /app/main/install_requirements.py --gpu; \
+    else python /app/main/install_requirements.py; fi
 
 COPY main /app/main
-RUN mkdir -p /app/output /app/logs /app/data /app/models /home/appuser/.cache /tmp/ultralytics \
+RUN mkdir -p /app/output /app/logs /app/data /app/models /home/appuser/.cache \
     && chown -R appuser:appuser /app /home/appuser
 USER appuser
 EXPOSE 18080

@@ -36,7 +36,7 @@ def extract_token(request: Request) -> str:
 def token_matches(provided: str, expected: str) -> bool:
     if not provided or not expected:
         return False
-    return hmac.compare_digest(provided, expected)
+    return hmac.compare_digest(provided.encode("utf-8", "replace"), expected.encode("utf-8", "replace"))
 
 
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
@@ -91,7 +91,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         else:
             limit = self.settings.rate_limit_per_minute
             category = "api"
-        key = f"{_client_ip(request)}:{category}"
+        key = f"{_client_ip(request, trust_proxy=not self.settings.is_desktop)}:{category}"
         now = time.time()
         bucket = self._hits[key]
         while bucket and now - bucket[0] > 60:
@@ -102,8 +102,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
 
-def _client_ip(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-for") or ""
+def _client_ip(request: Request, trust_proxy: bool = True) -> str:
+    forwarded = (request.headers.get("x-forwarded-for") or "") if trust_proxy else ""
     if forwarded:
         return forwarded.split(",")[0].strip() or "unknown"
     if request.client and request.client.host:
@@ -117,8 +117,9 @@ def apply_session_cookie(response: Response, token: str, settings: Settings) -> 
         token,
         httponly=True,
         secure=settings.cookie_secure or settings.is_production,
-        samesite="lax",
-        max_age=60 * 60 * 12,
+        samesite="strict" if settings.is_desktop else "lax",
+        # The desktop token dies with the process, so the cookie lasts for the browser session.
+        max_age=None if settings.is_desktop else 60 * 60 * 12,
         path="/",
     )
 

@@ -19,6 +19,7 @@ from fastapi.routing import APIRoute
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 
+from auto_amv.core.portable import replace_file, run_process as run_tool
 from auto_amv.api import review
 from auto_amv.api.uploads import save_upload
 from auto_amv.core.exports import film_mime
@@ -514,7 +515,7 @@ def create_router(service: ProjectService) -> APIRouter:
                     for values in added.values():
                         for path, item in values:
                             target = destination / item["name"]
-                            os.replace(path, target)
+                            replace_file(path, target)
                             moved.append(target)
                     project["inputs"] = inputs
                     if project.get("active_job_id"):
@@ -972,7 +973,7 @@ def create_router(service: ProjectService) -> APIRouter:
                 temporary = cache_dir / f".{digest}.{new_id()}.jpg"
                 try:
                     with _MEDIA_LIMIT:
-                        completed = subprocess.run(
+                        completed = run_tool(
                             [
                                 "ffmpeg", "-y", "-v", "error",
                                 "-ss", f"{max(0.0, stamp):.3f}",
@@ -988,7 +989,7 @@ def create_router(service: ProjectService) -> APIRouter:
                         )
                     if completed.returncode != 0 or not temporary.is_file() or temporary.stat().st_size == 0:
                         raise HTTPException(status_code=422, detail="無法產生縮圖")
-                    os.replace(temporary, target)
+                    replace_file(temporary, target)
                 except subprocess.TimeoutExpired as exc:
                     raise HTTPException(status_code=422, detail="產生縮圖逾時") from exc
                 finally:
@@ -1098,7 +1099,7 @@ def create_router(service: ProjectService) -> APIRouter:
                 return {"duration": cached["duration"], "peaks": cached["peaks"]}
             try:
                 with _MEDIA_LIMIT:
-                    completed = subprocess.run(
+                    completed = run_tool(
                         [
                             "ffmpeg", "-v", "error", "-i", str(source),
                             "-vn", "-ac", "1", "-ar", "4000",

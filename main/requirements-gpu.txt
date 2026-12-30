@@ -1,0 +1,2 @@
+# GPU 版推論環境。1.26 是最後一個預設使用 CUDA 12 的版本，可與 CTranslate2 共用 CUDA 函式庫。
+onnxruntime-gpu[cuda,cudnn]==1.26.0

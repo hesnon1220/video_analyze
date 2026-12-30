@@ -15,8 +15,6 @@ services:
       AUTO_AMV_ENABLE_DEMUCS: "true"
       NVIDIA_VISIBLE_DEVICES: all
       NVIDIA_DRIVER_CAPABILITIES: compute,utility
-      TORCH_HOME: /home/appuser/.cache/torch
-      YOLO_CONFIG_DIR: /home/appuser/.cache/ultralytics
     volumes:
       - ../data:/app/data:ro
       - ../models:/app/models:ro

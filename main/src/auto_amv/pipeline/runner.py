@@ -93,6 +93,7 @@ class PipelineRunner:
                     work_dir,
                     enabled=True,
                     enable_gpu=bool(runtime.get("enable_gpu", True)),
+                    config=self.config,
                 )
 
         rhythm_path = work_dir / "rhythm.json"

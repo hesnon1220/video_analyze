@@ -7,6 +7,7 @@ __backup__
 frontend/node_modules
 frontend/dist
 output
+temp
 logs
 data
 models

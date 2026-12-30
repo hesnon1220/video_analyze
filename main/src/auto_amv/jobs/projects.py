@@ -380,7 +380,8 @@ class ProjectService:
         return self.clean(result)
 
     def clean(self, value: Any) -> Any:
-        roots = (str(self.settings.root), str(self.settings.root).replace("\\", "/"))
+        bases = [self.settings.root, self.settings.userdata_dir, self.settings.models_root]
+        roots = tuple(form for base in bases if base for form in (str(base), str(base).replace("\\", "/")))
         return public_data(value, roots)
 
     def film(self, job_id: str) -> Optional[Path]:

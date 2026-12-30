@@ -90,6 +90,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 
 def detect_subtitle_font() -> str:
+    from auto_amv.core.portable import bundled_font
+
+    if bundled_font() is not None:
+        return "Noto Sans CJK TC"
     windows_fonts = [
         (Path(r"C:\Windows\Fonts\msjh.ttc"), "Microsoft JhengHei"),
         (Path(r"C:\Windows\Fonts\msyh.ttc"), "Microsoft YaHei"),

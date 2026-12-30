@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from auto_amv.core.portable import read_text, replace_file
 from auto_amv.core.paths import job_dir, new_id
 
 _READ_ATTEMPTS = 8
@@ -118,7 +119,7 @@ class JobStore:
         raise FileNotFoundError(path)
 
     def _read_record(self, path: Path) -> dict[str, Any]:
-        text = path.read_text(encoding="utf-8")
+        text = read_text(path)
         if not text.strip():
             raise json.JSONDecodeError("empty job.json", text, 0)
         payload = json.loads(text)
@@ -135,7 +136,7 @@ class JobStore:
                 handle.write(payload)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(tmp, path)
+            replace_file(tmp, path)
         finally:
             if tmp.exists():
                 tmp.unlink(missing_ok=True)

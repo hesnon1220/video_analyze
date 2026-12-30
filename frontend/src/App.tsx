@@ -419,8 +419,8 @@ export default function App() {
   const statusRows = [
     { label: "後端", value: backendState },
     { label: "FFmpeg", value: health ? (health.ffmpeg ? "可用" : "找不到") : "—" },
-    { label: "YOLO", value: caps.yolo ? "可用" : "改用畫面中心" },
-    { label: "Demucs", value: caps.demucs ? "可用" : "改用語音頻帶" },
+    { label: "人物偵測", value: caps.yolo ? "可用" : "改用畫面中心" },
+    { label: "人聲分離", value: caps.demucs ? "可用" : "改用語音頻帶" },
     { label: "GPU", value: resources.gpu_enabled ? "運算開啟" : caps.cuda ? "可用未開" : "無 CUDA" },
     { label: "處理緒", value: resources.worker_threads ? `${resources.worker_threads} 緒` : "自動" },
     { label: "鏡頭切割", value: caps.transnet ? "TransNetV2" : "直方圖加幀差" },

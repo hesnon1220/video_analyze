@@ -35,6 +35,11 @@ def plan_resources(
     gpu_available: bool = False,
     sample: bool = True,
 ) -> dict[str, Any]:
+    from auto_amv.core.machine import active_guard
+
+    guard = active_guard()
+    if guard is not None:
+        return _guarded_plan(guard, int(cpu_threads or 0), enable_gpu, gpu_available, sample)
     logical = logical_cpus()
     requested = int(cpu_threads or 0)
     quota = logical if requested <= 0 else min(max(1, requested), logical)
@@ -63,6 +68,26 @@ def plan_resources(
     }
 
 
+def _guarded_plan(guard, requested: int, enable_gpu: bool, gpu_available: bool, sample: bool) -> dict[str, Any]:
+    limits = guard.refresh()
+    logical = guard.cpus
+    workers = guard.workers(requested)
+    load = cpu_percent() if sample else 0.0
+    spare = max(1, logical - int(round(logical * load / 100.0)) - 1)
+    workers = 1 if load >= 80 else min(workers, spare)
+    return {
+        "logical_cpus": logical,
+        "cpu_threads": guard.workers(requested) if requested > 0 else 0,
+        "quota": limits.max_workers,
+        "cpu_percent": load,
+        "worker_threads": workers,
+        "worker_cap": limits.max_workers if requested > 0 else limits.workers,
+        "enable_gpu": bool(enable_gpu),
+        "gpu_available": bool(gpu_available),
+        "gpu_enabled": bool(enable_gpu and gpu_available),
+    }
+
+
 def apply_thread_limits(worker_threads: int) -> None:
     threads = max(1, int(worker_threads or 1))
     os.environ["OMP_NUM_THREADS"] = str(threads)
@@ -75,12 +100,9 @@ def apply_thread_limits(worker_threads: int) -> None:
         cv2.setNumThreads(1 if threads > 1 else threads)
     except Exception:
         pass
-    try:
-        import torch
+    from auto_amv.pipeline import inference
 
-        torch.set_num_threads(threads)
-    except Exception:
-        pass
+    inference.set_threads(threads)
 
 
 def scene_workers(config: dict[str, Any] | None) -> int:
@@ -92,7 +114,19 @@ def scene_workers(config: dict[str, Any] | None) -> int:
     return max(1, workers)
 
 
+def _read_windows_cpu_times() -> tuple[int, int] | None:
+    import ctypes
+
+    idle, kernel, user = ctypes.c_ulonglong(), ctypes.c_ulonglong(), ctypes.c_ulonglong()
+    if not ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+        return None
+    # Kernel time already includes idle time.
+    return idle.value, kernel.value + user.value
+
+
 def _read_cpu_times() -> tuple[int, int] | None:
+    if os.name == "nt":
+        return _read_windows_cpu_times()
     stat = Path("/proc/stat")
     if not stat.exists():
         return None

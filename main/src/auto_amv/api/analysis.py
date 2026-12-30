@@ -140,8 +140,9 @@ def _caption_source(scenes: list[dict[str, Any]]) -> str:
 def _character_method(scenes: list[dict[str, Any]]) -> str:
     methods = {str(scene.get("character_method") or "") for scene in scenes}
     methods.discard("")
-    if "yolo" in methods:
-        return "yolo"
+    for detector in ("yolox", "yolo"):
+        if detector in methods:
+            return detector
     if "center" in methods:
         return "center"
     return "none"

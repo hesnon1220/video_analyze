@@ -10,6 +10,8 @@ import shutil
 from contextvars import ContextVar
 from functools import wraps
 
+from auto_amv.core.portable import bundled_font, replace_file
+from auto_amv.pipeline.fonts import ass_filter
 from auto_amv.core.paths import ensure_within
 from auto_amv.pipeline.lyrics import detect_subtitle_font, write_ass
 from auto_amv.pipeline.probe import MediaProbeError, run_command
@@ -196,25 +198,26 @@ def render_edit(
     if lyrics and burn:
         subtitled = work_dir / "video_sub.mp4"
         try:
-            run_command(
-                [
-                    "ffmpeg",
-                    "-y",
-                    "-i",
-                    "video_only.mp4",
-                    "-vf",
-                    f"ass=lyrics.ass,fps={_fps_text(fps)},setpts=N/{_fps_pts(fps)}/TB",
-                    *_encode_flags(video_codec, preset, crf),
-                    "-r",
-                    _fps_text(fps),
-                    "-frames:v",
-                    str(total_frames),
-                    "-an",
-                    "video_sub.mp4",
-                ],
-                timeout=timeout,
-                cwd=str(work_dir),
-            )
+            with ass_filter(work_dir) as subtitles:
+                run_command(
+                    [
+                        "ffmpeg",
+                        "-y",
+                        "-i",
+                        "video_only.mp4",
+                        "-vf",
+                        f"{subtitles},fps={_fps_text(fps)},setpts=N/{_fps_pts(fps)}/TB",
+                        *_encode_flags(video_codec, preset, crf),
+                        "-r",
+                        _fps_text(fps),
+                        "-frames:v",
+                        str(total_frames),
+                        "-an",
+                        "video_sub.mp4",
+                    ],
+                    timeout=timeout,
+                    cwd=str(work_dir),
+                )
             video_for_mux = subtitled
         except MediaProbeError as exc:
             if isinstance(config.get("subtitles"), dict):
@@ -274,7 +277,7 @@ def _embed_subtitles(output_path: Path, ass_path: Path, config: dict[str, Any], 
             ],
             timeout=timeout,
         )
-        os.replace(temporary, output_path)
+        replace_file(temporary, output_path)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -361,23 +364,24 @@ def rewrite_subtitles(
     if embed:
         subtitled = silent_video
     else:
-        run_command(
-            [
-                "ffmpeg",
-                "-y",
-                "-i",
-                "video_only.mp4",
-                "-vf",
-                f"ass=lyrics.ass,fps={_fps_text(fps)},setpts=N/{_fps_pts(fps)}/TB",
-                *_encode_flags(video_codec, preset, crf),
-                "-frames:v",
-                str(total_frames),
-                "-an",
-                "video_sub.mp4",
-            ],
-            timeout=timeout,
-            cwd=str(work_dir),
-        )
+        with ass_filter(work_dir) as subtitles:
+            run_command(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-i",
+                    "video_only.mp4",
+                    "-vf",
+                    f"{subtitles},fps={_fps_text(fps)},setpts=N/{_fps_pts(fps)}/TB",
+                    *_encode_flags(video_codec, preset, crf),
+                    "-frames:v",
+                    str(total_frames),
+                    "-an",
+                    "video_sub.mp4",
+                ],
+                timeout=timeout,
+                cwd=str(work_dir),
+            )
     output_duration = total_frames / float(fps)
     mux_audio = _pad_audio_if_needed(audio_path, work_dir, output_duration, 0.0, timeout)
     temporary = output_path.with_name(output_path.stem + ".rewriting" + output_path.suffix)
@@ -406,7 +410,7 @@ def rewrite_subtitles(
         )
         if embed:
             _embed_subtitles(temporary, ass_path, config, timeout)
-        os.replace(temporary, output_path)
+        replace_file(temporary, output_path)
     finally:
         temporary.unlink(missing_ok=True)
     return output_path
@@ -588,7 +592,7 @@ def _ensure_frames(
     if fixed != expected:
         repaired.unlink(missing_ok=True)
         raise MediaProbeError(f"{label} has {fixed} frames, expected {expected}")
-    repaired.replace(path)
+    replace_file(repaired, path)
 
 
 def _concat_clips(
@@ -933,6 +937,9 @@ def _deliver_video(
 
 
 def _subtitle_font_file() -> Optional[str]:
+    bundled = bundled_font()
+    if bundled is not None:
+        return bundled.as_posix()
     candidates = [
         Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
         Path("/usr/share/fonts/opentype/noto/NotoSansCJKtc-Regular.otf"),
@@ -994,8 +1001,14 @@ def _append_end_card(
     frames = max(1, int(round(seconds * fps)))
     font = _subtitle_font_file()
     vf = f"fps={_fps_text(fps)},setsar=1"
+    cwd = None
+    target = str(card)
     if font:
         safe_font = font.replace(":", r"\:").replace("'", r"\'")
+        bundled = bundled_font()
+        if bundled is not None:
+            # Run beside the font so the install path never enters the filter string.
+            safe_font, cwd, target = bundled.name, str(bundled.parent), str(card.resolve())
         safe_text = text.replace("\\", r"\\").replace(":", r"\:").replace("'", r"\'")
         vf = (
             f"{vf},drawtext=fontfile='{safe_font}':text='{safe_text}':"
@@ -1015,9 +1028,10 @@ def _append_end_card(
             str(frames),
             *_encode_flags(video_codec, preset, crf, intra=True),
             "-an",
-            str(card),
+            target,
         ],
         timeout=timeout,
+        **({"cwd": cwd} if cwd else {}),
     )
     joined = work_dir / "video_with_card.mp4"
     _concat_clips(

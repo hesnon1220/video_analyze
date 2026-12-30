@@ -18,6 +18,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, Response
 from starlette.concurrency import run_in_threadpool
 
+from auto_amv.core.portable import replace_file
 from auto_amv.api import review
 from auto_amv.core.cancellation import JobCancelled, cancellation_scope
 from auto_amv.core.project_io import LOCK, read_json, safe_file, transaction, write_json
@@ -485,10 +486,20 @@ def create_subtitle_router(service: Any) -> APIRouter:
                 raise JobCancelled("字幕處理已取消")
 
         def run() -> None:
+            from contextlib import ExitStack
+
+            from auto_amv.core import machine
+            from auto_amv.core.cancellation import guard_scope
+
             try:
                 from auto_amv.pipeline import auto_lyrics
 
-                with cancellation_scope(cancel_path):
+                with ExitStack() as stack, cancellation_scope(cancel_path):
+                    guard = machine.active_guard()
+                    if guard is not None:
+                        guard.check_start(machine.estimate_disk(duration, {}, analyze_only=True))
+                        stack.enter_context(guard.working())
+                        stack.enter_context(guard_scope())
                     result = auto_lyrics.generate_lyrics(
                         audio,
                         directory / "work",
@@ -518,6 +529,8 @@ def create_subtitle_router(service: Any) -> APIRouter:
                 }
             except JobCancelled:
                 final = {"id": task_id, "status": "cancelled", "progress": 0, "message": "字幕處理已取消"}
+            except (machine.ResourceStop, machine.ResourceInterrupt) as exc:
+                final = {"id": task_id, "status": "failed", "progress": 0, "message": str(exc)}
             except Exception as exc:
                 logger.exception("Automatic subtitle generation failed")
                 message = str(exc) if isinstance(exc, ValueError) else "自動產生字幕失敗，請稍後再試"
@@ -710,7 +723,7 @@ def create_subtitle_router(service: Any) -> APIRouter:
                     str(temporary),
                 ]
                 run_command(command, timeout=1800)
-                os.replace(temporary, cache)
+                replace_file(temporary, cache)
                 write_json(stamp, {"key": key})
             except (MediaProbeError, ValueError) as exc:
                 logger.warning("Unable to create subtitle preview: %s", type(exc).__name__)

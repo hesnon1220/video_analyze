@@ -4,32 +4,25 @@ import importlib.util
 from pathlib import Path
 from typing import Any
 
+from auto_amv.pipeline import inference
+
 
 def _module_available(name: str) -> bool:
     return importlib.util.find_spec(name) is not None
 
 
-def yolo_weights_path(models_dir: Path) -> Path:
-    return Path(models_dir) / "yolov8n.pt"
-
-
 def cuda_available() -> bool:
-    if not _module_available("torch"):
-        return False
-    try:
-        import torch
-
-        return bool(torch.cuda.is_available())
-    except Exception:
-        return False
+    return inference.cuda_available()
 
 
 def detect_capabilities(models_dir: Path) -> dict[str, Any]:
-    weights = yolo_weights_path(models_dir)
-    yolo_lib = _module_available("ultralytics") and _module_available("torch")
+    from auto_amv.pipeline.stems import onnx_model_directories
+
+    folders = onnx_model_directories({"runtime": {"models_dir": str(models_dir)}})
+    # The keys keep their historical names so existing clients continue to work.
     return {
-        "yolo": bool(yolo_lib and weights.exists()),
-        "demucs": _module_available("demucs"),
+        "yolo": inference.model_available(inference.DETECTOR_MODEL, folders),
+        "demucs": inference.model_available(inference.SEPARATOR_MODEL, folders),
         "cuda": cuda_available(),
         "character_fallback": True,
         "vocal_band": True,

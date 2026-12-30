@@ -53,10 +53,15 @@ class Settings(BaseSettings):
     llm_base_url: str = "https://api.openai.com/v1"
     llm_model: str = "gpt-4o-mini"
     config_path: Optional[Path] = None
+    # Writable data and shared models may live apart from the read-only program root.
+    userdata_dir: Optional[Path] = None
+    models_root: Optional[Path] = None
+    frontend_dir: Optional[Path] = None
+    max_request_mb: int = 8192
 
     @model_validator(mode="after")
     def _fallback_llm_key(self) -> "Settings":
-        if not self.llm_api_key:
+        if not self.llm_api_key and self.env != "desktop":
             import os
 
             self.llm_api_key = os.environ.get("OPENAI_API_KEY", "")
@@ -73,13 +78,17 @@ class Settings(BaseSettings):
     @classmethod
     def _normalize_env(cls, value: object) -> object:
         text = str(value or "development").strip().lower()
-        if text not in {"development", "production"}:
-            raise ValueError("AUTO_AMV_ENV must be development or production")
+        if text not in {"development", "production", "desktop"}:
+            raise ValueError("AUTO_AMV_ENV must be development, production or desktop")
         return text
 
     @property
     def is_production(self) -> bool:
         return self.env == "production"
+
+    @property
+    def is_desktop(self) -> bool:
+        return self.env == "desktop"
 
     @property
     def auth_required(self) -> bool:
@@ -112,7 +121,7 @@ class Settings(BaseSettings):
 
     @property
     def output_dir(self) -> Path:
-        return self.root / "output"
+        return (self.userdata_dir or self.root) / "output"
 
     @property
     def jobs_dir(self) -> Path:
@@ -128,13 +137,18 @@ class Settings(BaseSettings):
 
     @property
     def logs_dir(self) -> Path:
-        return self.root / "logs"
+        return (self.userdata_dir or self.root) / "logs"
 
     @property
     def models_dir(self) -> Path:
-        return self.root / "models"
+        return self.models_root or (self.root / "models")
 
     def validate_runtime(self) -> None:
+        if self.is_desktop:
+            if self.host != "127.0.0.1":
+                raise ValueError("desktop mode only listens on 127.0.0.1")
+            if any(item == "*" for item in self.cors_origin_list + self.allowed_host_list):
+                raise ValueError("desktop mode cannot allow every origin or host")
         if self.is_production:
             if len(self.access_token) < 16:
                 raise ValueError("production requires AUTO_AMV_ACCESS_TOKEN with at least 16 characters")
@@ -154,11 +168,33 @@ class Settings(BaseSettings):
         return loaded
 
 
+class FixedSettings(Settings):
+    """Settings taken only from arguments, ignoring the environment and .env files."""
+
+    @classmethod
+    def settings_customise_sources(cls, settings_cls, init_settings, env_settings,
+                                   dotenv_settings, file_secret_settings):
+        return (init_settings,)
+
+
+_installed: Optional[Settings] = None
+
+
+def install_settings(settings: Optional[Settings]) -> None:
+    global _installed
+    _installed = settings
+    get_settings.cache_clear()
+
+
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
-    settings = Settings()
+    settings = _installed if _installed is not None else Settings()
     if not settings.root:
         settings.root = _detect_project_root()
     settings.root = Path(settings.root).resolve()
+    for name in ("userdata_dir", "models_root", "frontend_dir"):
+        value = getattr(settings, name)
+        if value is not None:
+            setattr(settings, name, Path(value).resolve())
     settings.validate_runtime()
     return settings

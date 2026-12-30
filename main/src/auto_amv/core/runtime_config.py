@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from auto_amv.core.portable import replace_file
 from auto_amv.core.resources import plan_resources
 from auto_amv.core.settings import Settings
 from auto_amv.pipeline.capabilities import cuda_available
@@ -53,7 +54,7 @@ def save_overlay(settings: Settings, overlay: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(overlay, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(temporary, path)
+    replace_file(temporary, path)
     try:
         os.chmod(path, 0o600)
     except OSError:

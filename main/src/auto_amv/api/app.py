@@ -202,6 +202,11 @@ def _assert_job_capacity(settings: Settings, videos: list[str], video_meta: list
 
 def create_app() -> FastAPI:
     settings = get_settings()
+    if settings.is_desktop:
+        from auto_amv.desktop.relocate import relocate_data
+
+        settings.output_dir.mkdir(parents=True, exist_ok=True)
+        relocate_data(settings.output_dir, settings.models_dir)
     settings.jobs_dir.mkdir(parents=True, exist_ok=True)
     settings.exports_dir.mkdir(parents=True, exist_ok=True)
     settings.logs_dir.mkdir(parents=True, exist_ok=True)
@@ -894,6 +899,10 @@ def create_app() -> FastAPI:
                         )
         return await call_next(request)
 
+    if settings.frontend_dir is not None:
+        from auto_amv.desktop.web import mount_frontend
+
+        mount_frontend(app, settings)
     return app
 
 

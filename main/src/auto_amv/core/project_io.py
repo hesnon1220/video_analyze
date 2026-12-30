@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from auto_amv.core.portable import read_text, replace_file
 from auto_amv.core.paths import PathSandboxError, ensure_within
 
 LOCK = threading.RLock()
@@ -23,7 +24,7 @@ def now() -> str:
 def read_json(path: Path, default: Any = None) -> Any:
     for attempt in range(5):
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
+            return json.loads(read_text(path))
         except FileNotFoundError:
             return default
         except json.JSONDecodeError:
@@ -38,7 +39,7 @@ def write_json(path: Path, payload: Any) -> None:
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
+        replace_file(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -76,7 +77,7 @@ def transaction(paths: list[Path]):
                 tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.rollback")
                 try:
                     tmp.write_bytes(content)
-                    os.replace(tmp, path)
+                    replace_file(tmp, path)
                 finally:
                     tmp.unlink(missing_ok=True)
         raise

@@ -440,7 +440,9 @@ def _font_info(name: str, bold: bool):
     """Load the output font and determine how libass scales it."""
     family = "Serif" if "Serif" in name else "Sans"
     weight = "Bold" if bold else "Regular"
-    path = Path(f"/usr/share/fonts/opentype/noto/Noto{family}CJK-{weight}.ttc")
+    from auto_amv.core.portable import fonts_dir
+
+    path = fonts_dir() / f"Noto{family}CJK-{weight}.ttc"
     index = {"JP": 0, "KR": 1, "SC": 2, "TC": 3, "HK": 4}.get(name[-2:], 0)
     try:
         from PIL import ImageFont

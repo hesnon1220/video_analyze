@@ -7,6 +7,8 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from auto_amv.core import machine
+from auto_amv.core.portable import replace_file
 from auto_amv.api.review import clear_review_backup, restore_review_backup
 from auto_amv.core.exports import FILM_EXTS, export_dir, film_path, publish_job_export
 from auto_amv.pipeline.subtitles import output_mode
@@ -41,6 +43,7 @@ class JobWorker:
 
     def start(self) -> None:
         if self.settings.recover_jobs:
+            machine.count_crash()
             self.recover(startup=True)
             if self._watch_thread is None:
                 self._watch_thread = threading.Thread(target=self._watch, name="amv-job-watch", daemon=True)
@@ -65,6 +68,8 @@ class JobWorker:
                     message="上傳中斷",
                     error="後端重新啟動時素材還沒送完，請重新選擇後再送出。",
                 )
+            elif status in {"queued", "running"} and startup and machine.crashed_repeatedly(job_id):
+                self._abandon(job_id, record)
             elif status in {"queued", "running"}:
                 self.store.update(job_id, status="queued", message="後端重新連線，繼續處理", error=None)
                 self.submit(job_id)
@@ -87,12 +92,56 @@ class JobWorker:
         stop = threading.Event()
         heartbeat = threading.Thread(target=self._heartbeat, args=(job_id, stop), daemon=True)
         heartbeat.start()
+        guard = machine.active_guard()
         try:
-            self._run(job_id)
+            if guard is None:
+                self._run(job_id)
+            else:
+                from auto_amv.core.cancellation import guard_scope
+
+                machine.mark_running(job_id)
+                try:
+                    with guard.working(), guard_scope():
+                        self._run(job_id)
+                finally:
+                    machine.mark_stopped()
         finally:
             stop.set()
             with self._lock:
                 self._active.discard(job_id)
+
+    def _abandon(self, job_id: str, record: dict) -> None:
+        message = "程式在處理這份工作時連續異常結束，已停止自動繼續。確認電腦狀況後可再手動開始。"
+        inputs = dict(record.get("inputs") or {})
+        if inputs.get("review_render") and record.get("result"):
+            directory = self.store.directory(job_id)
+            if record.get("project_id"):
+                clear_review_backup(directory)
+            else:
+                restore_review_backup(directory)
+            inputs["review_render"] = False
+            self.store.update(job_id, status="succeeded", progress=100, message="重渲染失敗，已保留上一份成片",
+                              error=message, inputs=inputs,
+                              **({"render_pending": True} if record.get("project_id") else {}))
+            return
+        self.store.update(job_id, status="failed", message="處理失敗", error=message)
+
+    def _check_space(self, record: dict, directory: Path, render: bool = True) -> None:
+        guard = machine.active_guard()
+        if guard is None:
+            _ensure_free_disk(self.settings.output_dir, float(self.settings.min_free_gb))
+            return
+        from auto_amv.pipeline.probe import MediaProbeError, probe_media
+
+        inputs = record.get("inputs") or {}
+        folder = directory / "input"
+        try:
+            duration = float(probe_media(folder / str(inputs.get("audio") or ""))["duration"])
+        except (MediaProbeError, ValueError):
+            duration = 300.0
+        size = sum(p.stat().st_size for p in folder.iterdir() if p.is_file()) if folder.is_dir() else 0
+        profile = normalize_render(self._job_config(record)[0].get("render") or {})
+        guard.check_start(machine.estimate_disk(duration, profile, size, analyze_only=not render))
 
     def _heartbeat(self, job_id: str, stop: threading.Event) -> None:
         while not stop.wait(5):
@@ -202,7 +251,7 @@ class JobWorker:
 
         try:
             self.store.update(job_id, status="running", progress=1, message="開始處理", error=None)
-            _ensure_free_disk(self.settings.output_dir, float(self.settings.min_free_gb))
+            self._check_space(record, directory, render=record.get("run_mode") != "analyze")
             raw_beats = record["inputs"].get("beats_per_cut")
             beats_per_cut = 0 if raw_beats is None else int(raw_beats)
             style = record["inputs"].get("style") or "balanced"
@@ -339,7 +388,8 @@ class JobWorker:
                     "refine_rounds": ((result.get("refine") or {}).get("rounds")),
                 },
             )
-        except Exception as exc:
+        except (Exception, machine.ResourceInterrupt) as caught:
+            exc = _as_stop(caught, directory)
             if _interrupted_by_shutdown(exc):
                 logger.warning("job %s interrupted by backend shutdown", job_id)
                 self.store.update(job_id, status="running", message="後端重新啟動，等待繼續處理")
@@ -421,7 +471,7 @@ class JobWorker:
 
         try:
             self.store.update(job_id, status="running", progress=1, message="依已保存的素材與畫面切點重新剪切", error=None)
-            _ensure_free_disk(self.settings.output_dir, float(self.settings.min_free_gb))
+            self._check_space(record, directory)
             config, style = self._job_config(record)
             if record.get("project_id"):
                 config["runtime"]["project_job"] = True
@@ -461,7 +511,7 @@ class JobWorker:
                 allowed_roots=[directory, export_directory],
                 progress=progress,
             )
-            os.replace(temp_path, output_path)
+            replace_file(temp_path, output_path)
             for ext in FILM_EXTS:
                 leftover = export_directory / f"film.{ext}"
                 if leftover.exists() and leftover != output_path:
@@ -469,7 +519,7 @@ class JobWorker:
             sidecar_temp = temp_path.with_suffix(".ass")
             sidecar = output_path.with_suffix(".ass")
             if sidecar_temp.exists():
-                os.replace(sidecar_temp, sidecar)
+                replace_file(sidecar_temp, sidecar)
             elif not result.get("lyrics"):
                 for stale in (sidecar, export_directory / "lyrics.ass", directory / "result.ass"):
                     stale.unlink(missing_ok=True)
@@ -528,7 +578,8 @@ class JobWorker:
                     "missed_onsets": ((result.get("timeline_qa") or {}).get("missed_onsets")),
                 },
             )
-        except Exception as exc:
+        except (Exception, machine.ResourceInterrupt) as caught:
+            exc = _as_stop(caught, directory)
             if _interrupted_by_shutdown(exc):
                 logger.warning("review render %s interrupted by backend shutdown", job_id)
                 self.store.update(job_id, status="running", message="後端重新啟動，等待繼續處理")
@@ -555,6 +606,20 @@ class JobWorker:
                 **({"render_pending": True} if record.get("project_id") else {}),
             )
             (directory / "error.log").write_text(str(exc), encoding="utf-8")
+
+
+def _as_stop(exc: BaseException, directory: Path) -> BaseException:
+    """Report the resource problem even when the pipeline wrapped it, and free its scratch space."""
+    reason = machine.stop_reason()
+    if not reason and not isinstance(exc, machine.ResourceInterrupt):
+        return exc
+    from auto_amv.pipeline.composer import cleanup_render_intermediates
+
+    try:
+        cleanup_render_intermediates(directory / "work" / "render")
+    except OSError:
+        pass
+    return machine.ResourceStop(reason or str(exc))
 
 
 def _ensure_free_disk(path: Path, min_free_gb: float) -> None:

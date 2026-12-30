@@ -5,6 +5,8 @@ import subprocess
 from pathlib import Path
 from typing import Any, Optional
 
+from auto_amv.core.portable import open_process, run_process
+
 
 class MediaProbeError(RuntimeError):
     pass
@@ -15,13 +17,13 @@ def run_command(
     timeout: int,
     cwd: Optional[str] = None,
 ) -> subprocess.CompletedProcess[str]:
-    from auto_amv.core.cancellation import _cancel_file, check_cancelled
+    from auto_amv.core.cancellation import check_cancelled, interruptible
 
     check_cancelled()
-    if _cancel_file.get() is not None:
+    if interruptible():
         return _run_cancellable(args, timeout, cwd)
     try:
-        completed = subprocess.run(
+        completed = run_process(
             args,
             check=False,
             capture_output=True,
@@ -50,7 +52,7 @@ def _run_cancellable(
     from auto_amv.core.cancellation import check_cancelled
 
     try:
-        process = subprocess.Popen(
+        process = open_process(
             args,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

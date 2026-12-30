@@ -1,21 +1,27 @@
 from __future__ import annotations
 
-import ctypes
 import gc
+import importlib.machinery
+import importlib.util
 import json
 import logging
 import math
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+import types
 from pathlib import Path
 from typing import Callable
 
 import numpy as np
 
+from auto_amv.core import machine
+from auto_amv.core.portable import replace_file, open_process
+from auto_amv.pipeline import inference
 from auto_amv.pipeline.auto_lyrics_annotation import normalize_language
 from auto_amv.pipeline.auto_lyrics_web import number
 from auto_amv.pipeline.stems import model_directories, writable_model_directory
@@ -28,7 +34,7 @@ _models: dict[tuple, object] = {}
 
 def run_process(args: list[str], check: Callable | None = None, timeout: float = 180) -> bytes:
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-        process = subprocess.Popen(args, stdout=out, stderr=err, shell=False)
+        process = open_process(args, stdout=out, stderr=err, shell=False)
         deadline = time.monotonic() + timeout
         try:
             while True:
@@ -223,24 +229,21 @@ class Energy:
         return best_start, best_end
 
 
-def _preload_cuda() -> None:
-    try:
-        import torch  # noqa: F401  # Loads CUDA libraries bundled with the existing PyTorch installation.
+class _MissingPyAV(types.ModuleType):
+    def __getattr__(self, name: str):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        raise RuntimeError("PyAV is not installed; pass decoded audio samples to faster-whisper")
 
-        root = Path(torch.__file__).resolve().parent.parent / "nvidia"
-        for relative in (
-            "cublas/lib/libcublasLt.so.12",
-            "cublas/lib/libcublas.so.12",
-            "cudnn/lib/libcudnn.so.9",
-        ):
-            library = root / relative
-            if library.is_file():
-                try:
-                    ctypes.CDLL(str(library), mode=ctypes.RTLD_GLOBAL)
-                except OSError:
-                    pass
-    except Exception:
-        pass
+
+def _ensure_whisper_importable() -> None:
+    """faster-whisper imports PyAV eagerly, but only uses it to decode files."""
+    with _model_lock:
+        if "av" in sys.modules or importlib.util.find_spec("av") is not None:
+            return
+        stub = _MissingPyAV("av")
+        stub.__spec__ = importlib.machinery.ModuleSpec("av", None)
+        sys.modules["av"] = stub
 
 
 def _model_complete(path: Path) -> bool:
@@ -273,16 +276,24 @@ class Recognizer:
         gpu = options.get("enable_gpu")
         self.gpu = bool(runtime.get("enable_gpu", True) if gpu is None else gpu)
         self.threads = int(number(runtime.get("worker_threads") or runtime.get("cpu_threads"), 0))
+        if machine.active_guard() is not None:
+            self.threads = min(self.threads or inference.default_threads(), machine.active_guard().limits.max_workers)
         self.model = None
         self.device = "cpu"
         self.path: Path | None = None
 
     def _load(self, device: str):
+        _ensure_whisper_importable()
         from faster_whisper import WhisperModel
         from faster_whisper.utils import download_model
 
         self.check()
         name, path = resolve_model(self.config, self.options)
+        if machine.active_guard() is not None:
+            fitted = machine.fit_speech_model(name, device, inference.cuda_free_memory() if device == "cuda" else None)
+            if fitted != name:
+                self.warn(f"記憶體不足以執行 {name} 語音模型，已改用 {fitted}")
+                name, path = resolve_model(self.config, {**self.options, "asr_model": fitted})
         if path is None:
             directory = writable_model_directory(self.config)
             path = directory / f"faster-whisper-{name}"
@@ -299,7 +310,7 @@ class Recognizer:
                             shutil.copytree(temp, staging, dirs_exist_ok=True)
                             if path.exists():
                                 shutil.rmtree(path)
-                            os.replace(staging, path)
+                            replace_file(staging, path)
                         finally:
                             if staging.exists():
                                 shutil.rmtree(staging, ignore_errors=True)
@@ -307,8 +318,6 @@ class Recognizer:
         key = (str(path), device, self.threads)
         with _model_lock:
             if key not in _models:
-                if device == "cuda":
-                    _preload_cuda()
                 # Keep only one model in memory between jobs.
                 _models.clear()
                 gc.collect()
@@ -326,7 +335,11 @@ class Recognizer:
     def _ensure(self):
         if self.model is not None:
             return self.model
-        if self.gpu:
+        if self.gpu and inference.preload_cuda():
+            if machine.active_guard() is not None:
+                free = inference.cuda_free_memory()
+                if free is not None and free < machine.GIB:
+                    return self._load("cpu")
             try:
                 import ctranslate2
 

@@ -1,13 +1,36 @@
 from __future__ import annotations
 
+import ctypes
 import json
+import os
 import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
 
 
+class _MemoryCounters(ctypes.Structure):
+    _fields_ = [("cb", ctypes.c_ulong), ("faults", ctypes.c_ulong)] + [
+        (name, ctypes.c_size_t)
+        for name in ("peak", "working_set", "qpp", "qp", "qpnp", "qnp", "pagefile", "peak_pagefile")
+    ]
+
+
+def _windows_rss_mb() -> float:
+    counters = _MemoryCounters()
+    counters.cb = ctypes.sizeof(counters)
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+    query = kernel32.K32GetProcessMemoryInfo
+    query.argtypes = [ctypes.c_void_p, ctypes.POINTER(_MemoryCounters), ctypes.c_ulong]
+    if not query(kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+        return 0.0
+    return round(counters.working_set / (1024.0 * 1024.0), 1)
+
+
 def current_rss_mb() -> float:
+    if os.name == "nt":
+        return _windows_rss_mb()
     status = Path("/proc/self/status")
     if status.exists():
         try:

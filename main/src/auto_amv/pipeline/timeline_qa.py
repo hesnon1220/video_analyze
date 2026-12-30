@@ -11,6 +11,13 @@ import numpy as np
 from auto_amv.pipeline.probe import probe_media, run_command
 
 
+def _write_image(path: Path, canvas: np.ndarray) -> None:
+    # cv2.imwrite cannot handle non-ASCII paths on Windows.
+    ok, encoded = cv2.imencode(Path(path).suffix or ".png", canvas)
+    if ok:
+        Path(path).write_bytes(encoded.tobytes())
+
+
 def inspect_timeline(
     video_path: Path,
     output_dir: Path,
@@ -361,7 +368,7 @@ def _draw_color_chart(
     _paint_markers(canvas, frames["duration"], cuts, (80, 180, 255), 8, 210)
     _paint_markers(canvas, frames["duration"], [item["start"] for item in islands], (80, 80, 255), 8, 210)
     _paint_markers(canvas, frames["duration"], beats, (70, 70, 90), 200, 210)
-    cv2.imwrite(str(path), canvas)
+    _write_image(path, canvas)
 
 
 def _draw_spectrum_chart(
@@ -376,7 +383,7 @@ def _draw_spectrum_chart(
     duration = float(spectrum["duration"] or 1.0)
     _paint_markers(canvas, duration, cuts, (80, 180, 255), 8, 220)
     _paint_markers(canvas, duration, beats, (90, 210, 160), 210, 228)
-    cv2.imwrite(str(path), canvas)
+    _write_image(path, canvas)
 
 
 def _draw_compare_chart(
@@ -396,7 +403,7 @@ def _draw_compare_chart(
     _paint_markers(canvas, duration, cuts, (80, 180, 255), 8, 400)
     _paint_markers(canvas, duration, [item["start"] for item in islands], (70, 70, 255), 8, 400)
     _paint_markers(canvas, duration, beats, (90, 210, 160), 392, 408)
-    cv2.imwrite(str(path), canvas)
+    _write_image(path, canvas)
 
 
 def _paint_ribbon(canvas: np.ndarray, top: int, bottom: int, frames: dict[str, Any]) -> None:
