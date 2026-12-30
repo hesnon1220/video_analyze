@@ -40,11 +40,18 @@ python packaging/build_release.py --out temp/release --cache temp/cache \
 - `server/`：發佈來源提供的檔案，全部放在同一層，檔名以平台開頭。兩個平台輸出到同一個 `--out` 時，清單會合併。
 - Python、套件、Visual C++ 執行階段、FFmpeg、Electron、字型與模型由啟動程式向原始發佈處下載。清單記錄每個檔案的網址、大小與 SHA-256。
 - Visual C++ 執行階段取自 Microsoft 官方的 `VC_redist.x64.exe`。啟動程式只解開需要的 DLL，不執行安裝程式。
-- `--runtime` 預設兩種都產生。Python 套件取自 `packaging/locks/`，重建時 runtime 識別碼不變。修改相依套件或想換新版時加 `--relock` 重新解析，並提交鎖定檔。
+- `--runtime` 預設兩種都產生。Python 套件取自 `packaging/locks/`，重建時 runtime 識別碼不變。修改相依套件或想換新版時加 `--relock` 重新解析，並提交鎖定檔。只想更新 GPU 版時加上 `--runtime cuda`。
+- GPU 版使用 CUDA 13.2、PyTorch 2.16 與 onnxruntime-gpu 1.32，需要 NVIDIA 驅動 580 以上。CPU 版不含 PyTorch，建置時會檢查。
+- PyPI 上的 Windows 版 PyTorch 只有 CPU 版。`--relock` 會到 `https://download.pytorch.org/whl/cu132` 找出對應的 wheel，其餘套件仍取自 PyPI。更換 CUDA 版本時，同時修改 `build_prototype.py` 與 `main/install_requirements.py` 的 `TORCH_CUDA`。
+- Linux 的鎖定檔略過 Triton（只有 `torch.compile` 需要），略過的套件與大小記在鎖定檔的 `dropped`。NCCL 與 NVSHMEM 是 PyTorch 載入時的必要函式庫，必須保留。更換 PyTorch 版本後要重新執行 `gpu_check.py`。
+- 分析模型分成 `models-cpu` 與 `models-cuda` 兩個元件，不論 `--runtime` 選哪一種都會產生。兩者都包含 YOLOX、UVR 與 Whisper，再加上 `main/src/auto_amv/pipeline/model_catalog.json` 中 `install` 列有該種類的模型：CPU 版取 `onnx`，GPU 版優先取 `torch`，沒有時取 `onnx`，兩者都加上 `shared`。
+- 目錄中標有 `release` 的檔案從本專案的 `models-N` Release 下載。發佈程式前要先公開該 Release，並用 `python packaging/models/check_release.py --online` 確認，見 [models/README.md](models/README.md)。
+- 程式元件包含 `main/src` 下的全部檔案，含 `.json`、`.npz`、`.txt` 等資料檔。
 - 清單包含資料格式版本 `data_schema`、更新說明與啟動程式檔。更新說明是純文字，放在 `packaging/release-notes/<標籤>.txt`，或用 `--notes <檔案>` 指定。
 - `--frontend`：`npm run build` 產生的 `dist`。
 - 容器內沒有 git 時，用 `--commit` 傳入 commit。
 - 本機測試加 `--dev`，可使用開發版啟動程式，並保留視窗自我測試。
+- 模型尚未公開時，本機測試可加 `--model-source <目錄>`，從 `<目錄>/<release>/<檔名>` 取檔並放進 `server/<release>/`。要測試首次使用才下載的模型，把同一個目錄以本機 HTTP 提供，並在安裝目錄的 `state/models.json` 寫入 `{"base_url": "http://127.0.0.1:<port>"}`。`--model-base-url <網址>` 則改從指定的主機下載。正式建置不接受這兩個參數。
 
 ## 發佈到 GitHub Releases
 
@@ -108,14 +115,15 @@ python packaging/build_prototype.py --out temp/AutoAMV --cache temp/cache \
 把 `AutoAMV.exe` 或 `autoamv` 交給 `--launcher`。未提供時仍產生舊的啟動腳本。
 
 - `--fonts`：含 `NotoSansCJK-Regular.ttc`、`NotoSansCJK-Bold.ttc`、`NotoSerifCJK-Regular.ttc`、`NotoSerifCJK-Bold.ttc`，可從後端映像的 `/usr/share/fonts/opentype/noto` 取出。
-- `--models`：含 `yolox_nano.onnx`、`UVR-MDX-NET-Voc_FT.onnx` 與 `faster-whisper-base`。
-- 重複執行時沿用 runtime 與 tools，只更新程式。
+- `--models`：含 `yolox_nano.onnx`、`UVR-MDX-NET-Voc_FT.onnx` 與 `faster-whisper-base`。模型目錄要求安裝的其他模型也從這裡尋找，找不到時下載。尚未公開的模型用 `--model-source <目錄>` 提供。
+- 有相符的鎖定檔時，runtime 安裝與線上版相同的套件。
+- 重複執行時沿用 runtime 與 tools，只更新程式。相依套件或鎖定檔改變後會重建 runtime。
 - 要把全部元件放在自己的發佈主機時，用 `pack_components.py --out <發佈目錄> <CPU 包> <GPU 包>` 切分完整包。
 
 ## 測試
 
 ```text
-<隨附的 python> -I -B -X utf8 packaging/smoke_test.py <AutoAMV> <素材目錄> [--rerender] [--cpu-threads 2]
+<隨附的 python> -I -B -X utf8 packaging/smoke_test.py <AutoAMV> <素材目錄> [--rerender] [--cpu-threads 2] [--models auto|on|off] [--no-gpu]
 ./autoamv --selftest packaging/shell_selftest.js    # 僅限開發版
 <隨附的 python> -I -B -X utf8 packaging/audit_isolation.py <AutoAMV> <音檔>
 <隨附的 python> -I -B -X utf8 packaging/gpu_check.py <AutoAMV> <影片> <音檔>
@@ -125,13 +133,14 @@ python packaging/release_check.py <assets 目錄> <新的空目錄> [--runtime c
 python packaging/update_check.py <server 目錄> <新的空目錄> --launcher <開發版> --signer <signrelease> --key <測試私鑰> [--newer-launcher <開發版>] [--reuse <已安裝的 AutoAMV>]
 ```
 
-`audit_isolation.py` 檢查相依的 DLL、實際載入的模組與環境變數是否只來自可攜包和作業系統。`gpu_check.py` 比較 GPU 與 CPU 的推論結果。這兩項與 `launcher_check.py` 使用放在預設位置的完整包。
+`audit_isolation.py` 檢查相依的 DLL、實際載入的模組與環境變數是否只來自可攜包和作業系統，並確認 PyTorch、CUDA 與 Triton 的快取沒有寫到可攜包以外。`gpu_check.py` 比較 PyTorch 與 ONNX Runtime（YOLOX、UVR 及已安裝的分析模型）在 GPU 與 CPU 的推論結果，並確認語音辨識在 CPU 上以 float32 執行。這兩項與 `launcher_check.py` 使用放在預設位置的完整包。
 
 `install_check.py` 的發佈目錄是 `server/` 或 `assets/`。加上 `--storage` 會安裝到該目錄，再透過設定 API 搬到 `<新目錄>-moved`。
 
 `release_check.py` 驗收已簽署的發佈檔，依序檢查：
 
-- 檔案雜湊，以及上游下載網址是否有效、大小是否相符。`--skip-upstream` 可略過網址檢查。
+- 檔案雜湊，以及上游下載網址是否有效、大小是否相符。模型目錄中首次使用才下載的檔案也會檢查。`--skip-upstream` 可略過網址檢查。
+- CPU 版不含 PyTorch，`models-cpu` 與 `models-cuda` 包含程式內模型目錄要求的檔案。
 - 開發用參數、外部下載來源、缺少或錯誤的簽章都會被拒絕。
 - 安裝中途強制結束後能接續完成。
 - 本機存取驗證：未登入的請求、重複使用的進入網址、其他網站的請求都會被拒絕。
@@ -144,3 +153,5 @@ python packaging/update_check.py <server 目錄> <新的空目錄> --launcher <�
 `update_check.py` 從同一份發佈檔衍生出幾個測試版本，驗證偽造清單被拒、自動與手動更新、啟動失敗後還原、手動回復、清理舊版、大版本規則，以及由清單開關錯誤回報。請在儲存庫外另產生一把測試私鑰，以它的公鑰建置開發版啟動程式。`--newer-launcher` 用 `AUTOAMV_LAUNCHER_VERSION` 建置較高版本，驗證啟動程式自我更新。`--reuse` 沿用已安裝的元件，省去下載。
 
 素材目錄放 `*.mp4`、一個 `*.wav` 與一個 `*.lrc`。結果寫在 `AutoAMV` 的上一層。
+
+`smoke_test.py --models` 把四項分析模型設成指定模式，並確認實際使用的分析方法、語意向量檔與降級提示。`--no-gpu` 在設定中關閉 GPU。兩者都會在結束時還原設定。音樂需有清楚的節拍，否則拍點模型會退回基本方法。

@@ -18,8 +18,11 @@ const (
 	// A "6 GB" card reports slightly under 6 GiB.
 	minGPUMemory = 5632 << 20
 	minGPUFree   = 1536 << 20
-	minCompute   = "7.5" // cuDNN 9.11 and later need Turing or newer
-	minDriver    = "550"
+	minCompute   = "7.5" // CUDA 13 needs Turing or newer
+	minDriver    = "580" // CUDA 13
+	// Releases of the 4.x series ship CUDA 12, which runs on older drivers.
+	legacyDriver = "550"
+	legacyMajor  = 4
 )
 
 type Finding struct {
@@ -38,7 +41,9 @@ type Assessment struct {
 func gb(n uint64) string { return fmt.Sprintf("%.1f GB", float64(n)/gib) }
 
 // gpuProblem explains why the first NVIDIA GPU cannot be used; inference always takes that one.
-func gpuProblem(hw Hardware) string {
+func gpuProblem(hw Hardware) string { return gpuProblemFor(hw, minDriver) }
+
+func gpuProblemFor(hw Hardware, driver string) string {
 	for _, g := range hw.GPUs {
 		if g.Vendor != "nvidia" {
 			continue
@@ -46,8 +51,8 @@ func gpuProblem(hw Hardware) string {
 		switch {
 		case g.Driver == "":
 			return "找不到 NVIDIA 驅動程式"
-		case !versionAtLeast(g.Driver, minDriver):
-			return fmt.Sprintf("NVIDIA 驅動 %s 太舊，需要 %s 以上", g.Driver, minDriver)
+		case !versionAtLeast(g.Driver, driver):
+			return fmt.Sprintf("NVIDIA 驅動 %s 太舊，需要 %s 以上", g.Driver, driver)
 		case !versionAtLeast(g.Compute, minCompute):
 			return fmt.Sprintf("%s 的架構不在支援範圍（需要 GTX 16 或 RTX 20 系列以上）", g.Name)
 		case g.Total < minGPUMemory:
@@ -69,6 +74,19 @@ func firstNvidia(hw Hardware) GPU {
 
 // assess grades the machine. installBytes is the space still needed for components.
 func assess(hw Hardware, installBytes uint64) Assessment {
+	return assessFor(hw, installBytes, minDriver)
+}
+
+// assessInstalled grades the machine for the release about to run. A 4.x GPU runtime,
+// whether waiting to be updated or restored by a rollback, keeps its own driver requirement.
+func assessInstalled(hw Hardware, cur Current) Assessment {
+	if v, ok := parseVersion(cur.App); ok && v.major() == legacyMajor && strings.HasPrefix(cur.Runtime, "cuda") {
+		return assessFor(hw, 0, legacyDriver)
+	}
+	return assess(hw, 0)
+}
+
+func assessFor(hw Hardware, installBytes uint64, driver string) Assessment {
 	a := Assessment{Level: levelOK, Runtime: runtimeCPU, Findings: []Finding{}}
 	add := func(level, topic, format string, args ...any) {
 		a.Findings = append(a.Findings, Finding{level, topic, fmt.Sprintf(format, args...)})
@@ -114,7 +132,7 @@ func assess(hw Hardware, installBytes uint64) Assessment {
 		add(levelWarn, "cpu", "處理器目前負載 %.0f%%，將減少使用量。", hw.CPU.Load)
 	}
 
-	if problem := gpuProblem(hw); problem != "" {
+	if problem := gpuProblemFor(hw, driver); problem != "" {
 		add(levelWarn, "gpu", "%s，將使用 CPU 運算。", problem)
 	} else {
 		a.Runtime, a.GPUUsable = runtimeCUDA, true

@@ -1,6 +1,7 @@
 """Create an online release: a tiny download for users and a manifest for the launcher.
 
 python packaging/build_release.py --out <dir> --cache <dir> --frontend <dist> --launcher <exe> [--tag v4.0.0] [--runtime cpu cuda]
+python packaging/build_release.py ... --dev --model-source <dir holding <release>/<file>>
 
 Run it on the target platform. <out>/download holds what users receive. <out>/server holds what
 the release host serves: the application, a few small files and manifest.json. Python, packages,
@@ -15,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import hashlib
 import io
+import ipaddress
 import json
 import re
 import shutil
@@ -24,16 +26,17 @@ import tarfile
 import tempfile
 import time
 import urllib.request
+from urllib.parse import urlparse
 import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_prototype as proto  # noqa: E402
-from pack_components import pack  # noqa: E402
+from pack_components import KINDS, models_problems, pack, version_key  # noqa: E402
 
 PLATFORM = "windows-x64" if proto.WINDOWS else "linux-x64"
-MIN_LAUNCHER = "1.4.0"
-LOCKS = proto.HERE / "locks"
+MIN_LAUNCHER = "1.5.0"
+LOCKS = proto.LOCKS
 NOTES = proto.HERE / "release-notes"
 MAX_NOTES = 4000
 TAG = re.compile(r"v(\d+\.\d+\.\d+(?:-([0-9A-Za-z]+)(?:\.[0-9A-Za-z]+)*)?)")
@@ -161,18 +164,27 @@ def component(name: str, prefix: str, items: list[tuple[dict, int]], platform: s
 def resolve_wheels(python: Path, main: Path, gpu: bool, work: Path) -> list[tuple[str, str]]:
     wanted = proto.requirements(main, gpu)
     whisper = [w for w in wanted if w.startswith("faster-whisper")]
+    group, pinned = proto.pip_requirements([w for w in wanted if w not in whisper])
+    known = {proto.wheel_name(url): (url, digest) for url, digest in pinned.items()}
     found = {}
-    for group, flags in (([w for w in wanted if w not in whisper], []), (whisper, ["--no-deps"])):
+    for group, flags in ((group, []), (whisper, ["--no-deps"])):
         report = work / "report.json"
         subprocess.run([str(python), "-I", "-m", "pip", "--isolated", "--disable-pip-version-check", "install", "-q",
                         "--dry-run", "--ignore-installed", "--only-binary", ":all:", "--report", str(report),
                         *flags, *group], check=True)
         for entry in json.loads(report.read_text(encoding="utf-8"))["install"]:
             info = entry["download_info"]
+            url = info["url"].split("#")[0]
             digest = info.get("archive_info", {}).get("hashes", {}).get("sha256")
-            if not digest or not info["url"].startswith("https://") or not info["url"].endswith(".whl"):
-                raise SystemExit(f"cannot pin {info['url']}")
-            found[info["url"]] = digest
+            if proto.wheel_name(url) in known:
+                url, expected = known[proto.wheel_name(url)]
+                if digest and digest != expected:
+                    raise SystemExit(f"checksum mismatch: {url}")
+                digest = expected
+            if not digest or not url.startswith("https://") or not url.endswith(".whl"):
+                raise SystemExit(f"cannot pin {url}")
+            found[url] = digest
+    proto.check_wheels(list(found), gpu)
     return sorted(found.items())
 
 
@@ -189,14 +201,21 @@ def locked_wheels(kind, python, main, work, known, relock=False) -> list[dict]:
         lock = json.loads(path.read_text(encoding="utf-8"))
         if lock["python"] != proto.PY_VER or lock["requirements"] != wanted:
             raise SystemExit(f"requirements changed since {path.name} was written; run with --relock")
+        proto.check_wheels([w["url"] for w in lock["wheels"]], kind == "cuda")
         return lock["wheels"]
     wheels = resolve_wheels(python, main, kind == "cuda", work)
     print(f"measuring {len(wheels)} wheels for {kind}", flush=True)
     with ThreadPoolExecutor(6) as pool:
         sizes = list(pool.map(lambda w: measure_wheel(*w, known), wheels))
-    found = [{"url": url, "sha256": digest, "size": size, "installed_size": installed}
+    every = [{"url": url, "sha256": digest, "size": size, "installed_size": installed}
              for (url, digest), (size, installed) in zip(wheels, sizes)]
-    proto.write(path, json.dumps({"python": proto.PY_VER, "requirements": wanted, "wheels": found}, indent=1) + "\n")
+    found = [w for w in every if not proto.unused_wheel(w["url"])]
+    dropped = [{"name": proto.wheel_name(w["url"]), "size": w["size"], "installed_size": w["installed_size"]}
+               for w in every if proto.unused_wheel(w["url"])]
+    lock = {"python": proto.PY_VER, "requirements": wanted, "wheels": found}
+    if dropped:
+        lock["dropped"] = dropped
+    proto.write(path, json.dumps(lock, indent=1) + "\n")
     print("wrote", path)
     return found
 
@@ -215,8 +234,8 @@ def runtime_component(kind, python, main, cache, work, known, relock=False) -> d
     if proto.WINDOWS:
         url, digest = proto.VC_REDIST
         entry = {"url": url, "sha256": digest, "size": proto.fetch(cache, "vcredist").stat().st_size,
-                 "format": "vcredist", "include": list(proto.VC_RUNTIME)}
-        items.append((entry, sum(map(len, proto.vc_runtime(cache).values()))))
+                 "format": "vcredist", "include": list(proto.vc_names(kind == "cuda"))}
+        items.append((entry, sum(map(len, proto.vc_runtime(cache, kind == "cuda").values()))))
     return component(f"runtime-{kind}", kind, items, compile=True)
 
 
@@ -240,6 +259,53 @@ def tools_component(cache: Path) -> dict:
     # Electron refuses to start without resources/default_app.asar, even when given an app path.
     shell = upstream(cache, "electron", dest="shell")
     return component("tools", "tools", [ffmpeg, shell, *[(d, d["size"]) for d in files(FONTS)]])
+
+
+def model_base(url: str) -> str:
+    """The launcher accepts HTTPS, or plain HTTP from this machine."""
+    url = url.rstrip("/")
+    parsed = urlparse(url)
+    try:
+        local = ipaddress.ip_address(parsed.hostname or "").is_loopback
+    except ValueError:
+        local = False
+    if not parsed.hostname or not (parsed.scheme == "https" or (parsed.scheme == "http" and local)):
+        raise SystemExit("--model-base-url must be an https:// or http://127.0.0.1:<port> address")
+    return url
+
+
+def host_file(source: Path, target: Path, digest: str) -> None:
+    if target.is_file() and target.stat().st_size == source.stat().st_size and proto.sha256(target) == digest:
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, target)
+
+
+def models_components(catalog: dict, server: Path, source: Path | None = None, base: str = "") -> list[dict]:
+    """One model set per kind of runtime. Both are always written, so that separately built
+    platforms carry the same shared components."""
+    hosted = source is not None and not base
+    if source is not None:
+        for kind in KINDS:
+            for item in proto.catalog_files(catalog, kind):
+                if item["release"]:
+                    path = proto.local_model(source, item)
+                    if hosted:
+                        host_file(path, server / item["release"] / item["file"], item["sha256"])
+    built = []
+    for kind in KINDS:
+        table = dict(MODELS)
+        for item in proto.catalog_files(catalog, kind):
+            url = item["url"]
+            if item["release"] and hosted:
+                url = f"{item['release']}/{item['file']}"
+            elif item["release"] and base:
+                url = f"{base}/{item['release']}/{item['file']}"
+            entry = (url, item["size"], item["sha256"])
+            if table.setdefault(item["file"], entry) != entry:
+                raise SystemExit(f"{item['file']} conflicts with a basic model")
+        built.append(component(f"models-{kind}", kind, [(d, d["size"]) for d in files(table)], platform="any"))
+    return built
 
 
 def user_download(out: Path, launcher: Path, version: str) -> Path:
@@ -322,6 +388,8 @@ def launcher_entry(launcher: Path, server: Path) -> dict:
     found = done.stdout.strip()
     if done.returncode or not re.fullmatch(r"\d+\.\d+\.\d+", found):
         raise SystemExit(f"{launcher} did not report its version")
+    if version_key(found) < version_key(MIN_LAUNCHER):
+        raise SystemExit(f"{launcher} is version {found}; this release needs {MIN_LAUNCHER} or newer")
     name = f"{PLATFORM}-launcher-{found}" + (".exe" if proto.WINDOWS else "")
     shutil.copyfile(launcher, server / name)
     return {"version": found, "file": name, "sha256": proto.sha256(server / name),
@@ -349,6 +417,12 @@ def app_component(app: Path, server: Path, version: str, work: Path, dev: bool =
     for name, body in shell_code(dev).items():
         (app / name).write_bytes(body)
     built = pack(app, work, "app", version, PLATFORM, 512 << 20)
+    if len(built["parts"]) == 1:
+        with zipfile.ZipFile(work / built["parts"][0]) as packed:
+            names = set(packed.namelist())
+        missing = [n for n in proto.source_files(app / "main") if f"main/src/{n}" not in names]
+        if missing:
+            raise SystemExit(f"not packed into the application: {', '.join(missing[:5])}")
     flat = []
     for part in built["parts"]:
         name = f"{PLATFORM}-{Path(part).name}"
@@ -372,9 +446,19 @@ def main() -> None:
                         help="accept a development launcher and keep the window self-test")
     parser.add_argument("--notes", type=Path, help="text shown before updating; defaults to release-notes/<tag>.txt")
     parser.add_argument("--relock", action="store_true", help="resolve Python packages again and rewrite the locks")
+    parser.add_argument("--model-source", type=Path,
+                        help="with --dev: take release models from <dir>/<release>/<file> and host them in server/")
+    parser.add_argument("--model-base-url", default="",
+                        help="with --dev: download release models from <url>/<release>/<file>")
     args = parser.parse_args()
+    if (args.model_source or args.model_base_url) and not args.dev:
+        raise SystemExit("--model-source and --model-base-url are only for local test builds (--dev)")
+    base = model_base(args.model_base_url) if args.model_base_url else ""
+    if args.model_source and not args.model_source.is_dir():
+        raise SystemExit(f"{args.model_source} is not a folder")
     proto.use_certifi()
     version, channel = release_version(args.tag, args.main)
+    catalog = proto.read_catalog(args.main, required=not args.dev)
     if not args.dev:
         if not args.tag:
             raise SystemExit("pass --tag for a release, or --dev for a local test build")
@@ -399,6 +483,11 @@ def main() -> None:
             launchers = {k: v for k, v in old.get("launchers", {}).items() if k != PLATFORM}
             notes = notes or old.get("notes", "")
 
+    models = models_components(catalog, server, args.model_source, base)
+    if kept and sorted((c["name"], c["id"]) for c in old["components"] if c["platform"] == "any") \
+            != sorted((c["name"], c["id"]) for c in models):
+        raise SystemExit(f"{manifest_path} holds other models; use the same model options or an empty --out")
+
     with tempfile.TemporaryDirectory(dir=cache) as temp:
         work = Path(temp)
         proto.extract(proto.fetch(cache, "python"), work)
@@ -410,8 +499,7 @@ def main() -> None:
             stale.unlink()
         launchers[PLATFORM] = launcher_entry(args.launcher, server)
         built = [app_component(work / "app", server, version, work / "packed", args.dev),
-                 tools_component(cache),
-                 component("models", "base", [(d, d["size"]) for d in files(MODELS)], platform="any")]
+                 tools_component(cache), *models]
         try:
             for kind in args.runtime:
                 built.append(runtime_component(kind, python, args.main, cache, work, known, args.relock))
@@ -422,6 +510,9 @@ def main() -> None:
                 "published_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "min_launcher": MIN_LAUNCHER, "data_schema": data_schema(args.main), "notes": notes,
                 "launchers": launchers, "components": kept + built}
+    problems = models_problems(manifest)
+    if problems:
+        raise SystemExit("\n".join(problems))
     manifest_path.write_bytes(json.dumps(manifest, indent=1, ensure_ascii=False).encode())
     for c in built:
         own = c["size"] if "parts" in c else sum(d["size"] for d in c["downloads"] if "://" not in d["url"])

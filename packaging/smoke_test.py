@@ -1,6 +1,7 @@
 """End-to-end check of a built prototype. Standard library only.
 
 <bundled python> packaging/smoke_test.py <AutoAMV dir> <media dir with *.mp4, *.wav, *.lrc> [--rerender]
+    [--models auto|on|off] [--no-gpu]
 """
 from __future__ import annotations
 
@@ -114,17 +115,61 @@ def snapshot(folder: Path) -> set:
     return {(str(p), p.stat().st_mtime_ns) for p in folder.rglob("*") if p.is_file()}
 
 
+# feature: (field in the analysis, value produced by the model)
+MODEL_FIELDS = {"text_detect": ("text_method", "ppocr"), "transnet": ("scene_method", "transnet"),
+                "semantic": ("caption_source", "siglip"), "beat_this": ("beat_source", "beat_this")}
+
+
+def choose_models(client, mode, no_gpu):
+    """Apply the requested switches and return which models should run."""
+    if no_gpu:
+        client.call("/api/settings", {"resources": {"enable_gpu": False}})
+    saved = client.call("/api/settings", {"features": {name: mode for name in MODEL_FIELDS}})
+    assert saved["features"] == {name: mode for name in MODEL_FIELDS}, saved["features"]
+    return {name: saved["features_auto"][name] if mode == "auto" else mode == "on" for name in MODEL_FIELDS}
+
+
+def check_models(client, job, work, expected):
+    analysis = client.call(f"/api/jobs/{job}/analysis")
+    used = {field: sorted({v.get(field) for v in analysis["videos"]}) for field, _ in MODEL_FIELDS.values()
+            if field != "beat_source"}
+    used["beat_source"] = [analysis.get("beat_source")]
+    print("analysis", json.dumps({"used": used, "notes": analysis.get("notes")}, ensure_ascii=False))
+    assert not analysis.get("notes"), analysis["notes"]
+    for name, (field, value) in MODEL_FIELDS.items():
+        assert (used[field] == [value]) if expected[name] else (value not in used[field]), (name, used[field])
+    rhythm = json.loads((work / "rhythm.json").read_text(encoding="utf-8"))
+    assert bool(rhythm.get("downbeat_times")) == expected["beat_this"]
+    stored = sorted(p.name for p in (work / "embeddings").glob("*.npz"))
+    if expected["semantic"]:
+        assert "lyrics.npz" in stored and len(stored) > 1, stored
+        assert any(scene.get("tags") for scene in analysis["scenes"])
+    else:
+        assert not stored, stored
+    profile = json.loads((work / "runtime_profile.json").read_text(encoding="utf-8"))["stages"]
+    spent = {}
+    for stage in profile:
+        key = stage["name"].split(":")[0]
+        spent[key] = round(spent.get(key, 0) + stage["elapsed_sec"], 1)
+    print("stages", json.dumps(spent))
+    assert "decode" in spent, "shared decoding was not used"
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("home", type=Path)
     parser.add_argument("media", type=Path)
     parser.add_argument("--rerender", action="store_true", help="re-render the latest job, e.g. after moving")
     parser.add_argument("--cpu-threads", type=int, default=0)
+    parser.add_argument("--models", choices=("auto", "on", "off"),
+                        help="set every analysis model switch and verify the methods used")
+    parser.add_argument("--no-gpu", action="store_true", help="turn GPU use off in the settings")
     args = parser.parse_args()
     home = args.home.resolve()
     root = storage_root(home)
     before = snapshot(root / "components")
     client = Client(home, args.cpu_threads)
+    restore = None
     try:
         health = client.call("/api/health", auth=False)
         assert health["ffmpeg"], health
@@ -136,6 +181,13 @@ def main():
             raise AssertionError("API accepted a request without a token")
         except urllib.error.HTTPError as exc:
             assert exc.code == 401
+        expected = None
+        if args.models or args.no_gpu:
+            current = client.call("/api/settings")
+            restore = {"features": current["features"],
+                       "resources": {"enable_gpu": current["resources"]["enable_gpu"]}}
+            expected = choose_models(client, args.models or "auto", args.no_gpu)
+            print("models", json.dumps(expected))
         started = time.time()
         if args.rerender:
             job = client.call("/api/jobs")["jobs"][0]["id"]
@@ -151,6 +203,8 @@ def main():
         print(f"finished in {time.time() - started:.1f}s")
         print("result", json.dumps(record.get("result"), ensure_ascii=False)[:1500])
         work = root / "userdata" / "output" / "jobs" / job / "work"
+        if expected is not None and not args.rerender:
+            check_models(client, job, work, expected)
         assert (work / "render" / "lyrics.ass").is_file()
         assert "Noto Sans CJK" in (work / "render" / "lyrics.ass").read_text(encoding="utf-8")
         assert list(work.rglob("vocals.wav")), "vocals were not separated"
@@ -160,7 +214,11 @@ def main():
         film.write_bytes(client.call(f"/api/jobs/{job}/download", raw=True))
         print("film", film, film.stat().st_size)
     finally:
-        client.close()
+        try:
+            if restore:
+                client.call("/api/settings", restore)
+        finally:
+            client.close()
     changed = snapshot(root / "components") ^ before
     assert not changed, f"components were modified: {sorted(changed)[:5]}"
     print("SMOKE OK")

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -31,6 +32,34 @@ type session struct {
 	send chan string
 	// passed reports whether the trial succeeded.
 	passed bool
+
+	mu      sync.Mutex
+	log     io.Writer
+	pending []string
+}
+
+// logf adds a line to launcher.log, holding it until the log is open.
+func (s *session) logf(format string, args ...any) {
+	line := fmt.Sprintf(format, args...) + "\n"
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.log == nil {
+		s.pending = append(s.pending, line)
+		return
+	}
+	io.WriteString(s.log, line)
+}
+
+func (s *session) attachLog(w io.Writer) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.log = w
+	if w != nil {
+		for _, line := range s.pending {
+			io.WriteString(w, line)
+		}
+		s.pending = nil
+	}
 }
 
 func (s *session) tell(line string) {
@@ -68,6 +97,8 @@ func supervise(ctx context.Context, ui *UI, home, data string, cur Current, args
 	if ui.console && !ui.allocated {
 		cmd.Stderr = io.MultiWriter(logFile, os.Stderr)
 	}
+	sess.attachLog(cmd.Stderr)
+	defer sess.attachLog(nil)
 	cmd.WaitDelay = 3 * time.Second
 
 	control, err := cmd.StdinPipe()

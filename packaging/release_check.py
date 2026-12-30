@@ -2,7 +2,7 @@
 
 <python> packaging/release_check.py <assets dir> <empty work dir> [--runtime cpu] [--skip-upstream]
 
-Covers checksums, upstream links, signature checks, an interrupted install, local access
+Covers checksums, upstream and model links, signature checks, an interrupted install, local access
 control, startup and the LLM connection test. The installed app stays in <work dir>/app.
 """
 from __future__ import annotations
@@ -26,12 +26,14 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from build_prototype import use_certifi  # noqa: E402
+from build_prototype import MODEL_BASE_URL, catalog_files, use_certifi, wheel_project  # noqa: E402
+from pack_components import KINDS, find, installed_models, models_for, models_problems, version_key  # noqa: E402
 
 WINDOWS = sys.platform == "win32"
 PLATFORM = "windows-x64" if WINDOWS else "linux-x64"
 EXE = "AutoAMV.exe" if WINDOWS else "autoamv"
 FAKE_KEY = "release-check-key-0000"
+CATALOG = "main/src/auto_amv/pipeline/model_catalog.json"
 
 
 def ok(text: str) -> None:
@@ -78,9 +80,60 @@ def check_assets(assets: Path) -> dict:
     return json.loads((assets / "manifest.json").read_text(encoding="utf-8"))
 
 
-def check_upstream(manifest: dict) -> None:
+def packaged_catalog(assets: Path, manifest: dict) -> dict | None:
+    parts = find(manifest, "app", PLATFORM).get("parts") or []
+    if len(parts) != 1:
+        return None
+    with zipfile.ZipFile(assets / parts[0]) as app:
+        if CATALOG not in app.namelist():
+            return None
+        return json.loads(app.read(CATALOG).decode("utf-8"))
+
+
+def model_links(catalog: dict) -> dict[str, int]:
+    """Every file in the catalog, including those the app downloads on first use."""
+    links = {}
+    for entry in catalog.values():
+        for group in ("torch", "onnx", "shared"):
+            for item in entry.get(group) or []:
+                url = item.get("url") or f"{MODEL_BASE_URL}/{item['release']}/{item['file']}"
+                links[url] = item["size"]
+    return links
+
+
+def check_contents(assets: Path, manifest: dict) -> None:
+    """The CPU runtime has no PyTorch, and each model set holds what the packaged catalog asks for."""
+    cpu = find(manifest, "runtime-cpu", PLATFORM)
+    for d in (cpu or {}).get("downloads") or []:
+        assert d["format"] != "wheel" or wheel_project(d["url"]) != "torch", "the CPU runtime contains PyTorch"
+    catalog = packaged_catalog(assets, manifest)
+    if catalog is None:
+        return
+    for kind in KINDS:
+        models = find(manifest, f"models-{kind}", PLATFORM)
+        if not models or "downloads" not in models:
+            continue
+        offered = {d.get("dest"): (d["sha256"], d["size"]) for d in models["downloads"]}
+        wanted = catalog_files(catalog, kind)
+        for item in wanted:
+            assert offered.get(item["file"]) == (item["sha256"], item["size"]), \
+                f"{models['name']} lacks {item['file']}"
+        ok(f"{models['name']} holds the {len(wanted)} files the catalog installs")
+
+
+def check_models(manifest: dict, runtime: str) -> dict:
+    problems = models_problems(manifest)
+    assert not problems, "\n".join(problems)
+    models = models_for(manifest, runtime, PLATFORM)
+    assert models, f"no models for the {runtime} runtime"
+    ok(f"{runtime} runtime uses {models['name']} {models['id']}")
+    return models
+
+
+def check_upstream(manifest: dict, extra: dict[str, int] | None = None) -> None:
     print("upstream links")
     links = {d["url"]: d["size"] for c in manifest["components"] for d in c.get("downloads", []) if "://" in d["url"]}
+    links.update(extra or {})
 
     def probe(item):
         url, size = item
@@ -167,7 +220,7 @@ def stop(proc: subprocess.Popen) -> None:
     proc.wait(30)
 
 
-def check_install(exe: Path, assets: Path, work: Path, runtime: str, version: str) -> None:
+def check_install(exe: Path, assets: Path, work: Path, runtime: str, version: str, models: dict) -> None:
     print("install")
     server, url = serve_files(assets)
     log = work / "install.log"
@@ -197,6 +250,7 @@ def check_install(exe: Path, assets: Path, work: Path, runtime: str, version: st
     assert "/desktop/enter" in line, log.read_text("utf-8", "replace")[-2000:]
     current = json.loads((exe.parent / "state" / "current.json").read_text())
     assert current["app"] == version and current["runtime"].startswith(runtime), current
+    assert installed_models(exe.parent) == models["sha256"], f"{models['name']} was not installed"
     assert not (exe.parent / "updates").exists(), "download leftovers"
     assert not list((exe.parent / "components").rglob("*.staging"))
     ok(f"resumed and finished in {time.time() - began:.0f}s: {current}")
@@ -326,6 +380,7 @@ def check_updates(exe: Path, work: Path, manifest: dict) -> None:
     done = subprocess.run([str(exe), "--version"], capture_output=True, text=True, timeout=30,
                           stdin=subprocess.DEVNULL)
     assert done.stdout.strip() == entry["version"], done.stdout
+    assert version_key(entry["version"]) >= version_key(manifest.get("min_launcher", "")), "launcher too old"
     assert (exe.parent / "components" / "app" / version / "shell" / "package.json").is_file()
     ok(f"launcher {entry['version']} matches the manifest")
     check_window(exe.parent, version)
@@ -365,12 +420,14 @@ def main() -> None:
 
     manifest = check_assets(assets)
     version = manifest["version"]
+    models = check_models(manifest, args.runtime)
+    check_contents(assets, manifest)
     if not args.skip_upstream:
-        check_upstream(manifest)
+        check_upstream(manifest, model_links(packaged_catalog(assets, manifest) or {}))
     exe = unpack(assets, work / "app", version) / EXE
     os.chmod(exe, 0o755)
     check_rejections(exe, assets, work)
-    check_install(exe, assets, work, args.runtime, version)
+    check_install(exe, assets, work, args.runtime, version, models)
 
     s = Session(exe, work / "run.log")
     try:

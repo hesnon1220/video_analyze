@@ -18,7 +18,7 @@ import (
 )
 
 // A variable only so that update tests can build an older launcher.
-var version = "1.4.1"
+var version = "1.5.0"
 
 // restartCode tells the launcher that the backend wants to be started again.
 const restartCode = 75
@@ -416,6 +416,8 @@ func run(ui *UI) (int, error) {
 				}
 				cur, _ = ready(home)
 			}
+			a = assessInstalled(hw, cur)
+			report.Assessment = a
 			if !report.Seen && a.Level == levelWarn && !ui.quiet && !ui.yes && ui.hasDialog() {
 				ui.dialog(summary(hw, a)+"\n程式會依這台電腦的狀況自動調整運算量。", false)
 			}
@@ -457,8 +459,12 @@ func run(ui *UI) (int, error) {
 			}
 			active, running := reports, cur
 			up.onFail = func(where string, err error) { active.failure("UpdateError", where, err, running) }
+			up.onLog = func(line string) { sess.logf("%s", line) }
 			sess.updater = up
 			if j := trial; j != nil {
+				if j.Staged != nil && j.Staged.Fallback != "" {
+					sess.logf("更新到 %s：%s（%s → %s）", j.To.App, j.Staged.fallbackAfter(), j.From.Runtime, j.To.Runtime)
+				}
 				args = append(args, "--trial")
 				sess.trial = func(url string) error {
 					if err := checkHealth(url, j.To.App); err != nil {

@@ -28,6 +28,7 @@ import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pack_components import chosen, installed_models, models_for, version_key  # noqa: E402
 from release_check import EXE, PLATFORM, Session, ok, serve, start, stop  # noqa: E402
 from update_feed import KIND, seal_feed, tool  # noqa: E402
 
@@ -88,6 +89,15 @@ class Releases:
             manifest["launchers"] = {PLATFORM: {"version": launcher_version(launcher), "file": name,
                                                 "sha256": hashlib.sha256(launcher.read_bytes()).hexdigest(),
                                                 "size": launcher.stat().st_size}}
+        # Local test builds host model files beside the manifest.
+        for c in manifest["components"]:
+            for d in c.get("downloads") or []:
+                if "://" not in d["url"] and not (folder / d["url"]).exists():
+                    (folder / d["url"]).parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        os.link(self.source / d["url"], folder / d["url"])
+                    except OSError:
+                        shutil.copyfile(self.source / d["url"], folder / d["url"])
         (folder / "manifest.json").write_bytes(json.dumps(manifest).encode())
         tool(self.signer, "sign", "-key", self.key, folder / "manifest.json")
         return folder
@@ -184,6 +194,11 @@ def main() -> None:
 
     (work / "host").mkdir()
     releases = Releases(args.server.resolve(), work / "host", args.signer.resolve(), args.key.resolve())
+    needed = releases.base.get("min_launcher", "")
+    assert version_key(launcher_version(args.launcher.resolve())) >= version_key(needed), \
+        f"--launcher is older than min_launcher {needed}"
+    models = models_for(releases.base, "cpu", PLATFORM)
+    assert models, "no models-cpu or models component"
     server, url = serve(functools.partial(Host, directory=str(work / "host")))
     v1, v2, v3, v4, v5, v6 = "90.0.0-alpha.1", "90.0.0-alpha.2", "90.0.0-alpha.3", "90.0.0", "90.1.0", "91.0.0"
     for v in (v1, v2, v4, v5, v6):
@@ -198,10 +213,10 @@ def main() -> None:
     os.chmod(exe, 0o755)
     if args.reuse:
         old = args.reuse.resolve()
-        for c in releases.base["components"]:
+        for c in chosen(releases.base, "cpu", PLATFORM):
             if c["name"] == "app":
                 continue
-            rel = Path("models") if c["name"] == "models" else Path("components", c["name"].split("-")[0], c["id"])
+            rel = Path("models") if c is models else Path("components", c["name"].split("-")[0], c["id"])
             marker = old / rel / ".installed"
             if marker.is_file() and marker.read_text() == c["sha256"]:
                 link_tree(old / rel, home / rel)
@@ -214,6 +229,7 @@ def main() -> None:
     app = App(exe, log, source)
     try:
         assert app.version == v1
+        assert installed_models(home) == models["sha256"], f"{models['name']} was not installed"
         status = app.state("idle")
         assert status["supported"] and status["mode"] == "auto" and status["prerelease"]
         assert not app.call("/api/error-reports")["configured"]
@@ -276,6 +292,7 @@ def main() -> None:
         status = app.state("available", v3)
         assert status["paused"] and status["paused_major"] == 90 and not status["previous"]
         assert status["notice"]["kind"] == "rolledback" and kept.is_file()
+        assert installed_models(home) == models["sha256"]
         ok(f"back on {v1}, automatic updates paused")
 
         print("notify only")

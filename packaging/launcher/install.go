@@ -122,13 +122,31 @@ func (m *Manifest) choose(want string) ([]Component, string, error) {
 	// The runtime comes first because its Python unpacks some later downloads.
 	list := []Component{rt}
 	for _, name := range []string{"app", "tools", "models"} {
-		c, ok := m.find(name)
+		var c Component
+		if name == "models" {
+			c, ok = m.models(want)
+		} else {
+			c, ok = m.find(name)
+		}
 		if !ok {
 			return nil, "", fmt.Errorf("下載來源缺少元件 %s", name)
 		}
 		list = append(list, c)
 	}
 	return list, want, nil
+}
+
+// models returns the model set for a runtime. Newer manifests carry "models-cpu" and
+// "models-cuda", older ones a single "models". The result is always named "models".
+func (m *Manifest) models(kind string) (Component, bool) {
+	c, ok := m.find("models-" + strings.TrimPrefix(kind, "runtime-"))
+	if !ok {
+		c, ok = m.find("models")
+	}
+	if ok {
+		c.Name = "models"
+	}
+	return c, ok
 }
 
 // spaceNeeded covers every unpacked component plus the largest archive held during unpacking.

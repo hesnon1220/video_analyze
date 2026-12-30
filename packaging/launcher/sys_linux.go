@@ -179,6 +179,8 @@ func cpuTimes() (idle, total uint64) {
 	return
 }
 
+func detectGPUs() []GPU { return linuxGPUs() }
+
 func linuxGPUs() []GPU {
 	var gpus []GPU
 	// The static launcher cannot load NVML, so it asks the driver's own tool at fixed locations.

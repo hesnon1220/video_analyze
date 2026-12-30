@@ -228,6 +228,8 @@ func com(obj unsafe.Pointer, index int, args ...uintptr) uintptr {
 	return r
 }
 
+func detectGPUs() []GPU { return windowsGPUs() }
+
 func windowsGPUs() []GPU {
 	gpus := nvmlGPUs()
 	haveNvidia := len(gpus) > 0

@@ -45,6 +45,34 @@ type Staged struct {
 	// LauncherOnly installs a newer launcher first, which then fetches the rest.
 	LauncherOnly bool `json:"launcher_only,omitempty"`
 	Interrupted  int  `json:"interrupted,omitempty"`
+	// Fallback explains why this release moves from the GPU runtime to the CPU one.
+	Fallback string `json:"fallback,omitempty"`
+}
+
+func (st *Staged) fallbackBefore() string {
+	if st.Fallback == "" {
+		return ""
+	}
+	return st.Fallback + "，這個版本將改裝 CPU 版。"
+}
+
+func (st *Staged) fallbackAfter() string {
+	if st.Fallback == "" {
+		return ""
+	}
+	return st.Fallback + "，已改裝 CPU 版。"
+}
+
+// offerNotes puts the fallback ahead of the release notes, where every backend shows it.
+func (st *Staged) offerNotes() string {
+	why := st.fallbackBefore()
+	switch {
+	case why == "":
+		return st.Notes
+	case st.Notes == "":
+		return why
+	}
+	return why + "\n\n" + st.Notes
 }
 
 type Notice struct {
@@ -332,7 +360,11 @@ func commitUpdate(home string, j *updateJournal) error {
 	} else {
 		from := j.From
 		s.Previous, s.Skipped, s.Paused, s.PausedMajor = &from, "", false, 0
-		s.note("updated", "已更新到 %s。", j.To.App)
+		why := ""
+		if j.Staged != nil {
+			why = j.Staged.fallbackAfter()
+		}
+		s.note("updated", "已更新到 %s。%s", j.To.App, why)
 	}
 	if err := s.save(home); err != nil {
 		return err
@@ -533,6 +565,9 @@ type Updater struct {
 	cur      Current
 	onFeed   func(*Feed)
 	onFail   func(where string, err error)
+	onLog    func(string)
+	gpus     func() []GPU
+	logged   string
 	commands chan updateCommand
 	cancel   context.CancelFunc
 	done     chan struct{}
@@ -544,7 +579,7 @@ type Updater struct {
 
 func newUpdater(home string, src *Source, cur Current) *Updater {
 	v, _ := parseVersion(cur.App)
-	return &Updater{home: home, src: src, cur: cur, commands: make(chan updateCommand, 4),
+	return &Updater{home: home, src: src, cur: cur, commands: make(chan updateCommand, 4), gpus: detectGPUs,
 		status: UpdateStatus{Supported: true, State: "idle", Current: cur.App, Launcher: version, Prerelease: v.prerelease()}}
 }
 
@@ -570,7 +605,7 @@ func (u *Updater) sync(s UpdateState) {
 		st.Requested = s.Staged != nil && s.Staged.Requested
 		if s.Staged != nil {
 			st.State = "ready"
-			st.Offer = &Offer{Version: s.Staged.App, Notes: s.Staged.Notes, Automatic: s.Staged.Automatic}
+			st.Offer = &Offer{Version: s.Staged.App, Notes: s.Staged.offerNotes(), Automatic: s.Staged.Automatic}
 			st.Deferred = s.Notice != nil && s.Notice.Kind == "deferred"
 		} else {
 			st.Deferred = false
@@ -753,9 +788,12 @@ func (u *Updater) handle(ctx context.Context, c updateCommand) error {
 		if err := m.validate(); err != nil {
 			return u.failed("update manifest", err)
 		}
-		want := runtimeCPU
-		if strings.HasPrefix(u.cur.Runtime, "cuda") {
-			want = runtimeCUDA
+		var want string
+		want, st.Fallback = u.runtimeFor(m)
+		offer.Notes = st.offerNotes()
+		if why := st.fallbackBefore(); why != "" && u.onLog != nil && u.logged != target+why {
+			u.logged = target + why
+			u.onLog(fmt.Sprintf("更新到 %s：%s", target, why))
 		}
 		if list, _, err = m.choose(want); err != nil {
 			return u.failed("update manifest", err)
@@ -814,6 +852,31 @@ func (u *Updater) handle(ctx context.Context, c updateCommand) error {
 	u.publish(func(st *UpdateStatus) { st.Step, st.Error = "", "" })
 	u.sync(s)
 	return nil
+}
+
+// runtimeFor keeps the installed kind of runtime, unless a different GPU runtime
+// would not work on this machine and a CPU runtime is available.
+func (u *Updater) runtimeFor(m *Manifest) (want, fallback string) {
+	if !strings.HasPrefix(u.cur.Runtime, "cuda") {
+		return runtimeCPU, ""
+	}
+	next, ok := m.find(runtimeCUDA)
+	if !ok || next.ID == u.cur.Runtime {
+		return runtimeCUDA, ""
+	}
+	if _, ok := m.find(runtimeCPU); !ok {
+		return runtimeCUDA, ""
+	}
+	hw := Hardware{GPUs: u.gpus()}
+	// Leaving the GPU runtime is lasting, so ask once more when the driver did not answer.
+	if firstNvidia(hw).Driver == "" {
+		hw.GPUs = u.gpus()
+	}
+	// Only lasting limits count; memory in use right now does not.
+	if problem := gpuProblem(hw); problem != "" {
+		return runtimeCPU, problem
+	}
+	return runtimeCUDA, ""
 }
 
 func (u *Updater) failed(where string, err error) error {

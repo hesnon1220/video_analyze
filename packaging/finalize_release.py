@@ -15,6 +15,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_prototype as proto  # noqa: E402
 from build_release import public_keys  # noqa: E402
+from pack_components import models_problems, version_key  # noqa: E402
 
 DOWNLOADS = {"windows-x64": "AutoAMV-windows-x64.zip", "linux-x64": "AutoAMV-linux-x64.tar.gz"}
 ASSET = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -22,19 +23,25 @@ ASSET = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 def hosted_files(manifest: dict) -> dict[str, tuple[str, int]]:
     found = {}
+
+    def add(name: str, digest: str, size: int) -> None:
+        # Components such as models-cpu and models-cuda may share a file, but only the same one.
+        if found.setdefault(name, (digest, size)) != (digest, size):
+            raise SystemExit(f"{name} is listed with different contents")
+
     for c in manifest["components"]:
         parts = c.get("parts") or []
         if len(parts) > 1:
             raise SystemExit(f"{c['name']} is split into several parts")
         for name in parts:
-            found[name] = (c["sha256"], c["size"])
+            add(name, c["sha256"], c["size"])
         for d in c.get("downloads") or []:
             if "://" not in d["url"]:
-                found[d["url"]] = (d["sha256"], d["size"])
+                add(d["url"], d["sha256"], d["size"])
             elif not d["url"].startswith("https://"):
                 raise SystemExit(f"insecure download: {d['url']}")
     for entry in (manifest.get("launchers") or {}).values():
-        found[entry["file"]] = (entry["sha256"], entry["size"])
+        add(entry["file"], entry["sha256"], entry["size"])
     return found
 
 
@@ -46,6 +53,13 @@ def check(out: Path, platforms: list[str]) -> list[Path]:
         raise SystemExit(f"manifest covers {sorted(have)}, expected {sorted(platforms)}")
     if set(manifest.get("launchers") or {}) != have:
         raise SystemExit("every platform needs a launcher in the manifest")
+    needed = manifest.get("min_launcher") or ""
+    for platform, entry in manifest["launchers"].items():
+        if version_key(entry.get("version", "")) < version_key(needed):
+            raise SystemExit(f"{platform} launcher {entry.get('version')} is older than min_launcher {needed}")
+    problems = models_problems(manifest)
+    if problems:
+        raise SystemExit("\n".join(problems))
     files = [server / "manifest.json"]
     for name, (digest, size) in sorted(hosted_files(manifest).items()):
         path = server / name
@@ -70,7 +84,8 @@ def merge(out: Path, other: Path) -> None:
             raise SystemExit(f"{other} differs in {field}")
     have = {c["platform"] for c in mine["components"]}
     added = [c for c in theirs["components"] if c["platform"] not in have]
-    shared = [[c for c in m["components"] if c["platform"] == "any"] for m in (mine, theirs)]
+    shared = [sorted((c for c in m["components"] if c["platform"] == "any"), key=lambda c: (c["name"], c["id"]))
+              for m in (mine, theirs)]
     if shared[0] != shared[1]:
         raise SystemExit(f"{other} has different shared components")
     launchers = {k: v for k, v in theirs.get("launchers", {}).items() if k not in have}

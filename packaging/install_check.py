@@ -19,6 +19,7 @@ from pathlib import Path
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pack_components import chosen, find, installed_models, kind_of, models_for  # noqa: E402
 from smoke_test import enter  # noqa: E402
 
 
@@ -73,12 +74,20 @@ def main() -> None:
     args = parser.parse_args()
     manifest = json.loads((args.release / "manifest.json").read_text(encoding="utf-8"))
     platform = "windows-x64" if sys.platform == "win32" else "linux-x64"
-    Handler.minimum = max((args.release / part).stat().st_size for c in manifest["components"]
-                          if c["platform"] in (platform, "any") for part in c.get("parts", []))
     args.target.mkdir(parents=True)
     exe = args.target / args.launcher.name
     shutil.copy(args.launcher, exe)
     os.chmod(exe, 0o755)
+    kind = args.runtime
+    if not kind:
+        kind = "cpu"
+        if find(manifest, "runtime-cuda", platform):
+            report = subprocess.run([str(exe.resolve()), "--check"], capture_output=True, timeout=90,
+                                    stdin=subprocess.DEVNULL, encoding="utf-8", check=True)
+            kind = json.loads(report.stdout)["assessment"]["runtime"].removeprefix("runtime-")
+    # Only a file this installation downloads can be cut.
+    Handler.minimum = max((args.release / part).stat().st_size for c in chosen(manifest, kind, platform)
+                          for part in c.get("parts", []))
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=str(args.release)))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     # No --yes: an unattended start downloads on its own.
@@ -93,6 +102,19 @@ def main() -> None:
         assert "/desktop/enter" in line, "installed application did not start"
         served = call(line, "/api/health").get("version")
         assert served == manifest["version"], f"application reports {served}, manifest says {manifest['version']}"
+        current = json.loads((args.target / "state" / "current.json").read_text())
+        models = models_for(manifest, kind_of(current["runtime"]), platform)
+        assert models, "no models component for this runtime"
+        home = args.storage.resolve() if args.storage else args.target
+        assert installed_models(home) == models["sha256"], f"{models['name']} was not installed"
+        for d in models.get("downloads") or []:
+            if d["format"] == "file":
+                path = home / "models" / d["dest"]
+                assert path.is_file() and path.stat().st_size == d["size"], f"{d['dest']} was not installed"
+        runtime = home / "components" / "runtime" / current["runtime"]
+        site = runtime / ("Lib/site-packages" if sys.platform == "win32" else "lib/python3.11/site-packages")
+        if kind_of(current["runtime"]) == "cpu":
+            assert not (site / "torch").exists(), "the CPU runtime contains PyTorch"
         if args.storage:
             first = args.storage.resolve()
             second = first.with_name(first.name + "-moved")
@@ -107,7 +129,7 @@ def main() -> None:
         proc.terminate()
         proc.wait(30)
     assert Handler.cut and Handler.resumed, "download was not resumed"
-    print("installed", json.loads((args.target / "state" / "current.json").read_text()))
+    print("installed", current, "with", models["name"], models["id"])
     print("INSTALL OK")
 
 
