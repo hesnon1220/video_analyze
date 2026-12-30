@@ -4,6 +4,7 @@ export type JobRecord = {
   progress: number;
   message: string;
   error: string | null;
+  cancel_requested?: boolean;
   created_at?: string;
   inputs?: {
     style?: string;

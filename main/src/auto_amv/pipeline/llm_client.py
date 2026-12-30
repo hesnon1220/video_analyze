@@ -5,6 +5,7 @@ from typing import Any
 
 import httpx
 
+from auto_amv.core.cancellation import check_cancelled
 from auto_amv.core.runtime_config import SettingsError, validate_base_url
 
 
@@ -80,6 +81,7 @@ def chat_completion(
     tools: list[dict[str, Any]] | None = None,
     timeout: float = 120.0,
 ) -> dict[str, Any]:
+    check_cancelled()
     payload: dict[str, Any] = {
         "model": model,
         "temperature": 0.2,

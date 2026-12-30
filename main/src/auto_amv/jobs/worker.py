@@ -69,6 +69,11 @@ class JobWorker:
                     message="上傳中斷",
                     error="後端重新啟動時素材還沒送完，請重新選擇後再送出。",
                 )
+            elif status in {"queued", "running"} and record.get("project_id") and (
+                self.store.directory(job_id) / "cancel.requested"
+            ).exists():
+                # Cancelled before the backend stopped.
+                self._finish_cancelled(job_id, record)
             elif status in {"queued", "running"} and startup and machine.crashed_repeatedly(job_id):
                 self._abandon(job_id, record)
             elif status in {"queued", "running"}:
@@ -253,8 +258,10 @@ class JobWorker:
         def progress(percent: int, message: str) -> None:
             from auto_amv.core.cancellation import check_cancelled
 
-            check_cancelled()
-            self.store.update(job_id, status="running", progress=percent, message=message)
+            # Under the lock, so a report cannot overwrite a cancellation that just arrived.
+            with self.store._lock:
+                check_cancelled()
+                self.store.update(job_id, status="running", progress=percent, message=message)
 
         try:
             self.store.update(job_id, status="running", progress=1, message="開始處理", error=None)
@@ -473,8 +480,10 @@ class JobWorker:
         def progress(percent: int, message: str) -> None:
             from auto_amv.core.cancellation import check_cancelled
 
-            check_cancelled()
-            self.store.update(job_id, status="running", progress=percent, message=message)
+            # Under the lock, so a report cannot overwrite a cancellation that just arrived.
+            with self.store._lock:
+                check_cancelled()
+                self.store.update(job_id, status="running", progress=percent, message=message)
 
         try:
             self.store.update(job_id, status="running", progress=1, message="依已保存的素材與畫面切點重新剪切", error=None)

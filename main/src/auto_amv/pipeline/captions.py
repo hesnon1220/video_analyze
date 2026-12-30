@@ -6,6 +6,7 @@ from typing import Any
 import cv2
 import numpy as np
 
+from auto_amv.core.cancellation import check_cancelled
 from auto_amv.core.resources import scene_workers
 from auto_amv.pipeline.scene_pool import map_scene_chunks
 
@@ -38,6 +39,7 @@ def _sample_frames(capture: cv2.VideoCapture, start: float, end: float) -> list[
     stamps = [start + (end - start) * ratio for ratio in (0.15, 0.35, 0.5, 0.65, 0.85)]
     frames = []
     for stamp in stamps:
+        check_cancelled()
         capture.set(cv2.CAP_PROP_POS_MSEC, max(stamp, 0.0) * 1000)
         ok, frame = capture.read()
         if ok and frame is not None:

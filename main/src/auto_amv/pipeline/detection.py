@@ -37,6 +37,7 @@ def score_characters(
         scored = []
         try:
             for scene in chunk:
+                check_cancelled()
                 mid = (float(scene["start_time"]) + float(scene["end_time"])) / 2
                 capture.set(cv2.CAP_PROP_POS_MSEC, mid * 1000)
                 ok, frame = capture.read()

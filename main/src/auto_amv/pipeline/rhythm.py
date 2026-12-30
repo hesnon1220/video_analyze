@@ -6,6 +6,7 @@ from typing import Any, Optional
 import librosa
 import numpy as np
 
+from auto_amv.core.cancellation import check_cancelled
 from auto_amv.pipeline.probe import probe_media
 from auto_amv.pipeline.structure import detect_sections
 
@@ -23,7 +24,9 @@ def analyze_rhythm(
     source_path = analysis_audio if analysis_audio and analysis_audio.exists() else audio_path
     waveform, sr = librosa.load(str(source_path), sr=sample_rate, mono=True)
     duration = float(probe["duration"] or (len(waveform) / sr))
+    check_cancelled()
     beat_times, tempo_value, beat_source = _detect_beats(waveform, sr, hop_length, config)
+    check_cancelled()
     onset_env = librosa.onset.onset_strength(y=waveform, sr=sr, hop_length=hop_length)
     onset_frames = librosa.onset.onset_detect(
         onset_envelope=onset_env,
@@ -33,6 +36,7 @@ def analyze_rhythm(
     )
     onset_times = librosa.frames_to_time(onset_frames, sr=sr, hop_length=hop_length)
     rms = librosa.feature.rms(y=waveform, hop_length=hop_length)[0]
+    check_cancelled()
     vocal_activity = _vocal_activity(waveform, sr, hop_length)
 
     isolated = source_path.resolve() != audio_path.resolve()
@@ -52,6 +56,7 @@ def analyze_rhythm(
     }
     features = config.get("features") or {}
     if features.get("structure", True):
+        check_cancelled()
         structure = detect_sections(rhythm, config)
         rhythm["sections"] = structure["sections"]
         rhythm["structure_source"] = structure["structure_source"]

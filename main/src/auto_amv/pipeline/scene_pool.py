@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from pathlib import Path
 from typing import Any, Callable
 
@@ -18,7 +19,9 @@ def map_scene_chunks(
         return process_chunk(video_path, scenes)
     chunks = _split_chunks(scenes, workers)
     with ThreadPoolExecutor(max_workers=len(chunks), thread_name_prefix="amv-scene") as pool:
-        parts = list(pool.map(lambda chunk: process_chunk(video_path, chunk), chunks))
+        # Worker threads start with an empty context; hand them the job's cancellation state.
+        futures = [pool.submit(copy_context().run, process_chunk, video_path, chunk) for chunk in chunks]
+        parts = [future.result() for future in futures]
     merged: list[dict[str, Any]] = []
     for part in parts:
         merged.extend(part)

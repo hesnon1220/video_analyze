@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 from typing import Any, Optional
 
+from auto_amv.core.cancellation import check_cancelled
 from auto_amv.pipeline.edit_schema import EditSchemaError, validate_edit
 from auto_amv.pipeline.fit_score import load_spectrum, public_fit_score, score_edit
 from auto_amv.pipeline.similarity import scenes_are_duplicate
@@ -26,6 +27,7 @@ def refine_edit(
     history = [{"round": 0, "score": public_fit_score(best_score), "actions": []}]
     converged = False
     for round_index in range(1, max_rounds + 1):
+        check_cancelled()
         candidate, actions = adjust_edit(
             best,
             videos,

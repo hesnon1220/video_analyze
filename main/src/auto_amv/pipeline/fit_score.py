@@ -7,6 +7,7 @@ import cv2
 import librosa
 import numpy as np
 
+from auto_amv.core.cancellation import check_cancelled
 from auto_amv.pipeline.timeline_qa import _flash_islands
 from auto_amv.pipeline.vectors import cosine_similarity
 
@@ -246,6 +247,7 @@ def _sample_plan_frames(plan: dict[str, Any], videos: list[dict[str, Any]], samp
     captures: dict[str, cv2.VideoCapture] = {}
     try:
         for clip in plan.get("clips") or []:
+            check_cancelled()
             path = str(clip.get("video_path") or paths.get(str(clip.get("video_id"))) or "")
             if not path or not Path(path).exists():
                 return {"times": [], "means": [], "hists": [], "delta": [], "fps": fps, "duration": 0.0}

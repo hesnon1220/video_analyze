@@ -8,6 +8,7 @@ from typing import Any, Optional
 import cv2
 import numpy as np
 
+from auto_amv.core.cancellation import check_cancelled
 from auto_amv.pipeline.probe import probe_media
 
 logger = logging.getLogger(__name__)
@@ -170,11 +171,15 @@ def _hard_cuts(
     count = len(frames)
     comparisons: list[dict[str, float]] = [{}]
     for index in range(1, count):
+        if index % 500 == 0:
+            check_cancelled()
         comparisons.append(_compare(frames[index - 1], frames[index]))
     steps = [0.0] + [float(item["score"]) for item in comparisons[1:]]
     flashes = _flash_indexes(frames, steps)
     cuts: list[int] = []
     for index in range(1, count):
+        if index % 500 == 0:
+            check_cancelled()
         if index in flashes:
             continue
         previous, current = frames[index - 1], frames[index]
@@ -256,6 +261,8 @@ def _gradual_cuts(
     for seconds in window_seconds:
         lag = max(3, int(round(seconds / interval)))
         for start in range(0, count - lag):
+            if start % 500 == 0:
+                check_cancelled()
             end = start + lag
             if any(index in hard_set or index in flashes for index in range(start + 1, end + 1)):
                 continue
@@ -351,8 +358,6 @@ def _read_samples(
     window_end: float,
     fps: float,
 ) -> list[_Frame]:
-    from auto_amv.core.cancellation import check_cancelled
-
     settings = config.get("scene_detection", {})
     sample_fps = float(settings.get("sample_fps", 6))
     resize_width = int(settings.get("resize_width", 160))
@@ -594,6 +599,7 @@ def _refine_color_cuts(
     result: dict[float, float] = {}
     try:
         for cut in cuts:
+            check_cancelled()
             timestamp = float(cut["time"])
             start_time = max(0.0, float(cut["begin"]))
             start_frame = max(0, int(round(start_time * fps)))
@@ -639,6 +645,7 @@ def refine_cut_times(
     refined = [float(cut_times[0])]
     try:
         for cut in cut_times[1:]:
+            check_cancelled()
             search_start = max(refined[-1] + min_scene_length * 0.5, float(cut) - span)
             found = _first_change_time(
                 capture,

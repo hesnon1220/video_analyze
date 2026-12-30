@@ -8,6 +8,7 @@ import cv2
 import librosa
 import numpy as np
 
+from auto_amv.core.cancellation import check_cancelled
 from auto_amv.pipeline.probe import probe_media, run_command
 
 
@@ -116,6 +117,8 @@ def _sample_color_frames(video_path: Path, sample_width: int) -> dict[str, Any]:
     previous = None
     try:
         while True:
+            if index % 60 == 0:
+                check_cancelled()
             ok, frame = capture.read()
             if not ok or frame is None:
                 break

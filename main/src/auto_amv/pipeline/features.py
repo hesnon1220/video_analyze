@@ -7,6 +7,7 @@ from typing import Any, Callable, Optional
 import cv2
 import numpy as np
 
+from auto_amv.core.cancellation import check_cancelled
 from auto_amv.core.resources import scene_workers
 from auto_amv.pipeline.scene_pool import map_scene_chunks
 from auto_amv.pipeline.similarity import (
@@ -39,6 +40,7 @@ def score_scenes(
         scored = []
         try:
             for scene in chunk:
+                check_cancelled()
                 frames = _sample_scene_frames(capture, scene)
                 frame = representative_frame(frames)
                 features = _frame_features(frame) if frame is not None else _empty_features()
@@ -82,6 +84,7 @@ def refresh_scene_text(
         refreshed = []
         try:
             for scene in chunk:
+                check_cancelled()
                 flags = scene_text_flags(_sample_scene_frames(capture, scene), threshold=threshold)
                 refreshed.append(
                     {
@@ -103,6 +106,7 @@ def _sample_scene_frames(capture: cv2.VideoCapture, scene: dict[str, Any]) -> li
     end = float(scene["end_time"])
     frames = []
     for ratio in (0.08, 0.22, 0.36, 0.5, 0.64, 0.78, 0.92):
+        check_cancelled()
         stamp = start + max(end - start, 0.0) * ratio
         capture.set(cv2.CAP_PROP_POS_MSEC, max(stamp, 0.0) * 1000)
         ok, frame = capture.read()

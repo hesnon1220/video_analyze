@@ -8,6 +8,7 @@ from typing import Any, Optional
 import cv2
 import numpy as np
 
+from auto_amv.core.cancellation import check_cancelled
 from auto_amv.pipeline.probe import probe_media
 
 logger = logging.getLogger(__name__)
@@ -228,6 +229,7 @@ def _sample_range(
         if timestamp > end + interval:
             break
         if timestamp + 1e-3 >= next_time:
+            check_cancelled()
             ok, frame = capture.read()
             if not ok or frame is None:
                 break

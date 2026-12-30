@@ -5,10 +5,13 @@ from typing import Any
 import cv2
 import numpy as np
 
+from auto_amv.core.cancellation import check_cancelled
+
 TEXT_CHECK_VERSION = 2
 
 
 def frame_text_score(frame: np.ndarray) -> float:
+    check_cancelled()
     if frame is None or frame.size == 0:
         return 0.0
     score = _score_resized(frame)

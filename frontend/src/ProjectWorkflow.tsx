@@ -29,8 +29,13 @@ const STEPS = [
   { at: 100, label: "完成" },
 ];
 
+function isCancelling(job?: JobRecord | null): boolean {
+  return isActiveJob(job) && Boolean(job?.cancel_requested);
+}
+
 export function jobLabel(job?: JobRecord | null): string {
   if (!job) return "尚未開始";
+  if (isCancelling(job)) return "取消中";
   if (job.status === "uploading") return "接收素材";
   if (job.status === "queued") return "排隊中";
   if (job.status === "running") return "處理中";
@@ -38,6 +43,11 @@ export function jobLabel(job?: JobRecord | null): string {
   if ((job.status as string) === "analyzed") return "分析完成";
   if ((job.status as string) === "cancelled") return "已取消";
   return "失敗";
+}
+
+function jobStatusText(job?: JobRecord | null): string {
+  const message = isCancelling(job) ? "正在停止處理，請稍候" : job?.message;
+  return `${jobLabel(job)} · ${message} · ${job?.progress}%`;
 }
 
 export function explainError(raw?: string | null): string {
@@ -93,7 +103,7 @@ export function ProcessingPage({ project, onChange, onRefresh, go }: WorkflowPro
             <div style={{ width: `${job.progress}%` }} />
           </div>
           <p className="message">
-            {jobLabel(job)} · {job.message} · {job.progress}%
+            {jobStatusText(job)}
           </p>
           <ol className="process-steps">
             {STEPS.map((step) => {
@@ -119,14 +129,14 @@ export function ProcessingPage({ project, onChange, onRefresh, go }: WorkflowPro
               <button
                 type="button"
                 className="secondary"
-                disabled={busy}
+                disabled={busy || isCancelling(job)}
                 onClick={() => {
                   if (window.confirm("確定取消這個專案目前的處理？")) {
                     void run(async () => onChange(await projectRequest<Project>(`${projectBase(project.id)}/cancel`, "POST")));
                   }
                 }}
               >
-                取消處理
+                {isCancelling(job) ? "取消中…" : "取消處理"}
               </button>
             ) : null}
             {!isActiveJob(job) &&
@@ -418,7 +428,7 @@ export function ProgressPage({
             <div className="pm-row-main">
               <strong>{project.name}</strong>
               <p className="message">
-                {jobLabel(project.job)} · {project.job?.message} · {project.job?.progress}%
+                {jobStatusText(project.job)}
               </p>
               <div className="meter">
                 <div style={{ width: `${project.job?.progress || 0}%` }} />
@@ -431,13 +441,14 @@ export function ProgressPage({
               <button
                 type="button"
                 className="secondary"
+                disabled={isCancelling(project.job)}
                 onClick={() => {
                   if (window.confirm(`確定取消「${project.name}」目前的處理？`)) {
                     void run(() => projectRequest(`${projectBase(project.id)}/cancel`, "POST"));
                   }
                 }}
               >
-                取消
+                {isCancelling(project.job) ? "取消中…" : "取消"}
               </button>
             </div>
           </article>
