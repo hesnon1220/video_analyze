@@ -2,7 +2,7 @@
 
 自動剪歌姬會讀入一首歌和多部影片，依節拍與畫面自動剪成對拍影片。這份說明寫給使用程式的人。開發與部署見 [docs/](docs/README.md)。
 
-目前桌面版是開發預覽版（`v5.0.0-alpha.1`）。請到 [Releases 頁面](https://github.com/hesnon1220/video_analyze/releases)下載最新版本的 `AutoAMV-windows-x64.zip` 或 `AutoAMV-linux-x64.tar.gz`。「Source code」是原始碼，不能直接執行。名稱為 `models-1` 或「更新清單」的項目由程式自動使用，不需要手動下載。
+目前桌面版是開發預覽版（`v5.0.0-alpha.2`）。請到 [Releases 頁面](https://github.com/hesnon1220/video_analyze/releases)下載最新版本的 `AutoAMV-windows-x64.zip` 或 `AutoAMV-linux-x64.tar.gz`。「Source code」是原始碼，不能直接執行。名稱為 `models-1` 或「更新清單」的項目由程式自動使用，不需要手動下載。
 
 ## 開始使用桌面版
 

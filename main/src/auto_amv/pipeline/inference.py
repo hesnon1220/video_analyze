@@ -12,9 +12,11 @@ import importlib.util
 import json
 import logging
 import os
+import ssl
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -32,6 +34,8 @@ _cuda_ready: Optional[bool] = None
 _dll_handles: list = []
 _download_failures: dict[str, float] = {}
 RETRY_DOWNLOAD_SEC = 300
+# Pauses before each further attempt within one download.
+DOWNLOAD_BACKOFF = (2.0, 5.0)
 # One caller at a time uses the GPU for analysis models.
 GPU_LOCK = threading.RLock()
 MODEL_BASE_URL = "https://github.com/hesnon1220/video_analyze/releases/download"
@@ -347,6 +351,93 @@ def model_available(spec: ModelSpec, folders: list[Path]) -> bool:
     return downloads_enabled() and (failed is None or time.monotonic() - failed >= RETRY_DOWNLOAD_SEC)
 
 
+def _tls_contexts() -> list[Optional[ssl.SSLContext]]:
+    """Bundled roots first: an expired intermediate in the Windows store makes OpenSSL reject GitHub.
+    The system store (None) remains for networks that inspect HTTPS with their own root."""
+    try:
+        import certifi
+        return [ssl.create_default_context(cafile=certifi.where()), None]
+    except (ImportError, OSError):
+        return [None]
+
+
+def _certificate_error(exc: BaseException) -> bool:
+    return isinstance(getattr(exc, "reason", exc), ssl.SSLCertVerificationError)
+
+
+def _open_url(url: str, offset: int = 0):
+    headers = {"User-Agent": "auto-amv"}
+    if offset:
+        headers["Range"] = f"bytes={offset}-"
+    request = urllib.request.Request(url, headers=headers)
+    contexts = _tls_contexts() if url.startswith("https://") else [None]
+    for index, context in enumerate(contexts):
+        extra = {"context": context} if context is not None else {}
+        try:
+            return urllib.request.urlopen(request, timeout=30, **extra)
+        except OSError as exc:
+            if index + 1 == len(contexts) or not _certificate_error(exc):
+                raise
+
+
+def _transient(exc: BaseException) -> bool:
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in (408, 429) or exc.code >= 500
+    if _certificate_error(exc):
+        return False
+    # Errors that name a file come from the disk, and waiting does not fix those.
+    if isinstance(exc, OSError) and exc.filename is not None:
+        return False
+    return isinstance(exc, (OSError, http.client.HTTPException))
+
+
+def _reason(exc: BaseException) -> str:
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _fetch(spec: ModelSpec, partial: Path, guard: Callable[[], None]) -> None:
+    """Download into `partial`, resuming after a broken connection."""
+    url = download_url(spec)
+    received = 0
+    for attempt in range(len(DOWNLOAD_BACKOFF) + 1):
+        try:
+            with _open_url(url, received) as response:
+                headers = getattr(response, "headers", None) or {}
+                if received and not (getattr(response, "status", 200) == 206
+                                     and (headers.get("Content-Range") or "").startswith(f"bytes {received}-")):
+                    received = 0
+                length = headers.get("Content-Length") or ""
+                expected = received + int(length) if length.isdigit() else 0
+                with partial.open("ab" if received else "wb") as out:
+                    while True:
+                        guard()
+                        chunk = response.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        if spec.size and received + len(chunk) > spec.size:
+                            raise ValueError("model is larger than expected")
+                        out.write(chunk)
+                        received += len(chunk)
+            # http.client reports a dropped connection as a plain end of data.
+            if received < expected:
+                raise ConnectionError("connection closed early")
+            return
+        except (OSError, http.client.HTTPException) as exc:
+            if attempt == len(DOWNLOAD_BACKOFF) or not _transient(exc):
+                raise
+            logger.info("model %s download interrupted (%s), retrying", spec.filename, _reason(exc))
+            end = time.monotonic() + DOWNLOAD_BACKOFF[attempt]
+            while (left := end - time.monotonic()) > 0:
+                guard()
+                time.sleep(min(left, 0.25))
+
+
+class _Interrupted(Exception):
+    def __init__(self, error: OSError):
+        super().__init__(str(error))
+        self.error = error
+
+
 def ensure_model(
     spec: ModelSpec,
     folders: list[Path],
@@ -372,8 +463,11 @@ def ensure_model(
             if check:
                 try:
                     check()
-                except BaseException:
+                except BaseException as exc:
                     interrupted = True
+                    # Keep _fetch from treating a timeout raised here as a network error.
+                    if isinstance(exc, OSError):
+                        raise _Interrupted(exc) from exc
                     raise
 
         try:
@@ -381,27 +475,22 @@ def ensure_model(
             folder.mkdir(parents=True, exist_ok=True)
             partial = folder / f".{spec.filename}.{os.getpid()}.part"
             logger.info("downloading model %s", spec.filename)
-            request = urllib.request.Request(download_url(spec), headers={"User-Agent": "auto-amv"})
-            received = 0
-            with urllib.request.urlopen(request, timeout=30) as response, partial.open("wb") as out:
-                while True:
-                    guard()
-                    chunk = response.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    received += len(chunk)
-                    if spec.size and received > spec.size:
-                        raise ValueError("model is larger than expected")
-                    out.write(chunk)
+            _fetch(spec, partial, guard)
             if _sha256(partial) != spec.sha256:
                 raise ValueError("model checksum mismatch")
             final = folder / spec.filename
             replace_file(partial, final)
             return final
+        except _Interrupted as stop:
+            raise stop.error
         except (OSError, ValueError, RuntimeError, http.client.HTTPException) as exc:
             if interrupted:
                 raise
-            logger.warning("model %s download failed (%s)", spec.filename, type(exc).__name__)
+            # Being offline is expected. A rejected certificate or a missing file is not.
+            unexpected = _certificate_error(exc) or isinstance(exc, ValueError) or (
+                isinstance(exc, urllib.error.HTTPError) and not _transient(exc))
+            logger.warning("model %s download failed (%s)", spec.filename, _reason(exc),
+                           extra={"report": unexpected})
             _download_failures[spec.filename] = time.monotonic()
             return None
         finally:

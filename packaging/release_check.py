@@ -2,7 +2,8 @@
 
 <python> packaging/release_check.py <assets dir> <empty work dir> [--runtime cpu] [--skip-upstream]
 
-Covers checksums, upstream and model links, signature checks, an interrupted install, local access
+Covers checksums, upstream and model links, signature checks, an interrupted install, a model download
+by the installed app, local access
 control, startup and the LLM connection test. The installed app stays in <work dir>/app.
 """
 from __future__ import annotations
@@ -15,6 +16,7 @@ import http.client
 import http.server
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -358,6 +360,53 @@ def check_llm(s: Session) -> None:
     server.shutdown()
 
 
+# Runs inside the installed runtime, in the same isolated environment as the backend.
+MODEL_PROBE = """
+import logging, os, sys
+from pathlib import Path
+from urllib.parse import urlsplit
+home, target = Path(sys.argv[1]), Path(sys.argv[2])
+sys.path.insert(0, sys.argv[3])
+from auto_amv.desktop import launcher
+layout = launcher.load_layout(home)
+launcher.prepare_folders(layout)
+launcher.enter_environment(layout, dict(os.environ))
+from auto_amv.pipeline import inference
+logging.basicConfig(level=logging.INFO)
+smallest = {}
+for name, entry in inference.load_catalog().items():
+    if entry.get("install"):
+        continue
+    for spec in inference.bundle(name).files:
+        host = urlsplit(inference.download_url(spec)).hostname
+        if host not in smallest or spec.size < smallest[host].size:
+            smallest[host] = spec
+for spec in smallest.values():
+    if inference.ensure_model(spec, [target], lambda: target) is None:
+        sys.exit(f"the app could not download {spec.filename}")
+    print("fetched", spec.filename)
+"""
+
+
+def check_model_download(home: Path, work: Path) -> None:
+    """The app's own downloader reaches each host of the models fetched on first use."""
+    print("model download")
+    current = json.loads((home / "state" / "current.json").read_text())
+    runtime = home / "components" / "runtime" / current["runtime"]
+    python = runtime / ("python.exe" if WINDOWS else "bin/python3")
+    source = home / "components" / "app" / current["app"] / "main" / "src"
+    if not (source / "auto_amv" / "pipeline" / "model_catalog.json").is_file():
+        return
+    target = work / "models"
+    done = subprocess.run([str(python), "-I", "-B", "-X", "utf8", "-c", MODEL_PROBE, str(home), str(target),
+                           str(source)], capture_output=True, stdin=subprocess.DEVNULL, timeout=600,
+                          encoding="utf-8", errors="replace")
+    assert done.returncode == 0, (done.stdout + done.stderr)[-2000:]
+    shutil.rmtree(target, ignore_errors=True)
+    ok("app downloaded " + (", ".join(line.split(" ", 1)[1] for line in done.stdout.splitlines()
+                                      if line.startswith("fetched ")) or "nothing (no on-demand models)"))
+
+
 def check_window(home: Path, version: str) -> None:
     """Electron must load the window code that ships with the application."""
     current = json.loads((home / "state" / "current.json").read_text())
@@ -428,6 +477,7 @@ def main() -> None:
     os.chmod(exe, 0o755)
     check_rejections(exe, assets, work)
     check_install(exe, assets, work, args.runtime, version, models)
+    check_model_download(exe.parent, work)
 
     s = Session(exe, work / "run.log")
     try:

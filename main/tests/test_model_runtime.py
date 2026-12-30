@@ -2,10 +2,14 @@
 import functools
 import hashlib
 import http.server
+import io
 import json
+import logging
+import ssl
 import subprocess
 import sys
 import threading
+import urllib.error
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -130,6 +134,115 @@ def test_cancelled_download_leaves_nothing(served):
     with pytest.raises(JobCancelled):
         inference.open_model("demo", served.config, check=stop)
     assert not list(served.models.rglob("*.part")) and not inference._download_failures
+
+
+@pytest.fixture
+def remote(monkeypatch, tmp_path):
+    monkeypatch.setenv("AUTO_AMV_MODEL_DOWNLOAD", "true")
+    monkeypatch.setattr(inference, "_download_failures", {})
+    monkeypatch.setattr(inference, "DOWNLOAD_BACKOFF", (0.0, 0.0))
+    data = b"0123456789" * 100
+
+    def fetch(url, check=None):
+        spec = inference.ModelSpec("w.bin", url, hashlib.sha256(data).hexdigest(), len(data))
+        return inference.ensure_model(spec, [tmp_path], lambda: tmp_path, check)
+
+    return SimpleNamespace(data=data, fetch=fetch, folder=tmp_path)
+
+
+def _rejected():
+    return urllib.error.URLError(ssl.SSLCertVerificationError(1, "certificate has expired"))
+
+
+def test_download_prefers_bundled_certificates(remote, monkeypatch, caplog):
+    used = []
+
+    def opener(accept):
+        def urlopen(request, timeout, context=None):
+            kind = "system" if context is None else "bundled"
+            if context is not None:
+                assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+            used.append(kind)
+            if kind != accept:
+                raise _rejected()
+            return io.BytesIO(remote.data)
+        monkeypatch.setattr(inference.urllib.request, "urlopen", urlopen)
+        used.clear()
+
+    opener("bundled")
+    path = remote.fetch("https://example.invalid/w")
+    assert path.read_bytes() == remote.data and used == ["bundled"]
+    path.unlink()
+
+    opener("system")
+    path = remote.fetch("https://example.invalid/w")
+    assert path.read_bytes() == remote.data and used == ["bundled", "system"]
+    path.unlink()
+
+    opener("none")
+    with caplog.at_level(logging.WARNING):
+        assert remote.fetch("https://example.invalid/w") is None
+    assert used == ["bundled", "system"]
+    record = caplog.records[-1]
+    assert "certificate has expired" in record.getMessage() and record.report is True
+
+
+@pytest.fixture
+def flaky(remote):
+    state = SimpleNamespace(ranges=[], resume=True, fail=0)
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            wanted = self.headers.get("Range")
+            state.ranges.append(wanted)
+            if len(state.ranges) <= state.fail:
+                self.send_error(503)
+                return
+            start = int(wanted[6:-1]) if wanted and state.resume else 0
+            body = remote.data[start:]
+            self.send_response(206 if start else 200)
+            if start:
+                self.send_header("Content-Range", f"bytes {start}-{len(remote.data) - 1}/{len(remote.data)}")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            # The first transfer breaks off halfway.
+            self.wfile.write(body[:400] if len(state.ranges) == state.fail + 1 else body)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    state.url = f"http://127.0.0.1:{server.server_port}/w"
+    yield state
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.mark.parametrize("resume", [True, False])
+def test_broken_download_resumes(remote, flaky, resume):
+    flaky.resume, flaky.fail = resume, 1
+    assert remote.fetch(flaky.url).read_bytes() == remote.data
+    assert flaky.ranges == [None, None, "bytes=400-"]
+
+
+def test_offline_download_gives_up_quietly(remote, flaky, caplog):
+    flaky.fail = 99
+    with caplog.at_level(logging.WARNING):
+        assert remote.fetch(flaky.url) is None
+        assert remote.fetch(flaky.url) is None
+    assert len(flaky.ranges) == 3
+    assert "503" in caplog.records[-1].getMessage() and not caplog.records[-1].report
+    assert not list(remote.folder.iterdir())
+
+
+def test_timeout_from_caller_is_not_retried(remote, flaky):
+    def stop():
+        raise TimeoutError("out of time")
+
+    with pytest.raises(TimeoutError, match="out of time"):
+        remote.fetch(flaky.url, stop)
+    assert len(flaky.ranges) == 1 and not inference._download_failures
 
 
 class Session:
