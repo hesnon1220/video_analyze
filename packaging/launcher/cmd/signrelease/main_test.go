@@ -38,6 +38,17 @@ func TestSignAndVerify(t *testing.T) {
 		t.Error("accepted a changed manifest")
 	}
 
+	sealed := filepath.Join(dir, "updates.json")
+	if err := seal(key, manifest, sealed); err != nil {
+		t.Fatal(err)
+	}
+	if body, err := open(pub, sealed); err != nil || string(body) != `{"version":"9.0.0"}` {
+		t.Error("cannot open envelope", err)
+	}
+	if _, err := open(other, sealed); err == nil {
+		t.Error("opened an untrusted envelope")
+	}
+
 	os.WriteFile(filepath.Join(dir, "bad.key"), []byte(header+"\nsecretvalue"), 0o600)
 	if _, err := load(filepath.Join(dir, "bad.key")); err == nil || strings.Contains(err.Error(), "secretvalue") {
 		t.Error("bad key handling", err)

@@ -4,6 +4,8 @@
 //	signrelease pubkey [-key FILE]          print the public half
 //	signrelease sign [-key FILE] FILE       write FILE.sig
 //	signrelease verify -pub KEYS FILE       check FILE.sig
+//	signrelease seal [-key FILE] IN OUT     write IN and its signature as one envelope
+//	signrelease open -pub KEYS FILE         check an envelope and print its content
 //
 // The private key defaults to ~/.autoamv-signing/release.key and is never printed.
 package main
@@ -13,6 +15,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -105,6 +108,37 @@ func sign(key ed25519.PrivateKey, file string) error {
 	return os.WriteFile(file+".sig", []byte(b64.EncodeToString(ed25519.Sign(key, body))+"\n"), 0o644)
 }
 
+// envelope keeps content and signature in one file so both are replaced together.
+type envelope struct {
+	Payload   string `json:"payload"`
+	Signature string `json:"signature"`
+}
+
+func seal(key ed25519.PrivateKey, in, out string) error {
+	body, err := os.ReadFile(in)
+	if err != nil {
+		return err
+	}
+	e, _ := json.Marshal(envelope{b64.EncodeToString(body), b64.EncodeToString(ed25519.Sign(key, body))})
+	return os.WriteFile(out, append(e, '\n'), 0o644)
+}
+
+func open(keys, file string) ([]byte, error) {
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		return nil, err
+	}
+	var e envelope
+	if err := json.Unmarshal(raw, &e); err != nil {
+		return nil, errors.New("envelope is malformed")
+	}
+	body, err := b64.DecodeString(e.Payload)
+	if err != nil {
+		return nil, errors.New("envelope is malformed")
+	}
+	return body, check(keys, body, e.Signature)
+}
+
 func verify(keys, file string) error {
 	body, err := os.ReadFile(file)
 	if err != nil {
@@ -114,7 +148,11 @@ func verify(keys, file string) error {
 	if err != nil {
 		return err
 	}
-	sig, err := b64.DecodeString(string(bytes.TrimSpace(raw)))
+	return check(keys, body, string(raw))
+}
+
+func check(keys string, body []byte, raw string) error {
+	sig, err := b64.DecodeString(string(bytes.TrimSpace([]byte(raw))))
 	if err != nil {
 		return errors.New("signature is malformed")
 	}
@@ -131,7 +169,7 @@ func verify(keys, file string) error {
 }
 
 func run(args []string) error {
-	usage := errors.New("usage: signrelease keygen|pubkey [-key FILE] | sign [-key FILE] FILE | verify -pub KEYS FILE")
+	usage := errors.New("usage: signrelease keygen|pubkey [-key FILE] | sign [-key FILE] FILE | verify -pub KEYS FILE | seal [-key FILE] IN OUT | open -pub KEYS FILE")
 	if len(args) == 0 {
 		return usage
 	}
@@ -141,11 +179,18 @@ func run(args []string) error {
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
 	}
-	want := map[string]int{"keygen": 0, "pubkey": 0, "sign": 1, "verify": 1}
+	want := map[string]int{"keygen": 0, "pubkey": 0, "sign": 1, "verify": 1, "seal": 2, "open": 1}
 	if n, ok := want[args[0]]; !ok || flags.NArg() != n {
 		return usage
 	}
 	switch args[0] {
+	case "open":
+		body, err := open(*pub, flags.Arg(0))
+		if err != nil {
+			return err
+		}
+		_, err = os.Stdout.Write(body)
+		return err
 	case "verify":
 		return verify(*pub, flags.Arg(0))
 	case "keygen":
@@ -166,6 +211,9 @@ func run(args []string) error {
 	if args[0] == "pubkey" {
 		fmt.Println(public(key))
 		return nil
+	}
+	if args[0] == "seal" {
+		return seal(key, flags.Arg(0), flags.Arg(1))
 	}
 	return sign(key, flags.Arg(0))
 }
