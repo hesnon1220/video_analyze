@@ -236,8 +236,15 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 def post(url: str, body: bytes, timeout: float = 10) -> int:
     request = urllib.request.Request(url, data=body, method="POST", headers={
         "Content-Type": "application/json", "User-Agent": f"AutoAMV/{__version__}"})
+    handlers = [_NoRedirect()]
     try:
-        with urllib.request.build_opener(_NoRedirect).open(request, timeout=timeout) as response:
+        import certifi
+        import ssl
+        handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=certifi.where())))
+    except (ImportError, OSError):
+        pass
+    try:
+        with urllib.request.build_opener(*handlers).open(request, timeout=timeout) as response:
             return response.status
     except urllib.error.HTTPError as exc:
         exc.close()
@@ -458,6 +465,17 @@ def setup(settings) -> Reporter:
     install(reporter)
     reporter.start()
     return reporter
+
+
+def retarget(endpoint: str) -> None:
+    """Follow an address the launcher received after startup."""
+    reporter = _current
+    if reporter is None or endpoint == reporter.endpoint or (endpoint and not valid_endpoint(endpoint, True)):
+        return
+    reporter.endpoint = endpoint
+    install(reporter)
+    reporter.start()
+    reporter._wake.set()
 
 
 def was_reported(exc: BaseException) -> bool:
