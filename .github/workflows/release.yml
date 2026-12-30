@@ -1,0 +1,196 @@
+# Builds, signs, checks and publishes the desktop app when a version tag is pushed.
+# Stays off until the repository variable AUTOAMV_CI_RELEASE is "true".
+# Needs the secret AUTOAMV_SIGNING_KEY (content of release.key).
+name: Release desktop app
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: vars.AUTOAMV_CI_RELEASE == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Tag must be on master
+        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/master
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: packaging/launcher/go.mod
+          cache: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Backend tests
+        working-directory: main
+        env:
+          PYTHONPATH: src
+          AUTO_AMV_RECOVER_JOBS: "false"
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q ffmpeg libsndfile1 fonts-noto-cjk
+          python install_requirements.py
+          python -m pytest -q
+      - name: Frontend
+        working-directory: frontend
+        run: npm ci && npm run build -- --outDir ../temp/shared/frontend --emptyOutDir
+      - name: Launcher
+        env:
+          AUTOAMV_RELEASE: ${{ github.ref_name }}
+          AUTOAMV_REPO: ${{ github.repository }}
+        run: sh packaging/build_launcher.sh temp/shared/bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shared
+          path: temp/shared
+          retention-days: 1
+
+  build:
+    needs: prepare
+    timeout-minutes: 40
+    strategy:
+      matrix:
+        include:
+          - {os: ubuntu-22.04, platform: linux-x64, exe: autoamv}
+          - {os: windows-2022, platform: windows-x64, exe: AutoAMV.exe}
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/download-artifact@v4
+        with:
+          name: shared
+          path: temp/shared
+      - run: |
+          chmod +x temp/shared/bin/*
+          python -m pip install -q certifi
+          python -X utf8 packaging/build_release.py --out temp/out --cache temp/cache \
+            --frontend temp/shared/frontend --launcher "temp/shared/bin/${{ matrix.exe }}" \
+            --tag "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ matrix.platform }}
+          path: temp/out
+          retention-days: 1
+
+  sign:
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/download-artifact@v4
+        with:
+          path: temp
+      - env:
+          SIGNING_KEY: ${{ secrets.AUTOAMV_SIGNING_KEY }}
+        run: |
+          chmod +x temp/shared/bin/signrelease
+          key="$RUNNER_TEMP/release.key"
+          trap 'rm -f "$key"' EXIT
+          (umask 077; printf '%s\n' "$SIGNING_KEY" > "$key")
+          python packaging/finalize_release.py temp/build-linux-x64 --merge temp/build-windows-x64 \
+            --signer temp/shared/bin/signrelease --key "$key"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: assets
+          path: temp/build-linux-x64/assets
+          retention-days: 1
+
+  check:
+    needs: sign
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        include:
+          - {os: ubuntu-22.04, exe: autoamv, signer: signrelease}
+          - {os: windows-2022, exe: AutoAMV.exe, signer: signrelease.exe}
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      EXE: ${{ matrix.exe }}
+      SIGNER: ${{ matrix.signer }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: packaging/launcher/go.mod
+          cache: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/download-artifact@v4
+        with:
+          name: assets
+          path: temp/assets
+      - name: Install and start
+        run: python -X utf8 packaging/release_check.py temp/assets temp/accept --skip-upstream
+      - name: Update and roll back with a throwaway key
+        run: |
+          (cd packaging/launcher && go build -o "../../temp/$SIGNER" ./cmd/signrelease)
+          key="$RUNNER_TEMP/test.key"
+          pub="$(temp/$SIGNER keygen -key "$key")"
+          AUTOAMV_PUBLIC_KEYS="$pub" AUTOAMV_REPORT_URL=off sh packaging/build_launcher.sh temp/dev
+          AUTOAMV_PUBLIC_KEYS="$pub" AUTOAMV_REPORT_URL=off AUTOAMV_LAUNCHER_VERSION=99.0.0 \
+            sh packaging/build_launcher.sh temp/dev2
+          python -X utf8 packaging/update_check.py temp/assets temp/update --launcher "temp/dev/$EXE" \
+            --newer-launcher "temp/dev2/$EXE" --signer "temp/$SIGNER" --key "$key" --reuse temp/accept/app/AutoAMV
+
+  publish:
+    needs: check
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/download-artifact@v4
+        with:
+          path: temp
+      - name: Publish the release
+        run: |
+          notes="packaging/release-notes/$GITHUB_REF_NAME.txt"
+          [ -f "$notes" ] || { notes="$RUNNER_TEMP/notes.txt"; echo "$GITHUB_REF_NAME" > "$notes"; }
+          flags=()
+          case "$GITHUB_REF_NAME" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" temp/assets/* --verify-tag --title "$GITHUB_REF_NAME" \
+            --notes-file "$notes" "${flags[@]}"
+      - name: Offer it to installed apps
+        env:
+          SIGNING_KEY: ${{ secrets.AUTOAMV_SIGNING_KEY }}
+        run: |
+          chmod +x temp/shared/bin/signrelease
+          key="$RUNNER_TEMP/release.key"
+          trap 'rm -f "$key"' EXIT
+          (umask 077; printf '%s\n' "$SIGNING_KEY" > "$key")
+          python packaging/update_feed.py add "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --signer temp/shared/bin/signrelease --key "$key" --out "$RUNNER_TEMP/updates.json" --publish
