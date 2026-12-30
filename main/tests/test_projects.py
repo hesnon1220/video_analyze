@@ -580,7 +580,14 @@ def test_analysis_pause_and_continue(env, media, monkeypatch):
     }])
     rendered = []
 
+    shown = []
+
     def fake_render(**kwargs):
+        from auto_amv.pipeline import render_progress
+
+        render_progress.plan(kwargs["work_dir"], {"clips": 1})
+        render_progress.begin("clips", "剪切片段")
+        shown.append(env["store"].get(job_id)["progress"])
         rendered.append(kwargs["plan"])
         Path(kwargs["output_path"]).write_bytes(media["video"])
         return Path(kwargs["output_path"])
@@ -615,6 +622,7 @@ def test_analysis_pause_and_continue(env, media, monkeypatch):
     assert finished["has_plan"] is True
     assert finished["analysis_only"] is False
     assert rendered
+    assert shown == [74]
     assert all(clip["scene_id"] != 0 for clip in rendered[0]["clips"])
 
 

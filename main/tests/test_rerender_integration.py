@@ -166,6 +166,29 @@ def test_worker_llm_uses_saved_settings_and_preserves_manual_edits(env, media, m
     assert len(calls) == 1
 
 
+def test_rerender_shows_progress_while_composing(env, media, monkeypatch):
+    from auto_amv.pipeline import render_progress
+
+    pid, job_id, _, _ = prepare(env, media, monkeypatch)
+    successful = runner_module.render_edit
+    seen = []
+
+    def watched(**kwargs):
+        render_progress.plan(kwargs["work_dir"], {"a": 1, "b": 1})
+        render_progress.begin("a", "剪切片段")
+        seen.append(env["store"].get(job_id))
+        render_progress.begin("b", "編碼成片")
+        seen.append(env["store"].get(job_id))
+        return successful(**kwargs)
+
+    monkeypatch.setattr(runner_module, "render_edit", watched)
+    queue(env, pid, job_id)
+    assert [(job["progress"], job["message"]) for job in seen] == [(10, "剪切片段"), (50, "編碼成片")]
+    assert seen[0]["inputs"]["review_render"] is True
+    done = env["client"].get(f"/api/projects/{pid}").json()["job"]
+    assert done["progress"] == 100 and done["render_only"] is True
+
+
 def test_disabled_llm_is_not_called_on_rerender(env, media, monkeypatch):
     pid, job_id, _, rendered = prepare(env, media, monkeypatch)
     save_overlay(env["settings"], {"llm": {"api_key": "test-key", "director_mode": "rules"}})

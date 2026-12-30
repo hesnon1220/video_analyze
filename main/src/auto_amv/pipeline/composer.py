@@ -14,6 +14,7 @@ from auto_amv.core.portable import bundled_font, replace_file
 from auto_amv.pipeline.fonts import ass_filter
 from auto_amv.core.paths import ensure_within
 from auto_amv.pipeline.lyrics import detect_subtitle_font, write_ass
+from auto_amv.pipeline import render_progress
 from auto_amv.pipeline.probe import MediaProbeError, run_command
 from auto_amv.pipeline.render_profile import audio_encode_args, normalize_render, video_encode_args
 
@@ -94,8 +95,17 @@ def render_edit(
             f"[blurred][front]overlay=(W-w)/2:(H-h)/2,fps={_fps_text(fps)},setsar=1"
         )
     clips = list(plan["clips"])
+    dissolves = any(clip.get("transition") == "dissolve" for clip in clips[1:])
+    # Rough share of the time each pass takes.
+    render_progress.plan(work_dir, {
+        "clips": 12, "transitions": 10 if dissolves else 0, "concat": 10,
+        "card": 10 if end_card_sec > 0 else 0, "deliver": 28,
+        "subtitles": 28 if lyrics and burn else 0, "mux": 2,
+    })
+    render_progress.begin("clips", "剪切片段")
     rendered: list[dict[str, Any]] = []
     for index, clip in enumerate(clips):
+        render_progress.step(index, len(clips))
         source = Path(clip["video_path"])
         if not any(_is_within(source, root) for root in allowed_roots):
             raise ValueError("clip source is outside allowed roots")
@@ -150,6 +160,7 @@ def render_edit(
         total_frames,
     )
     if end_card_sec > 0:
+        render_progress.begin("card", "加入片尾")
         silent_video = _append_end_card(
             silent_video,
             work_dir,
@@ -164,6 +175,7 @@ def render_edit(
             timeout,
         )
         total_frames = _video_frames(silent_video, fps)
+    render_progress.begin("deliver", "編碼成片")
     silent_video = _deliver_video(
         silent_video,
         work_dir / "video_deliver.mp4",
@@ -197,9 +209,10 @@ def render_edit(
 
     if lyrics and burn:
         subtitled = work_dir / "video_sub.mp4"
+        render_progress.begin("subtitles", "壓上字幕")
         try:
             with ass_filter(work_dir) as subtitles:
-                run_command(
+                render_progress.encode(
                     [
                         "ffmpeg",
                         "-y",
@@ -216,7 +229,9 @@ def render_edit(
                         "video_sub.mp4",
                     ],
                     timeout=timeout,
+                    frames=total_frames,
                     cwd=str(work_dir),
+                    run=run_command,
                 )
             video_for_mux = subtitled
         except MediaProbeError as exc:
@@ -224,6 +239,7 @@ def render_edit(
                 raise
             logger.warning("lyrics burn-in failed, continue without subtitles: %s", exc, extra={"report": True})
 
+    render_progress.begin("mux", "合併音樂")
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_duration = total_frames / float(fps)
     mux_audio = _pad_audio_if_needed(audio_path, work_dir, output_duration, end_card_sec, timeout)
@@ -295,6 +311,7 @@ _RENDER_NAMES = {
     "end_card.mkv",
     "concat.txt",
     "audio_padded.wav",
+    render_progress.PROGRESS_FILE,
 }
 
 
@@ -486,6 +503,7 @@ def _assemble_clips(
                 trimmed.append(trimmed_path)
             else:
                 trimmed.append(item["path"])
+        render_progress.begin("concat", "合併片段")
         _concat_clips(trimmed, silent_video, work_dir, fps, video_codec, preset, crf, timeout, total_frames)
         _ensure_frames(silent_video, total_frames, fps, video_codec, preset, crf, timeout, "assembled video")
         return
@@ -503,7 +521,9 @@ def _assemble_clips(
             return int(previous["tail_frames"] + item["head_frames"])
         return 0
 
+    render_progress.begin("transitions", "製作轉場")
     for index, item in enumerate(rendered):
+        render_progress.step(index, len(rendered))
         length = int(item["head_frames"] + item["body_frames"] + item["tail_frames"])
         incoming = overlap_at(index)
         outgoing = overlap_at(index + 1)
@@ -546,6 +566,7 @@ def _assemble_clips(
         _ensure_frames(piece, count, fps, video_codec, preset, crf, timeout, f"assembled clip {index}")
         pieces.append(piece)
 
+    render_progress.begin("concat", "合併片段")
     _concat_clips(pieces, silent_video, work_dir, fps, video_codec, preset, crf, timeout, total_frames)
     _ensure_frames(silent_video, total_frames, fps, video_codec, preset, crf, timeout, "assembled video")
 
@@ -608,7 +629,7 @@ def _concat_clips(
 ) -> None:
     concat_file = work_dir / "concat.txt"
     concat_file.write_text("\n".join(_concat_line(path) for path in clip_paths) + "\n", encoding="utf-8")
-    run_command(
+    render_progress.encode(
         [
             "ffmpeg",
             "-y",
@@ -632,6 +653,8 @@ def _concat_clips(
             str(output_path),
         ],
         timeout=timeout,
+        frames=total_frames,
+        run=run_command,
     )
 
 
@@ -911,7 +934,7 @@ def _deliver_video(
     timeout: int,
     total_frames: int,
 ) -> Path:
-    run_command(
+    render_progress.encode(
         [
             "ffmpeg",
             "-y",
@@ -932,6 +955,8 @@ def _deliver_video(
             str(dest),
         ],
         timeout=timeout,
+        frames=total_frames,
+        run=run_command,
     )
     return dest
 

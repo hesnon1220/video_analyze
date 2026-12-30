@@ -266,7 +266,8 @@ class JobWorker:
                 self.store.update(job_id, status="running", progress=percent, message=message)
 
         try:
-            self.store.update(job_id, status="running", progress=1, message="開始處理", error=None)
+            self.store.update(job_id, status="running", progress=1, message="開始處理", error=None,
+                              render_only=False)
             self._check_space(record, directory, render=record.get("run_mode") != "analyze")
             raw_beats = record["inputs"].get("beats_per_cut")
             beats_per_cut = 0 if raw_beats is None else int(raw_beats)
@@ -493,7 +494,9 @@ class JobWorker:
                 self.store.update(job_id, status="running", progress=percent, message=message)
 
         try:
-            self.store.update(job_id, status="running", progress=1, message="依已保存的素材與畫面切點重新剪切", error=None)
+            # render_only outlives inputs.review_render, so a cancelled render keeps its own steps.
+            self.store.update(job_id, status="running", progress=1, message="依已保存的素材與畫面切點重新剪切", error=None,
+                              render_only=True)
             self._check_space(record, directory)
             config, style = self._job_config(record)
             if record.get("project_id"):

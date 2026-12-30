@@ -30,6 +30,14 @@ const STEPS = [
   { at: 100, label: "完成" },
 ];
 
+// Rendering a saved edit skips analysis. The backend composes between 10 and 90.
+const RENDER_STEPS = [
+  { at: 0, label: "準備剪輯" },
+  { at: 10, label: "合成成片" },
+  { at: 90, label: "檢查成片" },
+  { at: 100, label: "完成" },
+];
+
 function isCancelling(job?: JobRecord | null): boolean {
   return isActiveJob(job) && Boolean(job?.cancel_requested);
 }
@@ -88,6 +96,8 @@ export function ProcessingPage({ project, onChange, onRefresh, go }: WorkflowPro
   }
 
   const analyzed = !isActiveJob(job) && (Boolean(project.analysis_only) || (job?.status as string) === "analyzed");
+  const renderOnly = job?.inputs?.review_render || (job?.render_only && !isActiveJob(job));
+  const steps = renderOnly ? RENDER_STEPS : STEPS;
   return (
     <section className="panel" data-testid="project-processing">
       <h2 className="page-title">自動剪輯</h2>
@@ -107,12 +117,12 @@ export function ProcessingPage({ project, onChange, onRefresh, go }: WorkflowPro
             {jobStatusText(job)}
           </p>
           <ol className="process-steps">
-            {STEPS.map((step) => {
+            {steps.map((step) => {
               const current = job.progress >= step.at;
               const active =
                 isActiveJob(job) &&
                 job.progress >= step.at &&
-                (STEPS.find((item) => item.at > step.at)?.at ?? 101) > job.progress;
+                (steps.find((item) => item.at > step.at)?.at ?? 101) > job.progress;
               return (
                 <li key={step.label} className={active ? "active" : current ? "done" : ""}>
                   {step.label}

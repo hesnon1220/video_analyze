@@ -5,12 +5,14 @@ export type JobRecord = {
   message: string;
   error: string | null;
   cancel_requested?: boolean;
+  render_only?: boolean;
   created_at?: string;
   inputs?: {
     style?: string;
     beats_per_cut?: number;
     use_character?: boolean;
     use_vocals?: boolean;
+    review_render?: boolean;
   };
   result: null | {
     output: string;

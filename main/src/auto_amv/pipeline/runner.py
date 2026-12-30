@@ -10,7 +10,7 @@ from typing import Any, Callable, Optional
 from auto_amv.core.batches import BatchLimits, MediaBatchItem, plan_batches
 from auto_amv.core.resources import apply_thread_limits, plan_resources
 from auto_amv.core.stage_meter import StageMeter
-from auto_amv.pipeline import embeddings, inference
+from auto_amv.pipeline import embeddings, inference, render_progress
 from auto_amv.pipeline.capabilities import cuda_available
 from auto_amv.pipeline.composer import cleanup_render_intermediates, render_edit
 from auto_amv.pipeline.director import direct_edit
@@ -29,6 +29,25 @@ from auto_amv.pipeline.video_analysis import VideoAnalyzer, mark_static as _mark
 
 logger = logging.getLogger(__name__)
 ProgressFn = Callable[[int, str], None]
+# Where composing starts in a full run and in a render of a saved edit. Both end at 90.
+RENDER_START, RERENDER_START, RENDER_END = 74, 10, 90
+
+
+def _render_reporter(progress: Optional[ProgressFn], start: int):
+    """Map the render's own progress onto the job's percentage."""
+    last: list = [None, ""]
+
+    def report(share: float, message: str) -> None:
+        percent = min(RENDER_END - 1, start + int((RENDER_END - start) * share))
+        stage = message.split(" ")[0].split("（")[0]
+        if stage != last[1]:
+            last[1] = stage
+            logger.info("%s (%s%%)", stage, percent)
+        if progress and (percent, message) != last[0]:
+            last[0] = (percent, message)
+            progress(percent, message)
+
+    return render_progress.tracking(report)
 
 
 def _load_completed_videos(path: Path) -> dict[str, dict[str, Any]]:
@@ -471,8 +490,8 @@ class PipelineRunner:
             save_resolved(work_dir.parent, self.config)
             plan = json.loads((work_dir / "edit_decision.json").read_text(encoding="utf-8"))
 
-        report(74, "上字幕與片尾並合成成片")
-        with meter.measure("render"):
+        report(RENDER_START, "上字幕與片尾並合成成片")
+        with meter.measure("render"), _render_reporter(progress, RENDER_START):
             render_edit(
                 plan=plan,
                 audio_path=audio_path,
@@ -560,15 +579,18 @@ class PipelineRunner:
             from auto_amv.pipeline.draft_edit import validation_conflict
 
             raise validation_conflict(exc, plan) from exc
-        render_edit(
-            plan=plan,
-            audio_path=audio_path,
-            work_dir=work_dir / "render",
-            output_path=output_path,
-            config=self.config,
-            allowed_roots=allowed_roots,
-            lyrics=lyrics,
-        )
+        # Continuing after analysis has already used the first part of the scale.
+        continued = bool((self.config.get("runtime") or {}).get("continue_project"))
+        with _render_reporter(progress, RENDER_START if continued else RERENDER_START):
+            render_edit(
+                plan=plan,
+                audio_path=audio_path,
+                work_dir=work_dir / "render",
+                output_path=output_path,
+                config=self.config,
+                allowed_roots=allowed_roots,
+                lyrics=lyrics,
+            )
         sidecar = output_path.with_suffix(".ass")
         rendered_ass = work_dir / "render" / "lyrics.ass"
         if rendered_ass.exists():

@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from auto_amv.core.portable import open_process, run_process
 
@@ -16,12 +16,14 @@ def run_command(
     args: list[str],
     timeout: int,
     cwd: Optional[str] = None,
+    poll: Optional[Callable[[], None]] = None,
 ) -> subprocess.CompletedProcess[str]:
+    """`poll` runs about twice a second while the command is still working."""
     from auto_amv.core.cancellation import check_cancelled, interruptible
 
     check_cancelled()
-    if interruptible():
-        return _run_cancellable(args, timeout, cwd)
+    if poll is not None or interruptible():
+        return _run_cancellable(args, timeout, cwd, poll)
     try:
         completed = run_process(
             args,
@@ -46,6 +48,7 @@ def _run_cancellable(
     args: list[str],
     timeout: int,
     cwd: Optional[str] = None,
+    poll: Optional[Callable[[], None]] = None,
 ) -> subprocess.CompletedProcess[str]:
     import time
 
@@ -73,7 +76,8 @@ def _run_cancellable(
                 stdout, stderr = process.communicate(timeout=min(0.5, remaining))
                 break
             except subprocess.TimeoutExpired:
-                continue
+                if poll is not None:
+                    poll()
     except BaseException:
         if process.poll() is None:
             process.kill()
