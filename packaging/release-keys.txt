@@ -1,0 +1,4 @@
+# Public Ed25519 keys trusted by release launchers. Never put private keys here.
+# release key, then backup key
+M1d+NNH1rxyi2jmVGswKD007jEDMDy86J0s+S+jfVCk=
+zXMTBK/aJH0vtvKWDwTlP/qYIZn3J46cayzJ3BcJVcE=
