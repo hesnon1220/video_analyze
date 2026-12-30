@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"math/bits"
@@ -353,3 +354,32 @@ func pythonPath(rt string) string { return filepath.Join(rt, "python.exe") }
 func diskAt(dir string) DiskInfo { return windowsDisk(dir) }
 
 func hideWindow(cmd *exec.Cmd) { prepareChild(cmd) }
+
+// handoff starts the launcher now at exe. With wait it stays until that one ends,
+// so a caller reading this process's output keeps its pipe.
+func handoff(exe, nonce string, wait bool) (int, error) {
+	cmd := exec.Command(exe, os.Args[1:]...)
+	cmd.Env = append(os.Environ(), handoffEnv+"="+nonce)
+	if validHandle(os.Stdout) {
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		if validHandle(os.Stdin) {
+			cmd.Stdin = os.Stdin
+		}
+	}
+	allowFocus()
+	if err := cmd.Start(); err != nil {
+		return 1, err
+	}
+	if !wait {
+		cmd.Process.Release()
+		return 0, nil
+	}
+	g := adopt(cmd)
+	defer g.kill()
+	err := cmd.Wait()
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		return exit.ExitCode(), nil
+	}
+	return 0, err
+}

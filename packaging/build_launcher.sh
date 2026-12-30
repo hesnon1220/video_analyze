@@ -3,13 +3,15 @@
 # sh packaging/build_launcher.sh <output dir>
 #
 # AUTOAMV_RELEASE=v4.0.0 builds the launcher published with that GitHub release: downloads come
-# from the release, public keys from release-keys.txt, error reports are off unless
-# AUTOAMV_REPORT_URL is set, and development options are left out.
+# from the release, updates from its siblings, public keys from release-keys.txt, and
+# development options are left out. The signed update list (update_feed.py) supplies the
+# error report address; without one, reports are off unless AUTOAMV_REPORT_URL is set.
 # It also builds the signrelease tool.
 #
 # Development builds: AUTOAMV_SOURCE (download URL) and AUTOAMV_PUBLIC_KEYS (comma-separated
 # base64 Ed25519 keys). AUTOAMV_REPORT_URL receives error reports. Defaults to
-# $AUTOAMV_SOURCE/errors; "off" disables it.
+# $AUTOAMV_SOURCE/errors; "off" disables it. AUTOAMV_LAUNCHER_VERSION pretends to be another
+# launcher version, to test launcher self-updates.
 set -e
 out="${1:?usage: build_launcher.sh <output dir>}"
 mkdir -p "$out"
@@ -35,6 +37,10 @@ if [ -n "${AUTOAMV_RELEASE:-}" ]; then
   tags="-tags release"
 fi
 flags="-s -w -X main.defaultSource=$source -X main.publicKeys=$keys -X main.reportURL=$report"
+if [ -n "${AUTOAMV_LAUNCHER_VERSION:-}" ]; then
+  [ -z "$tags" ] || fail "AUTOAMV_LAUNCHER_VERSION is only for development builds"
+  flags="$flags -X main.version=$AUTOAMV_LAUNCHER_VERSION"
+fi
 go vet ./...
 GOOS=windows go vet ./...
 go test ./...

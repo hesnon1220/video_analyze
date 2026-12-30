@@ -315,3 +315,8 @@ func pythonPath(rt string) string { return filepath.Join(rt, "bin", "python3") }
 func diskAt(dir string) DiskInfo { return linuxDisk(dir) }
 
 func hideWindow(cmd *exec.Cmd) {}
+
+// handoff replaces this process with the launcher now at exe.
+func handoff(exe, nonce string, wait bool) (int, error) {
+	return 1, syscall.Exec(exe, append([]string{exe}, os.Args[1:]...), append(os.Environ(), handoffEnv+"="+nonce))
+}

@@ -25,10 +25,15 @@ import (
 )
 
 type Manifest struct {
-	Version     string      `json:"version"`
-	Channel     string      `json:"channel"`
-	MinLauncher string      `json:"min_launcher"`
-	Components  []Component `json:"components"`
+	Version     string `json:"version"`
+	Channel     string `json:"channel"`
+	MinLauncher string `json:"min_launcher"`
+	PublishedAt string `json:"published_at,omitempty"`
+	DataSchema  int    `json:"data_schema,omitempty"`
+	Notes       string `json:"notes,omitempty"`
+	// Kept apart from Components so that older launchers ignore it.
+	Launchers  map[string]LauncherFile `json:"launchers,omitempty"`
+	Components []Component             `json:"components"`
 }
 
 type Component struct {
@@ -73,8 +78,12 @@ func (m *Manifest) find(name string) (Component, bool) {
 	return Component{}, false
 }
 
+func (m *Manifest) needsNewerLauncher() bool {
+	return m.MinLauncher != "" && !versionAtLeast(version, m.MinLauncher)
+}
+
 func (m *Manifest) validate() error {
-	if m.MinLauncher != "" && !versionAtLeast(version, m.MinLauncher) {
+	if m.needsNewerLauncher() {
 		return fmt.Errorf("這個啟動程式太舊，請重新下載 %s 以上的版本", m.MinLauncher)
 	}
 	for _, c := range m.Components {
@@ -209,12 +218,34 @@ func (s *Source) small(ctx context.Context, name string) ([]byte, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("下載來源回應錯誤（%d）", resp.StatusCode)
+		return nil, statusError(resp.StatusCode)
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 }
 
+type statusError int
+
+func (e statusError) Error() string { return fmt.Sprintf("下載來源回應錯誤（%d）", int(e)) }
+
+func (s *Source) trusted(body []byte, signature string) bool {
+	sig, _ := base64.StdEncoding.DecodeString(strings.TrimSpace(signature))
+	valid := false
+	for _, k := range s.keys {
+		valid = valid || ed25519.Verify(k, body, sig)
+	}
+	return valid
+}
+
 func (s *Source) manifest(ctx context.Context) (*Manifest, error) {
+	m, err := s.signedManifest(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return m, m.validate()
+}
+
+// signedManifest verifies the signature but leaves validation to the caller.
+func (s *Source) signedManifest(ctx context.Context) (*Manifest, error) {
 	body, err := s.small(ctx, "manifest.json")
 	if err != nil {
 		return nil, err
@@ -224,12 +255,7 @@ func (s *Source) manifest(ctx context.Context) (*Manifest, error) {
 		if err != nil {
 			return nil, err
 		}
-		sig, _ := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
-		valid := false
-		for _, k := range s.keys {
-			valid = valid || ed25519.Verify(k, body, sig)
-		}
-		if !valid {
+		if !s.trusted(body, string(raw)) {
 			return nil, errors.New("元件清單的簽章不正確，已停止下載")
 		}
 	}
@@ -237,7 +263,7 @@ func (s *Source) manifest(ctx context.Context) (*Manifest, error) {
 	if err := json.Unmarshal(body, &m); err != nil {
 		return nil, errors.New("無法讀取元件清單")
 	}
-	return &m, m.validate()
+	return &m, nil
 }
 
 type permanent struct{ error }
@@ -549,9 +575,7 @@ func pending(home, models string, list []Component) []Component {
 	return out
 }
 
-func install(ctx context.Context, s *Source, home, models string, list []Component, ui *UI) error {
-	root := storageRoot(home)
-	updates := filepath.Join(root, "updates")
+func currentOf(list []Component) Current {
 	var cur Current
 	for _, c := range list {
 		switch c.Name {
@@ -562,6 +586,41 @@ func install(ctx context.Context, s *Source, home, models string, list []Compone
 		case runtimeCPU, runtimeCUDA:
 			cur.Runtime = c.ID
 		}
+	}
+	return cur
+}
+
+// stage downloads and unpacks one component into staging.
+func (s *Source) stage(ctx context.Context, c Component, cache, staging, python string, progress func(int64), ui *UI) error {
+	var err error
+	if len(c.Downloads) > 0 {
+		if err = s.assemble(ctx, c, cache, staging, python, progress, ui); err != nil {
+			return err
+		}
+	} else {
+		var archive *joined
+		if archive, err = s.download(ctx, c, cache, progress); err != nil {
+			return err
+		}
+		ui.progress("解開" + componentLabel(c.Name))
+		os.RemoveAll(staging)
+		err = unpack(ctx, archive, archive.total, staging, c.InstalledSize)
+		archive.Close()
+	}
+	if err == nil {
+		err = os.WriteFile(filepath.Join(staging, ".installed"), []byte(c.SHA256), 0o644)
+	}
+	if err != nil {
+		os.RemoveAll(staging)
+	}
+	return err
+}
+
+func install(ctx context.Context, s *Source, home, models string, list []Component, ui *UI) error {
+	root := storageRoot(home)
+	updates := filepath.Join(root, "updates")
+	cur := currentOf(list)
+	for _, c := range list {
 		dir := componentDir(root, models, c)
 		if installed(dir, c) {
 			continue
@@ -576,27 +635,8 @@ func install(ctx context.Context, s *Source, home, models string, list []Compone
 			}
 		}
 		staging := dir + ".staging"
-		var err error
-		if len(c.Downloads) > 0 {
-			python := pythonPath(filepath.Join(root, "components", "runtime", cur.Runtime))
-			if err = s.assemble(ctx, c, cache, staging, python, progress, ui); err != nil {
-				return err
-			}
-		} else {
-			var archive *joined
-			if archive, err = s.download(ctx, c, cache, progress); err != nil {
-				return err
-			}
-			ui.progress("解開" + label)
-			os.RemoveAll(staging)
-			err = unpack(ctx, archive, archive.total, staging, c.InstalledSize)
-			archive.Close()
-		}
-		if err == nil {
-			err = os.WriteFile(filepath.Join(staging, ".installed"), []byte(c.SHA256), 0o644)
-		}
-		if err != nil {
-			os.RemoveAll(staging)
+		python := pythonPath(filepath.Join(root, "components", "runtime", cur.Runtime))
+		if err := s.stage(ctx, c, cache, staging, python, progress, ui); err != nil {
 			return err
 		}
 		if c.Name == "models" {
@@ -636,6 +676,10 @@ func mergeInto(from, to string) error {
 	entries, err := os.ReadDir(from)
 	if err != nil {
 		return err
+	}
+	// The marker goes last, so an interrupted merge is not taken for a finished one.
+	if len(entries) > 0 && entries[0].Name() == ".installed" {
+		entries = append(entries[1:], entries[0])
 	}
 	for _, e := range entries {
 		src, dst := filepath.Join(from, e.Name()), filepath.Join(to, e.Name())

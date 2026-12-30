@@ -17,7 +17,8 @@ import (
 	"time"
 )
 
-const version = "1.3.0"
+// A variable only so that update tests can build an older launcher.
+var version = "1.4.0"
 
 // restartCode tells the launcher that the backend wants to be started again.
 const restartCode = 75
@@ -127,12 +128,19 @@ func run(ui *UI) (int, error) {
 	pick := flags.Bool("pick-folder", false, "")
 	probe := flags.String("probe-storage", "", "")
 	reportTo := flags.String("report-url", "", "")
+	showVersion := flags.Bool("version", false, "顯示啟動程式版本")
 	if err := flags.Parse(os.Args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0, nil
 		}
 		return 2, err
 	}
+	if *showVersion {
+		fmt.Println(version)
+		return 0, nil
+	}
+	handed := os.Getenv(handoffEnv)
+	os.Unsetenv(handoffEnv)
 	ui.yes, ui.quiet = *yes, *headless || *check || dev.selftest != ""
 	if err := checkSource(*source); err != nil {
 		return 2, err
@@ -209,16 +217,54 @@ func run(ui *UI) (int, error) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	reports := newReporter(home, reportEndpoint(reportURL, defaultSource, *reportTo))
-	ui.reports = reports.enabled()
-	if reports != nil {
-		reports.hw = hw
+	builtin := reportEndpoint(reportURL, defaultSource, *reportTo)
+	endpoint := builtin
+	releases := feedRoot(*source)
+	var feed *Feed
+	if releases != nil {
+		feed = cachedFeed(releases, home)
+		endpoint = feedEndpoint(feed, releases, builtin, *reportTo)
 	}
+	reporterFor := func(url string) *reporter {
+		r := newReporter(home, url)
+		if r != nil {
+			r.hw = hw
+		}
+		return r
+	}
+	reports := reporterFor(endpoint)
+	ui.reports = reports.enabled()
 	if err := recoverMove(home); err != nil {
 		reports.failure("StorageError", "recover move", err, Current{})
 		return 1, err
 	}
-	if *storage != "" {
+	trial, err := recoverUpdate(home, exe, handed)
+	if err != nil {
+		reports.failure("UpdateError", "recover update", err, Current{})
+		return 1, err
+	}
+	// pass gives way to the launcher that was just put in place.
+	pass := func(j *updateJournal) (int, error) {
+		ui.hideProgress()
+		lock.Close()
+		code, err := handoff(exe, j.Handoff, *headless)
+		if err == nil {
+			return code, nil
+		}
+		if j.Kind == "launcher" {
+			s := loadUpdates(home)
+			s.Skipped, s.Wanted = s.Wanted, ""
+			s.note("failed", "新的啟動程式無法執行，繼續使用原本的版本。")
+			s.save(home)
+			if rerr := restoreLauncher(home, exe); rerr != nil {
+				return 1, rerr
+			}
+		} else if rerr := undoUpdate(home, exe, j, "的啟動程式無法執行", false); rerr != nil {
+			return 1, rerr
+		}
+		return 1, errors.New("新的啟動程式無法執行，已還原原本的版本。請重新開啟自動剪歌姬。")
+	}
+	if *storage != "" && trial == nil {
 		target, err := chooseStorage(home, absolute(*storage))
 		if err != nil {
 			return 1, err
@@ -233,10 +279,10 @@ func run(ui *UI) (int, error) {
 	}
 
 	for {
-		applyRequest(ctx, home, ui)
-		if reports != nil {
-			reports = newReporter(home, reports.url)
+		if trial == nil {
+			applyRequest(ctx, home, ui)
 		}
+		reports = reporterFor(endpoint)
 		if err := recoverMove(home); err != nil {
 			return 1, err
 		}
@@ -274,6 +320,17 @@ func run(ui *UI) (int, error) {
 					reports.failure("ManifestError", "manifest", err, Current{})
 				}
 				return 1, err
+			}
+			if releases != nil {
+				quick, cancel := context.WithTimeout(ctx, 8*time.Second)
+				if f, err := fetchFeed(quick, releases, home); err == nil {
+					feed = f
+					endpoint = feedEndpoint(feed, releases, builtin, *reportTo)
+					reports = reporterFor(endpoint)
+					ui.reports = reports.enabled()
+					src, m = newestForInstall(quick, releases, feed, src, m)
+				}
+				cancel()
 			}
 			report.Hardware.Network = "ok"
 			want := a.Runtime
@@ -326,9 +383,22 @@ func run(ui *UI) (int, error) {
 			if cur, ok = ready(home); !ok {
 				return 1, errors.New("安裝後找不到程式元件")
 			}
+			if releases != nil {
+				recordInstall(home, m, cur)
+			}
 		} else {
 			if a.Level == levelBlock {
 				return 1, errors.New("這台電腦目前無法執行自動剪歌姬。\n\n" + summary(hw, a))
+			}
+			if releases != nil && trial == nil {
+				if trial, err = nextUpdate(home, exe, cur); err != nil {
+					reports.failure("UpdateError", "apply update", err, cur)
+					return 1, err
+				}
+				if trial != nil && trial.Handoff != "" {
+					return pass(trial)
+				}
+				cur, _ = ready(home)
 			}
 			if !report.Seen && a.Level == levelWarn && !ui.quiet && !ui.yes && ui.hasDialog() {
 				ui.dialog(summary(hw, a)+"\n程式會依這台電腦的狀況自動調整運算量。", false)
@@ -358,7 +428,61 @@ func run(ui *UI) (int, error) {
 			args = append(args, "--report-url", reports.url)
 		}
 		data := location(home, "userdata")
-		code, err := supervise(ctx, ui, home, data, cur, args, *headless)
+		sess := &session{send: make(chan string, 4)}
+		seen := endpoint
+		if releases != nil && supportsUpdates(home, cur) {
+			args = append(args, "--updates")
+			up := newUpdater(home, releases, cur)
+			up.onFeed = func(f *Feed) {
+				if next := feedEndpoint(f, releases, builtin, *reportTo); next != seen {
+					seen = next
+					sess.tell("report " + next)
+				}
+			}
+			active, running := reports, cur
+			up.onFail = func(where string, err error) { active.failure("UpdateError", where, err, running) }
+			sess.updater = up
+			if j := trial; j != nil {
+				args = append(args, "--trial")
+				sess.trial = func(url string) error {
+					if err := checkHealth(url, j.To.App); err != nil {
+						return err
+					}
+					if err := commitUpdate(home, j); err != nil {
+						return err
+					}
+					up.start(ctx)
+					return nil
+				}
+			} else {
+				up.start(ctx)
+			}
+		}
+		code, err := supervise(ctx, ui, home, data, cur, args, *headless, sess)
+		if sess.updater != nil {
+			sess.updater.stop()
+			endpoint = seen
+			reports = reporterFor(endpoint)
+		}
+		j := trial
+		trial = nil
+		if j != nil && !sess.passed {
+			if ctx.Err() != nil || (err == nil && code == 0) {
+				// Stopped by the user before the check finished.
+				return 0, undoUpdate(home, exe, j, "", true)
+			}
+			logPath := filepath.Join(data, "logs", "launcher.log")
+			reports.crash(code, logPath, cur)
+			os.Rename(logPath, filepath.Join(data, "logs", "update-failed.log"))
+			ui.say(fmt.Sprintf("%s 無法啟動，回到 %s", j.To.App, j.From.App))
+			if err := undoUpdate(home, exe, j, "無法啟動", false); err != nil {
+				return 1, err
+			}
+			if j.Swapped {
+				return pass(&updateJournal{Kind: "restored", Handoff: nonce()})
+			}
+			continue
+		}
 		if err != nil {
 			reports.crash(code, filepath.Join(data, "logs", "launcher.log"), cur)
 			return 1, err

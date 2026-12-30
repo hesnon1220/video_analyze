@@ -14,7 +14,30 @@ import (
 	"time"
 )
 
-func supervise(ctx context.Context, ui *UI, home, data string, cur Current, args []string, headless bool) (int, error) {
+// controlPrefix marks lines meant for the launcher.
+const controlPrefix = "@autoamv "
+
+var trialTimeout = 5 * time.Minute
+
+// session connects a running backend to the updater.
+type session struct {
+	updater *Updater
+	// trial is set on the first start after switching versions.
+	trial func(url string) error
+	// send carries lines to the backend.
+	send chan string
+	// passed reports whether the trial succeeded.
+	passed bool
+}
+
+func (s *session) tell(line string) {
+	select {
+	case s.send <- line:
+	default:
+	}
+}
+
+func supervise(ctx context.Context, ui *UI, home, data string, cur Current, args []string, headless bool, sess *session) (int, error) {
 	// The parent-death signal on Linux belongs to the thread that started the child.
 	runtime.LockOSThread()
 
@@ -58,9 +81,19 @@ func supervise(ctx context.Context, ui *UI, home, data string, cur Current, args
 	defer g.kill()
 
 	done := make(chan error, 1)
+	readyAt := make(chan string, 1)
 	go func() {
 		lines := bufio.NewScanner(out)
 		for lines.Scan() {
+			if msg, ok := strings.CutPrefix(lines.Text(), controlPrefix); ok {
+				if url, ok := strings.CutPrefix(msg, "ready "); ok {
+					select {
+					case readyAt <- url:
+					default:
+					}
+				}
+				continue
+			}
 			if headless {
 				fmt.Println(lines.Text())
 			}
@@ -72,8 +105,37 @@ func supervise(ctx context.Context, ui *UI, home, data string, cur Current, args
 	focus := filepath.Join(home, "state", "focus.request")
 	tick := time.NewTicker(400 * time.Millisecond)
 	defer tick.Stop()
+	var deadline <-chan time.Time
+	if sess.trial != nil {
+		deadline = time.After(trialTimeout)
+	}
+	abort := func(err error) (int, error) {
+		control.Close()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			cmd.Process.Kill()
+			g.kill()
+			<-done
+		}
+		return 1, err
+	}
 	for {
 		select {
+		case url := <-readyAt:
+			if sess.trial == nil || sess.passed {
+				continue
+			}
+			if err := sess.trial(url); err != nil {
+				fmt.Fprintln(logFile, err)
+				return abort(err)
+			}
+			sess.passed, deadline = true, nil
+			io.WriteString(control, "commit\n")
+		case <-deadline:
+			return abort(errors.New("新版本啟動逾時"))
+		case line := <-sess.send:
+			io.WriteString(control, line+"\n")
 		case <-ctx.Done():
 			control.Close()
 			select {
@@ -85,6 +147,9 @@ func supervise(ctx context.Context, ui *UI, home, data string, cur Current, args
 		case <-tick.C:
 			if os.Remove(focus) == nil {
 				io.WriteString(control, "focus\n")
+			}
+			if sess.updater != nil {
+				sess.updater.poll()
 			}
 		case err := <-done:
 			var exit *exec.ExitError
