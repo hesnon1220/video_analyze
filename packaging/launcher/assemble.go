@@ -27,7 +27,7 @@ type Download struct {
 	URL     string   `json:"url"`
 	SHA256  string   `json:"sha256"`
 	Size    int64    `json:"size"`
-	Format  string   `json:"format"` // file, zip, wheel, targz, tarxz
+	Format  string   `json:"format"` // file, zip, wheel, targz, tarxz, vcredist
 	Dest    string   `json:"dest,omitempty"`
 	Strip   int      `json:"strip,omitempty"`
 	Include []string `json:"include,omitempty"`
@@ -49,6 +49,10 @@ func (d Download) valid() bool {
 	}
 	switch d.Format {
 	case "file", "zip", "wheel", "targz", "tarxz":
+	case "vcredist":
+		if !validVCRedist(d) {
+			return false
+		}
 	default:
 		return false
 	}
@@ -304,6 +308,8 @@ func (a *assembler) add(d Download, file, python string) error {
 	switch d.Format {
 	case "zip", "wheel":
 		return a.unzip(d, file)
+	case "vcredist":
+		return a.vcredist(d, file)
 	case "tarxz":
 		// Go has no xz decoder; the runtime installed earlier supplies one.
 		cmd := helper(a.ctx, python, "-c",

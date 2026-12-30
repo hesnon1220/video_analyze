@@ -59,4 +59,4 @@ Docker 版與桌面線上版由使用者端從上游下載，桌面離線完整�
 - Python 套件：各自的授權在 `components/runtime/` 下的 `*.dist-info`。
 - Noto Sans CJK（Sans2.004）、Noto Serif CJK（Serif2.003）：SIL OFL 1.1，見 [Noto-CJK-OFL.txt](Noto-CJK-OFL.txt)。
 - Outfit：SIL OFL 1.1，見 [Outfit-OFL.txt](Outfit-OFL.txt)。
-- Windows 的 Visual C++ 執行階段 DLL：原型取自建置機，正式發佈前改用可再散佈套件中的檔案。
+- Windows 的 Visual C++ 執行階段 DLL（14.52.37025）：取自 Microsoft 官方的 `VC_redist.x64.exe`，授權條款見 https://aka.ms/VCRedistLicense 。線上版由使用者端向 Microsoft 下載，只解開需要的 DLL，發佈來源不提供這些檔案。離線完整包會包含這些 DLL，對外散佈前須確認再散佈資格。
