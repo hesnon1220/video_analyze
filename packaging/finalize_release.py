@@ -33,6 +33,8 @@ def hosted_files(manifest: dict) -> dict[str, tuple[str, int]]:
                 found[d["url"]] = (d["sha256"], d["size"])
             elif not d["url"].startswith("https://"):
                 raise SystemExit(f"insecure download: {d['url']}")
+    for entry in (manifest.get("launchers") or {}).values():
+        found[entry["file"]] = (entry["sha256"], entry["size"])
     return found
 
 
@@ -42,6 +44,8 @@ def check(out: Path, platforms: list[str]) -> list[Path]:
     have = {c["platform"] for c in manifest["components"]} - {"any"}
     if have != set(platforms):
         raise SystemExit(f"manifest covers {sorted(have)}, expected {sorted(platforms)}")
+    if set(manifest.get("launchers") or {}) != have:
+        raise SystemExit("every platform needs a launcher in the manifest")
     files = [server / "manifest.json"]
     for name, (digest, size) in sorted(hosted_files(manifest).items()):
         path = server / name
@@ -58,14 +62,38 @@ def check(out: Path, platforms: list[str]) -> list[Path]:
     return files
 
 
+def merge(out: Path, other: Path) -> None:
+    """Add the platforms built separately in <other> to <out>."""
+    mine, theirs = (json.loads((d / "server" / "manifest.json").read_text(encoding="utf-8")) for d in (out, other))
+    for field in ("version", "commit", "min_launcher", "data_schema", "notes"):
+        if mine.get(field) != theirs.get(field):
+            raise SystemExit(f"{other} differs in {field}")
+    have = {c["platform"] for c in mine["components"]}
+    added = [c for c in theirs["components"] if c["platform"] not in have]
+    shared = [[c for c in m["components"] if c["platform"] == "any"] for m in (mine, theirs)]
+    if shared[0] != shared[1]:
+        raise SystemExit(f"{other} has different shared components")
+    launchers = {k: v for k, v in theirs.get("launchers", {}).items() if k not in have}
+    for name in hosted_files({"components": added, "launchers": launchers}):
+        shutil.copyfile(other / "server" / name, out / "server" / name)
+    for platform in launchers:
+        shutil.copyfile(other / "download" / DOWNLOADS[platform], out / "download" / DOWNLOADS[platform])
+    mine["components"] += added
+    mine["launchers"] = {**mine.get("launchers", {}), **launchers}
+    (out / "server" / "manifest.json").write_bytes(json.dumps(mine, indent=1, ensure_ascii=False).encode())
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("out", type=Path)
+    parser.add_argument("--merge", type=Path, nargs="*", default=[], help="builds of other platforms to add")
     parser.add_argument("--signer", type=Path, required=True)
     parser.add_argument("--key", type=Path, help="private key; defaults to ~/.autoamv-signing/release.key")
     parser.add_argument("--platforms", nargs="+", choices=sorted(DOWNLOADS), default=sorted(DOWNLOADS))
     args = parser.parse_args()
     out = args.out.resolve()
+    for other in args.merge:
+        merge(out, other.resolve())
     files = check(out, args.platforms)
 
     manifest = out / "server" / "manifest.json"

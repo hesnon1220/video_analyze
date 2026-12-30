@@ -6,6 +6,7 @@ Run it on the target platform. <out>/download holds what users receive. <out>/se
 the release host serves: the application, a few small files and manifest.json. Python, packages,
 FFmpeg, Electron, fonts and models are fetched by the launcher from their publishers.
 Files in <out>/server sit side by side because GitHub release assets cannot have folders.
+Python packages come from packaging/locks, so rebuilding keeps the same runtime.
 """
 from __future__ import annotations
 
@@ -31,7 +32,10 @@ import build_prototype as proto  # noqa: E402
 from pack_components import pack  # noqa: E402
 
 PLATFORM = "windows-x64" if proto.WINDOWS else "linux-x64"
-MIN_LAUNCHER = "1.3.0"
+MIN_LAUNCHER = "1.4.0"
+LOCKS = proto.HERE / "locks"
+NOTES = proto.HERE / "release-notes"
+MAX_NOTES = 4000
 TAG = re.compile(r"v(\d+\.\d+\.\d+(?:-([0-9A-Za-z]+)(?:\.[0-9A-Za-z]+)*)?)")
 REPO_SLUG = "hesnon1220/video_analyze"
 NOTO = "https://raw.githubusercontent.com/notofonts/noto-cjk/"
@@ -146,21 +150,6 @@ def upstream(cache: Path, kind: str, **extra) -> tuple[dict, int]:
     return {"url": url, "sha256": digest, "size": archive.stat().st_size, "format": form, **extra}, unpacked(archive)
 
 
-def hosted(server: Path, name: str, content: dict[str, bytes]) -> tuple[dict, int]:
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as z:
-        for path in sorted(content):
-            info = zipfile.ZipInfo(path, (2026, 1, 1, 0, 0, 0))
-            info.compress_type = zipfile.ZIP_DEFLATED
-            info.external_attr = 0o644 << 16
-            z.writestr(info, content[path])
-    body = buffer.getvalue()
-    digest = hashlib.sha256(body).hexdigest()
-    rel = f"{PLATFORM}-{name}-{digest[:12]}.zip"
-    (server / rel).write_bytes(body)
-    return {"url": rel, "sha256": digest, "size": len(body), "format": "zip"}, sum(map(len, content.values()))
-
-
 def component(name: str, prefix: str, items: list[tuple[dict, int]], platform: str = PLATFORM, **extra) -> dict:
     downloads = [d for d, _ in items]
     identity = hashlib.sha256(json.dumps([downloads, extra], sort_keys=True).encode()).hexdigest()
@@ -187,15 +176,36 @@ def resolve_wheels(python: Path, main: Path, gpu: bool, work: Path) -> list[tupl
     return sorted(found.items())
 
 
-def runtime_component(kind, python, main, cache, work, known) -> dict:
-    items = [upstream(cache, "python")]
-    items[0][0]["strip"] = 1
+def lock_path(kind: str) -> Path:
+    return LOCKS / f"{PLATFORM}-{kind}.json"
+
+
+def locked_wheels(kind, python, main, work, known, relock=False) -> list[dict]:
+    """The tested set of wheels. Upstream releases must not silently change what users download."""
+    path, wanted = lock_path(kind), proto.requirements(main, kind == "cuda")
+    if not relock:
+        if not path.is_file():
+            raise SystemExit(f"{path} is missing; run with --relock")
+        lock = json.loads(path.read_text(encoding="utf-8"))
+        if lock["python"] != proto.PY_VER or lock["requirements"] != wanted:
+            raise SystemExit(f"requirements changed since {path.name} was written; run with --relock")
+        return lock["wheels"]
     wheels = resolve_wheels(python, main, kind == "cuda", work)
     print(f"measuring {len(wheels)} wheels for {kind}", flush=True)
     with ThreadPoolExecutor(6) as pool:
-        list(pool.map(lambda w: measure_wheel(*w, known), wheels))
-    for url, digest in wheels:
-        size, installed = measure_wheel(url, digest, known)
+        sizes = list(pool.map(lambda w: measure_wheel(*w, known), wheels))
+    found = [{"url": url, "sha256": digest, "size": size, "installed_size": installed}
+             for (url, digest), (size, installed) in zip(wheels, sizes)]
+    proto.write(path, json.dumps({"python": proto.PY_VER, "requirements": wanted, "wheels": found}, indent=1) + "\n")
+    print("wrote", path)
+    return found
+
+
+def runtime_component(kind, python, main, cache, work, known, relock=False) -> dict:
+    items = [upstream(cache, "python")]
+    items[0][0]["strip"] = 1
+    for wheel in locked_wheels(kind, python, main, work, known, relock):
+        url, digest, size, installed = (wheel[k] for k in ("url", "sha256", "size", "installed_size"))
         entry = {"url": url, "sha256": digest, "size": size, "format": "wheel"}
         if "onnxruntime" in url:
             # TensorRT is never used and would look for libraries on the host.
@@ -211,6 +221,7 @@ def runtime_component(kind, python, main, cache, work, known) -> dict:
 
 
 def shell_code(dev: bool) -> dict[str, bytes]:
+    """Window code ships with the application, so changing it does not replace Electron."""
     code = {}
     for p in (proto.HERE / "shell").iterdir():
         text = p.read_text(encoding="utf-8")
@@ -218,18 +229,17 @@ def shell_code(dev: bool) -> dict[str, bytes]:
             text = re.sub(r"[ \t]*// <dev-only>.*?// </dev-only>\n", "", text, flags=re.S)
             if "selftest" in text:
                 raise SystemExit(f"development code left in {p.name}")
-        code[f"shell/resources/app/{p.name}"] = text.encode()
+        code[f"shell/{p.name}"] = text.encode()
     return code
 
 
-def tools_component(cache: Path, server: Path, dev: bool = False) -> dict:
+def tools_component(cache: Path) -> dict:
     keep = ["bin/", "LICENSE.txt"] if proto.WINDOWS else ["bin/", "lib/", "LICENSE.txt"]
     ffmpeg = upstream(cache, "ffmpeg", dest="ffmpeg", strip=1, include=keep,
                       exclude=["bin/ffplay", "lib/pkgconfig/"])
-    shell = upstream(cache, "electron", dest="shell", exclude=["resources/default_app.asar"])
-    code = shell_code(dev)
-    return component("tools", "tools", [ffmpeg, shell, *[(d, d["size"]) for d in files(FONTS)],
-                                        hosted(server, "shell", code)])
+    # Electron refuses to start without resources/default_app.asar, even when given an app path.
+    shell = upstream(cache, "electron", dest="shell")
+    return component("tools", "tools", [ffmpeg, shell, *[(d, d["size"]) for d in files(FONTS)]])
 
 
 def user_download(out: Path, launcher: Path, version: str) -> Path:
@@ -242,8 +252,9 @@ def user_download(out: Path, launcher: Path, version: str) -> Path:
     readme = (f"自動剪歌姬 {version}\n\n請先解壓縮到可寫入的資料夾。\n"
               f"執行 {start}。第一次開啟時可選擇檔案存放位置，之後會自動從網路下載所需元件。\n{note}"
               "日後可在「設定 > 存放位置」變更。\n"
-              f"命令列可加上 --storage <資料夾> 指定位置。\n"
-              "若此版本已設定錯誤回報，發生錯誤時會自動把錯誤內容傳給維護者，可在「設定 > 錯誤回報」關閉。\n\n"
+              f"命令列可加上 --storage <資料夾> 指定位置，或加上 --runtime cpu 指定只用 CPU。\n\n"
+              "程式會自動檢查更新，在背景下載並於下次啟動時套用。可在「設定 > 更新」調整或回復上一個版本。\n"
+              "發生錯誤時會自動把錯誤內容傳給維護者，不含金鑰、素材與檔案路徑，可在「設定 > 錯誤回報」關閉。\n\n"
               "移除時刪除這個資料夾；若曾選擇其他存放位置，也一併刪除該資料夾。\n")
     content = {start: (launcher.read_bytes(), 0o755),
                "README.txt": (readme.replace("\n", newline).encode(), 0o644)}
@@ -304,7 +315,39 @@ def public_keys() -> list[str]:
     return [line.strip() for line in lines if line.strip() and not line.startswith("#")]
 
 
-def app_component(app: Path, server: Path, version: str, work: Path) -> dict:
+def launcher_entry(launcher: Path, server: Path) -> dict:
+    """Offer this launcher to installations that run an older one."""
+    done = subprocess.run([str(launcher.resolve()), "--version"], capture_output=True, text=True, timeout=30,
+                          stdin=subprocess.DEVNULL)
+    found = done.stdout.strip()
+    if done.returncode or not re.fullmatch(r"\d+\.\d+\.\d+", found):
+        raise SystemExit(f"{launcher} did not report its version")
+    name = f"{PLATFORM}-launcher-{found}" + (".exe" if proto.WINDOWS else "")
+    shutil.copyfile(launcher, server / name)
+    return {"version": found, "file": name, "sha256": proto.sha256(server / name),
+            "size": (server / name).stat().st_size}
+
+
+def data_schema(main: Path) -> int:
+    text = (main / "src" / "auto_amv" / "desktop" / "updates.py").read_text(encoding="utf-8")
+    return int(re.search(r"(?m)^DATA_SCHEMA = (\d+)", text).group(1))
+
+
+def release_notes(version: str, given: Path | None) -> str:
+    """Plain text shown to users before they update."""
+    path = given or NOTES / f"v{version}.txt"
+    if given is None and not path.is_file():
+        return ""
+    text = path.read_text(encoding="utf-8-sig").strip()
+    if len(text) > MAX_NOTES:
+        raise SystemExit(f"release notes exceed {MAX_NOTES} characters")
+    return text
+
+
+def app_component(app: Path, server: Path, version: str, work: Path, dev: bool = False) -> dict:
+    (app / "shell").mkdir()
+    for name, body in shell_code(dev).items():
+        (app / name).write_bytes(body)
     built = pack(app, work, "app", version, PLATFORM, 512 << 20)
     flat = []
     for part in built["parts"]:
@@ -327,6 +370,8 @@ def main() -> None:
     parser.add_argument("--repo", default=REPO_SLUG, help="GitHub owner/name that hosts the release")
     parser.add_argument("--dev", action="store_true",
                         help="accept a development launcher and keep the window self-test")
+    parser.add_argument("--notes", type=Path, help="text shown before updating; defaults to release-notes/<tag>.txt")
+    parser.add_argument("--relock", action="store_true", help="resolve Python packages again and rewrite the locks")
     args = parser.parse_args()
     proto.use_certifi()
     version, channel = release_version(args.tag, args.main)
@@ -343,12 +388,16 @@ def main() -> None:
     commit = args.commit or git("rev-parse", "HEAD")
 
     manifest_path = server / "manifest.json"
-    kept = []
+    kept, launchers = [], {}
+    notes = release_notes(version, args.notes)
     if manifest_path.is_file():
         old = json.loads(manifest_path.read_text(encoding="utf-8"))
         kept = [c for c in old["components"] if c["platform"] not in (PLATFORM, "any")]
         if kept and (old["version"] != version or old.get("commit", "") != commit):
             raise SystemExit(f"{manifest_path} holds another release; use an empty --out")
+        if kept:
+            launchers = {k: v for k, v in old.get("launchers", {}).items() if k != PLATFORM}
+            notes = notes or old.get("notes", "")
 
     with tempfile.TemporaryDirectory(dir=cache) as temp:
         work = Path(temp)
@@ -359,19 +408,21 @@ def main() -> None:
         shutil.rmtree(server / PLATFORM, ignore_errors=True)
         for stale in server.glob(f"{PLATFORM}-*"):
             stale.unlink()
-        built = [app_component(work / "app", server, version, work / "packed"),
-                 tools_component(cache, server, args.dev),
+        launchers[PLATFORM] = launcher_entry(args.launcher, server)
+        built = [app_component(work / "app", server, version, work / "packed", args.dev),
+                 tools_component(cache),
                  component("models", "base", [(d, d["size"]) for d in files(MODELS)], platform="any")]
         try:
             for kind in args.runtime:
-                built.append(runtime_component(kind, python, args.main, cache, work, known))
+                built.append(runtime_component(kind, python, args.main, cache, work, known, args.relock))
         finally:
             sizes.write_text(json.dumps(known))
 
     manifest = {"version": version, "channel": channel, "commit": commit,
                 "published_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "min_launcher": MIN_LAUNCHER, "components": kept + built}
-    manifest_path.write_bytes(json.dumps(manifest, indent=1).encode())
+                "min_launcher": MIN_LAUNCHER, "data_schema": data_schema(args.main), "notes": notes,
+                "launchers": launchers, "components": kept + built}
+    manifest_path.write_bytes(json.dumps(manifest, indent=1, ensure_ascii=False).encode())
     for c in built:
         own = c["size"] if "parts" in c else sum(d["size"] for d in c["downloads"] if "://" not in d["url"])
         print(f"{c['name']}: {c['size'] >> 20} MiB download, {own / 2**20:.1f} MiB from the release host")
