@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-const version = "1.2.0"
+const version = "1.3.0"
 
 // restartCode tells the launcher that the backend wants to be started again.
 const restartCode = 75
@@ -118,13 +118,12 @@ func run(ui *UI) (int, error) {
 	check := flags.Bool("check", false, "只檢測這台電腦並輸出 JSON")
 	headless := flags.Bool("headless", false, "不開視窗，改為印出進入網址")
 	yes := flags.Bool("yes", false, "略過首次啟動的詢問，直接下載")
-	source := flags.String("source", defaultSource, "元件下載來源")
+	source := flags.String("source", defaultSource, sourceHelp)
 	choice := flags.String("runtime", "", "指定下載 cpu 或 cuda 版")
 	storage := flags.String("storage", "", "指定檔案存放位置，既有檔案會一併搬移")
 	port := flags.Int("port", 0, "本機連接埠")
 	threads := flags.Int("cpu-threads", 0, "分析執行緒數上限")
-	minFree := flags.Float64("min-free-gb", -1, "開跑前要求的剩餘空間")
-	selftest := flags.String("selftest", "", "")
+	dev := devFlags(flags)
 	pick := flags.Bool("pick-folder", false, "")
 	probe := flags.String("probe-storage", "", "")
 	reportTo := flags.String("report-url", "", "")
@@ -134,7 +133,10 @@ func run(ui *UI) (int, error) {
 		}
 		return 2, err
 	}
-	ui.yes, ui.quiet = *yes, *headless || *check || *selftest != ""
+	ui.yes, ui.quiet = *yes, *headless || *check || dev.selftest != ""
+	if err := checkSource(*source); err != nil {
+		return 2, err
+	}
 
 	exe, err := os.Executable()
 	if err != nil {
@@ -351,13 +353,7 @@ func run(ui *UI) (int, error) {
 		if *threads > 0 {
 			args = append(args, "--cpu-threads", strconv.Itoa(*threads))
 		}
-		if *minFree >= 0 {
-			args = append(args, "--min-free-gb", strconv.FormatFloat(*minFree, 'f', -1, 64))
-		}
-		if *selftest != "" {
-			abs, _ := filepath.Abs(*selftest)
-			args = append(args, "--selftest", abs)
-		}
+		args = append(args, dev.args()...)
 		if reports != nil {
 			args = append(args, "--report-url", reports.url)
 		}
