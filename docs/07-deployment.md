@@ -1,6 +1,6 @@
 # 07 部署與網域
 
-開發與正式環境都走 Docker，避免把 Python、Node、FFmpeg 直接裝進日常系統。
+開發與正式環境都走 Docker，避免把 Python、Node、FFmpeg 直接裝進日常系統。供其他使用者在自己電腦執行的桌面版見文末。
 
 ## 開發
 
@@ -39,3 +39,14 @@ docker compose -f develop/docker-compose.prod.yml up --build -d
 - `/docs` 無法從外網開啟
 - 未登入時 `/api/jobs` 回 401
 - 上傳非媒體檔會被拒絕
+
+## 桌面版
+
+桌面版是免安裝的資料夾，支援 Windows x64 與 Linux x86_64，目前仍在開發，尚未對外發佈。
+
+- 依 [packaging/README.md](../packaging/README.md) 組出可攜包，執行 `AutoAMV.exe` 或 `./autoamv`
+- 不需要 Docker、`.env` 或反向代理。後端只在 `127.0.0.1:18090` 提供服務，被占用時改用其他連接埠
+- 啟動程式先檢測電腦，再決定使用 CPU 或 GPU 版與資源上限。需要 8 GB 以上記憶體
+- 資料都在 `userdata/`，刪除整個資料夾即可移除
+
+設計與發佈規劃見 [20 桌面可執行版與自動更新規劃](20-desktop-distribution.md)。

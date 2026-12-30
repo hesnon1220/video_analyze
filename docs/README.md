@@ -9,7 +9,7 @@
 | [03 目標架構](03-target-architecture.md) | 資料夾、前後端、管線與部署設計 |
 | [04 安全性](04-security.md) | 上傳、路徑、密鑰、容器與執行權限規範 |
 | [05 備份清單](05-backup-inventory.md) | 翻新備份的處理結果 |
-| [06 開發指南](06-development-guide.md) | 本機與 Docker 開發流程 |
+| [06 開發指南](06-development-guide.md) | Docker、測試與桌面版開發流程 |
 | [07 部署與網域](07-deployment.md) | 正式環境、TLS 與上線檢查 |
 | [08 下一代剪輯管線](08-next-gen-pipeline.md) | 新分析層、對詞選鏡、LLM / MCP 的開發順序 |
 | [09 作品習慣對照](09-sample-style-gap.md) | 參考成片、剪輯底線、鏡頭向量，以及柯南重剪驗收 |
@@ -23,3 +23,5 @@
 | [17 審核頁下一階段](17-review-editor-next.md) | 可收起側欄、狀態列表、來源裁切、手動拍點、轉場與變速 |
 | [18 專案管理、素材調整與剪輯介面](18-project-editor-ux.md) | 專案管理、專案內流程、畫面切點、素材調整頁與剪輯軟體式時間軸 |
 | [19 字幕設定、自動歌詞與編輯流程](19-subtitles-and-workflow.md) | 已實作：字幕頁、自動搜尋與辨識歌詞、標音、流程引導、連續播放與 MKV 字幕軌 |
+| [20 桌面可執行版與自動更新規劃](20-desktop-distribution.md) | 進行中：可攜式桌面版、硬體檢測、Git 觸發的自動更新與環境隔離 |
+| [21 接下來的開發](21-next-development.md) | 目前進度、待決定事項與後續開發順序 |

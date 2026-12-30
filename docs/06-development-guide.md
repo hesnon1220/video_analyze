@@ -9,7 +9,7 @@ copy .env.example .env
 docker compose -f develop/docker-compose.yml up --build
 ```
 
-- 前端：`http://127.0.0.1:15173`。側欄可切換工作室、工作進度、人工審核與設定
+- 前端：`http://127.0.0.1:15173`。先建立或開啟專案，再依序進行工作室、素材調整、人工審核、字幕與輸出
 - 後端只在 Compose 內網提供服務
 - 修改 `main/` 與 `frontend/` 會在容器內重載
 
@@ -21,18 +21,85 @@ docker compose -f develop/docker-compose.yml down
 
 ## 測試
 
-測試可在容器外對本機虛擬環境執行，或之後再收進 CI 映像：
+後端測試建議在獨立的暫時容器中執行，不掛載 `output/`，避免影響執行中的服務與既有專案：
+
+```powershell
+docker run --rm --cpus 4 -v "${PWD}/main:/w/main" -w /w/main -e AUTO_AMV_RECOVER_JOBS=false `
+  --entrypoint python develop-backend -m pytest -p no:cacheprovider
+```
+
+`main/tests/conftest.py` 會把資料導到暫存目錄，並關閉工作恢復與模型下載。在執行中的後端容器內不要另外匯入 `auto_amv.api.app`，否則會觸發工作恢復。
+
+也可以在容器外的虛擬環境執行：
 
 ```powershell
 cd main
+python install_requirements.py   # GPU 版加上 --gpu
 pytest -q
 ```
 
+`install_requirements.py` 會以 `--no-deps` 安裝 faster-whisper，避免裝進用不到的 PyAV。直接對 `requirements-subtitles.txt` 執行 `pip install -r` 會把 PyAV 與 CPU 版 onnxruntime 一起裝進來。
+
+使用真實模型的測試預設略過。把 `AUTO_AMV_TEST_MODELS` 指向放有 `yolox_nano.onnx`、`UVR-MDX-NET-Voc_FT.onnx` 與 `auto_lyrics/faster-whisper-base/` 的目錄即可執行。
+
 ## 可選模型
 
-開發與正式映像會安裝 YOLO 與 Demucs，並把 `models/` 掛進容器。`models/yolov8n.pt` 供角色選鏡使用，Demucs 權重下載到 `models/cache/`。Compose 會把本機 NVIDIA GPU 交給後端。設定頁可關閉 GPU 運算，並指定 CPU 核心數；`0` 表示自動分配，最多 4 條處理緒。手動指定時依填入的核心數。開跑前會確認輸出磁碟至少剩餘 40 GB。成片寫出後會清掉渲染中間檔，只留重出字幕需要的畫面與字幕檔。細節見 [15 運行瓶頸與設備負載](15-runtime-load-plan.md)。GPU 記憶體不足或關閉 GPU 時改回 CPU。Beat This!、TransNetV2 與 SongFormer 仍是可選能力，缺少時分別降級到 librosa 拍點、直方圖切鏡與能量段落。後端重載後會接回尚未完成的排隊或處理中工作，並沿用已寫出的分析結果。
+開發與正式映像會安裝 ONNX Runtime GPU 版（CUDA 12），並把 `models/` 掛進容器。人物偵測使用 YOLOX-Nano，人聲分離使用 UVR-MDX-NET Voc FT，兩者都在第一次使用時下載到 `models/cache/auto_lyrics/` 並驗證 SHA-256。設定 `AUTO_AMV_MODEL_DOWNLOAD=false` 可關閉下載。開關沿用 `AUTO_AMV_ENABLE_YOLO` 與 `AUTO_AMV_ENABLE_DEMUCS`。只要 CPU 版時，以 `--build-arg AUTO_AMV_RUNTIME=cpu` 建置映像。模型來源與授權見 `packaging/licenses/README.md`。
+
+以下資源規則適用於 Docker 版。Compose 會把本機 NVIDIA GPU 交給後端。設定頁可關閉 GPU 運算，並指定 CPU 核心數；`0` 表示自動分配，最多 4 條處理緒。手動指定時依填入的核心數。開跑前會確認輸出磁碟至少剩餘 40 GB。成片寫出後會清掉渲染中間檔，只留重出字幕需要的畫面與字幕檔。細節見 [15 運行瓶頸與設備負載](15-runtime-load-plan.md)。GPU 記憶體不足或關閉 GPU 時改回 CPU。Beat This!、TransNetV2 與 SongFormer 仍是可選能力，缺少時分別降級到 librosa 拍點、直方圖切鏡與能量段落。後端重載後會接回尚未完成的排隊或處理中工作，並沿用已寫出的分析結果。
 
 LLM 導演讀設定頁保存的 Key，或 `AUTO_AMV_LLM_API_KEY`、`OPENAI_API_KEY`。沒有 Key 時自動使用規則剪輯表。前端 E2E 見 [13 LLM、設定與前端驗收](13-llm-settings-frontend.md)。
+
+Ultralytics、Demucs、PyTorch、pykakasi、PyAV 與 mutagen 已替換或移除。從舊版更新後需以 `--build` 重建後端映像。替換步驟、測試標準與結果見 [20 桌面可執行版與自動更新規劃](20-desktop-distribution.md) 第 11.1 節。
+
+## 桌面版
+
+桌面版與 Docker 版共用 `main/` 和 `frontend/`。設計與測試結果見 [20 桌面可執行版與自動更新規劃](20-desktop-distribution.md)，後續工作見 [21 接下來的開發](21-next-development.md)。
+
+### 建置與除錯
+
+完整指令見 [packaging/README.md](../packaging/README.md)。建置產物、下載快取與測試素材都放在 `temp/`，這個目錄不進 Git。
+
+1. 建置前端：在 `frontend/` 執行 `npm run build`。
+2. 建置啟動程式：`packaging/build_launcher.sh` 需要 Go 1.24 以上，可在 Go 容器中執行。腳本會先跑 `go vet` 與 `go test`。
+3. 組包：在目標平台執行 `packaging/build_prototype.py`。Windows 上的 Linux 包在容器內組，輸出放到 Docker volume，以保留符號連結與執行權限。
+4. 只改後端或前端時，重跑同一個組包指令即可，runtime 與 tools 會沿用。改了相依套件要先刪掉該包的 `components/runtime/`。
+
+啟動時加 `--check` 只輸出硬體檢測結果；加 `--headless` 不開視窗，可用瀏覽器開啟印出的一次性網址。啟動訊息在 `userdata/logs/launcher.log`，檢測結果在 `state/hardware.json`，目前使用的元件記在 `state/current.json`。
+
+### 程式位置
+
+| 位置 | 內容 |
+|------|------|
+| `packaging/launcher/` | Go 啟動程式：`hw.go` 與 `sys_*.go` 檢測硬體，`assess.go` 分級，`install.go` 下載與驗證，`supervise.go` 監看後端 |
+| `packaging/shell/` | Electron 視窗外殼 |
+| `packaging/*.py` | 組包、切分元件與各項檢查 |
+| `packaging/licenses/` | 模型與字型的來源、授權紀錄 |
+| `desktop/launcher.py` | 後端進入點：隔離環境、綁定連接埠、開啟視窗 |
+| `desktop/web.py` | 前端靜態檔、本機存取檢查、`/api/desktop/environment` |
+| `desktop/preflight.py` | 啟動前的元件自檢 |
+| `desktop/relocate.py` | 資料夾搬移後改寫已存的路徑 |
+| `core/machine.py` | 依電腦環境計算資源上限並監看 |
+| `core/portable.py` | 子程序、隨附工具與跨平台檔案操作 |
+| `pipeline/inference.py` | ONNX Runtime、CUDA 與模型下載 |
+
+### 開發規則
+
+同一份程式要能在 Docker、Windows 與 Linux 上執行：
+
+- 呼叫 FFmpeg 等外部程式一律用 `run_process()` 或 `open_process()`，指令開頭寫 `ffmpeg`、`ffprobe`。這樣才會改用隨附工具、限制執行緒並隱藏主控台視窗。
+- 讀寫文字檔指定 `encoding="utf-8"`；取代檔案用 `replace_file()`。
+- 資料路徑取自 `settings.output_dir`、`settings.logs_dir`、`settings.models_dir`，不要從 `settings.root` 組出可寫路徑，也不要寫死 `/app` 或 `/usr`。
+- 燒錄字幕用 `pipeline/fonts.py` 的 `ass_filter()`，其他字型經 `bundled_font()` 取得。
+- 圖片用 `cv2.imencode()`、`cv2.imdecode()` 搭配檔案讀寫，因為 `cv2.imread()` 與 `cv2.imwrite()` 在 Windows 無法處理中文路徑。
+- 需要長期保存的絕對路徑放在 `output/` 子目錄的 JSON 檔中，搬移後才會被改寫。
+- 長時間運算定期呼叫 `check_cancelled()`。新增耗資源的背景工作時，比照 `jobs/worker.py` 使用 `guard.check_start()`、`guard.working()` 與 `guard_scope()`。
+- 新增平行運算或大型模型時，在 `core/machine.py` 加入上限。`active_guard()` 在 Docker 版為 `None`，此時維持原有行為。
+- 桌面版不讀環境變數與 `.env`。新增的 `Settings` 欄位若在桌面版需要不同的值，寫在 `desktop/launcher.py` 的 `build_settings()`。
+- 新增 ONNX 模型時以 `ModelSpec` 記錄來源與 SHA-256，並更新 `packaging/licenses/README.md`。
+- 加入相依套件前確認授權，不引入在同一程序內載入的 GPL、AGPL 元件。
+- 前端只連同源 API，不載入外部腳本、字型或圖片，否則會被桌面版的內容安全政策擋下。
+- Go 啟動程式只用標準函式庫，並以 `CGO_ENABLED=0` 建置。
 
 ## 正式部署
 

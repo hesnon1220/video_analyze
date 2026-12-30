@@ -12,8 +12,8 @@
 - 粗剪後用色彩分布、音譜、節奏與畫面向量計算適配分數，反覆換鏡或改長度直到收斂
 - 收斂後才上字幕與片尾；成片再產出色彩曲線與音譜對照，用來找閃畫面、錯拍與漏拍
 - 快切 / 抒情 / 角色向等剪輯風格
-- 角色選鏡：Docker 內啟用 YOLO，並可使用本機 GPU；缺少權重時改用畫面中心特徵
-- 人聲分析：Docker 內啟用 Demucs，並可使用本機 GPU；失敗時改用語音頻帶能量
+- 角色選鏡：Docker 內啟用 YOLOX 人物偵測，並可使用本機 GPU；缺少權重時改用畫面中心特徵
+- 人聲分析：Docker 內啟用 UVR MDX-Net 人聲分離，並可使用本機 GPU；失敗時改用語音頻帶能量
 - 鏡頭描述：動作量、景別、情緒；有歌詞時選鏡會參考歌詞時段
 - JSON、LRC 歌詞燒錄；TXT 會依人聲區段與主歌／副歌段落做保守對齊
 - 網頁上傳、進度查看、段落與剪輯時間軸、成片下載、失敗重試
@@ -22,6 +22,7 @@
 - 後端重載或短暫斷線後會重新連線，並接回尚未完成的剪輯工作
 - 有 Key 時，LLM 只能透過 MCP 白名單工具調整剪輯表
 - Docker 開發與正式部署，並預留網域與存取權杖防護
+- 開發中的 Windows 與 Linux 免安裝桌面版：先檢測電腦環境，再自動設定運算資源
 
 規劃與驗收見 [docs/](docs/README.md)。
 
@@ -36,7 +37,7 @@ docker compose -f develop/docker-compose.yml up --build
 
 開啟 `http://127.0.0.1:15173`。
 
-正式環境與網域設定見 [docs/07-deployment.md](docs/07-deployment.md)。
+正式環境與網域設定見 [docs/07-deployment.md](docs/07-deployment.md)。桌面版建置見 [packaging/README.md](packaging/README.md)，後續開發見 [docs/21-next-development.md](docs/21-next-development.md)。
 
 ## 目錄
 
@@ -45,6 +46,7 @@ docker compose -f develop/docker-compose.yml up --build
 | `main/` | 後端 API、剪輯管線、CLI、測試 |
 | `frontend/` | 網頁介面 |
 | `develop/` | Docker 與部署設定 |
+| `packaging/` | 桌面版啟動程式、建置腳本與授權紀錄 |
 | `docs/` | 正式文件 |
 | `data/` | 本機素材 |
 | `models/` | 本機模型 |

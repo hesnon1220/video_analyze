@@ -128,7 +128,7 @@
 使用者已提供歌詞 ─────────────────────────────┐
 使用者未提供歌詞 → 讀取歌曲資訊 → 網路搜尋歌詞 │
                                               ↓
-                         分離人聲（Demucs，GPU，失敗改 CPU）
+                         分離人聲（UVR MDX-Net，GPU，失敗改 CPU）
                                               ↓
                               辨識人聲語言與內容
                                               ↓
@@ -144,7 +144,7 @@
 1. 工作室的歌詞維持選填，新增「未提供歌詞時自動產生字幕」。字幕設定頁也可隨時重新執行。
 2. 使用者提供的歌詞優先。平台只為它打點與標音，不擅自改寫文字。
 3. 未提供歌詞時，先讀取音檔標籤與檔名，使用者也可輸入歌名與歌手。LLM 整理搜尋詞，透過 MCP 工具搜尋網路歌詞。
-4. 接著分離人聲。自動字幕流程會明確啟用 `stems.isolate_vocals`，不受一般節奏分析預設關閉 Demucs 的影響。
+4. 接著分離人聲。自動字幕流程會明確啟用 `stems.isolate_vocals`，不受一般節奏分析預設關閉人聲分離的影響。
 5. 對分離後的人聲做語音辨識，取得語言、文字與初步時間。若先前沒有找到歌詞，再用辨識片段搜尋。
 6. 比較網路歌詞與辨識結果，選擇最符合的版本。找不到或版本差異太大時，使用辨識結果產生字幕，並標示來源。
 7. 有參考歌詞時做強制對齊；只有辨識結果時使用辨識時間，再依人聲起音與音量修正。
@@ -190,7 +190,7 @@
 
 | 語言 | 套件 | 標音 |
 |------|------|------|
-| 日文 | SudachiPy、SudachiDict、pykakasi、jaconv | 平假名，可選羅馬字 |
+| 日文 | SudachiPy、SudachiDict、jaconv、內建羅馬字轉換 | 平假名，可選羅馬字 |
 | 中文 | pypinyin | 拼音；注音可由拼音轉換 |
 | 其他語言 | 辨識模型 | 預設不標音 |
 
@@ -351,8 +351,8 @@
 - 字幕設定位於 `#/projects/<id>/subtitles`。修改後自動保存到 `params.subtitles`，切換頁面前會完成保存。字級以 1080p 為基準，最大 200。
 - 支援單排、雙排交替、原文與翻譯雙排、提前 3 秒顯示、標音與逐字卡拉 OK。單排字幕會先淡出，再淡入下一句。
 - 人工審核預設持續播放已渲染成片。已保存新版字幕設定的專案，人工審核也會顯示相同的字幕樣式。
-- 自動字幕使用 LRCLIB 搜尋歌詞，以 Demucs 分離人聲，以 faster-whisper 辨識與對齊，再以 SudachiPy、pykakasi、pypinyin 標音。已設定 LLM 時，LLM 可透過 MCP 工具執行這些步驟。
-- 字幕套件列在 `main/requirements-subtitles.txt`，由 `develop/backend.Dockerfile` 安裝。辨識模型在第一次使用時下載到 `models/cache/auto_lyrics/`。
+- 自動字幕使用 LRCLIB 搜尋歌詞，以 UVR MDX-Net 分離人聲，以 faster-whisper 辨識與對齊，再以 SudachiPy、內建羅馬字轉換、pypinyin 標音。已設定 LLM 時，LLM 可透過 MCP 工具執行這些步驟。
+- 字幕套件列在 `main/requirements-subtitles.txt`，由 `main/install_requirements.py` 安裝。辨識模型在第一次使用時下載到 `models/cache/auto_lyrics/`。
 - 輸出設定會自動保存。MKV 可選擇燒錄、封裝為 ASS 字幕軌或不加入影片。確認輸出位於 `#/projects/<id>/confirm`。
 - 從輸出設定或人工審核重新渲染時，仍會重新剪輯整部影片；只有舊的字幕接口會直接沿用無字幕畫面。
 

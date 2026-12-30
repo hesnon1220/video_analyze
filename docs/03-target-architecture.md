@@ -7,6 +7,7 @@ video_analyze/
 ├── main/                 # 後端主程式（API、管線、CLI）
 ├── frontend/             # 前端（獨立開發伺服器）
 ├── develop/              # Docker、Compose、部署腳本
+├── packaging/            # 桌面版啟動程式、視窗外殼、建置腳本與授權紀錄
 ├── docs/                 # 正式文件
 ├── data/                 # 本機素材（ignore）
 ├── models/               # 本機模型（ignore）
@@ -40,13 +41,15 @@ FastAPI (main)
 
 ```
 main/
-├── requirements.txt
+├── requirements*.txt
+├── install_requirements.py
 ├── configs/default.yaml
 ├── src/auto_amv/
 │   ├── api/            # FastAPI 路由與安全中介
-│   ├── core/           # 設定、路徑沙箱、日誌
-│   ├── pipeline/       # 分析與合成
-│   ├── jobs/           # 工作生命週期
+│   ├── core/           # 設定、路徑沙箱、日誌、跨平台工具、資源限制
+│   ├── pipeline/       # 分析、推論與合成
+│   ├── jobs/           # 專案與工作生命週期
+│   ├── desktop/        # 桌面模式進入點、前端服務與自檢
 │   └── cli.py
 └── tests/
 ```
@@ -66,6 +69,7 @@ main/
 - Vite + TypeScript
 - 開發時走 Vite proxy 轉發 `/api`
 - 正式環境由 Nginx 提供靜態檔，並反向代理後端
+- 桌面版由 FastAPI 直接提供建置好的靜態檔
 
 畫面以側欄分成工作室、工作進度、人工審核與設定。工作室負責素材上傳與風格參數；工作進度負責成片預覽與下載。設定頁再分成模型、運算、輸出、剪輯。人工審核的下一階段見 [16 人工審核與類剪輯頁](16-manual-review-editor.md)。
 
@@ -82,10 +86,24 @@ main/
 
 預設只綁本機連接埠。GPU 為可選設定，CPU 必須能完成基本流程。
 
+桌面版不使用 Docker，與伺服器版共用後端和前端：
+
+```
+AutoAMV.exe / autoamv（Go 啟動程式）
+    ├─ 硬體檢測、元件下載
+    └─ 隨附 Python → desktop/launcher.py
+           ├─ 元件自檢、計算資源上限
+           ├─ FastAPI（127.0.0.1）提供 API 與前端
+           └─ Electron 視窗
+```
+
+唯讀的程式與工具放在 `components/`，可寫資料放在 `userdata/`，模型放在 `models/`。人物偵測與人聲分離以 ONNX Runtime 執行。細節見 [20 桌面可執行版與自動更新規劃](20-desktop-distribution.md)。
+
 ## 7. 程式風格
 
 - Python 3.11（容器）/ 3.9+（本機過渡）
 - 型別註記、明確例外、禁止 `eval`
 - 路徑一律經沙箱函式解析
-- 設定來自 YAML + 環境變數
+- 設定來自 YAML + 環境變數；桌面模式只接受啟動流程傳入的設定
+- 外部程式與檔案操作經 `core/portable.py`，規則見 [06 開發指南](06-development-guide.md)
 - 前端與後端各自有依賴清單，不共用模糊的根目錄 requirements
